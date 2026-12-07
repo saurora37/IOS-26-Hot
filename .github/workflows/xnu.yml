@@ -22,6 +22,9 @@ on:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
 
+permissions:
+  contents: write
+
 concurrency:
   group: xnu-${{ github.ref }}
   cancel-in-progress: true
@@ -161,7 +164,7 @@ jobs:
             b=$(basename "$lib" .a)
             ar t "$lib" > "out-debug/kdk-libs/$b.members.txt" 2>&1 || true
             nm -m "$lib" > "out-debug/kdk-libs/$b.nm.txt" 2>&1 || true
-            lipo -info "$lib" >> out-debug/kdk-libs/arch.txt 2>&1 || true
+            lipo -info "$lib" >> "out-debug/kdk-libs/arch.txt" 2>&1 || true
           done
           ls -la out-debug/kdk-libs
 
@@ -200,3 +203,17 @@ jobs:
           path: out-debug/
           retention-days: 3
           if-no-files-found: ignore
+
+      - name: Publish kernel release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -la out || true
+          if ls out/kernel.* >/dev/null 2>&1; then
+            TAG="xnu-${GITHUB_RUN_NUMBER}"
+            gh release create "$TAG" out/kernel.* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "xnu build ${GITHUB_RUN_NUMBER}" \
+              --notes "automated build ${GITHUB_SHA}" || true
+          fi
