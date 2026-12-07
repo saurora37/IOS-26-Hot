@@ -114,4 +114,5 @@
 +}
 +
  /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
- int sweet_ufs_ro
+ int sweet_ufs_rootdev(dev_t *dev);
+ 
