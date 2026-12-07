@@ -1,0 +1,71 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1712,6 +1712,67 @@
+ 	setProperty("backlight-control", kOSBooleanTrue);
+ 	setProperty("BuiltIn", kOSBooleanTrue);
++	/*
++	 * CoreBrightness parses the panel tables from the /backlight IOService,
++	 * not from the device-tree nub. Without the marketing table the display
++	 * object's brightness curve stays NULL and backboardd dies in
++	 * __DisplaySliderToLogicalBrightnessInternal, so republish the DT data.
++	 */
++	static const char *kDTProps[] = {
++		"backlight-marketing-table",
++		"use-AAB-architecture",
++		"aab-constraint-lmax",
++		"digital-dimming-min-nits",
++		"user-accessible-max-nits",
++		"LminProduct",
++		"LmidProduct",
++		"LmaxProduct",
++		"DBVMin",
++		"DBVMax",
++		"max-nit-value",
++	};
++	bool dtTable = false;
++	for (size_t i = 0; i < sizeof(kDTProps) / sizeof(kDTProps[0]); i++) {
++		OSObject *v = provider->getProperty(kDTProps[i]);
++		if (v != NULL) {
++			setProperty(kDTProps[i], v);
++			if (i == 0) {
++				dtTable = true;
++			}
++		}
++	}
++	{
++		/* Calibration read by -[CBBacklightNode getBacklightCalibration:]. */
++		static const struct {
++			const char *key;
++			uint32_t    val;
++		} kCal[] = {
++			{ "lMinPanel", 260799 },
++			{ "lMidPanel", 25021279 },
++			{ "lMaxPanel", 104857599 },
++			{ "lMinProduct", 262144 },
++			{ "lMidProduct", 9175040 },
++			{ "lMaxProduct", 104857600 },
++			{ "current-for-min-backlight", 26214 },
++			{ "current-for-mid-backlight", 209712 },
++			{ "current-for-max-backlight", 904383 },
++			{ "hardware-max-current-limit", 1146880 },
++			{ "milliAmps2NitsScaleFactor", 105629642 },
++		};
++		OSDictionary *cal = OSDictionary::withCapacity(11);
++		if (cal != NULL) {
++			for (size_t i = 0; i < sizeof(kCal) / sizeof(kCal[0]); i++) {
++				OSNumber *n = OSNumber::withNumber((uint64_t)kCal[i].val, 32);
++				if (n != NULL) {
++					cal->setObject(kCal[i].key, n);
++					n->release();
++				}
++			}
++			setProperty("backlight-calibration-parameters", cal);
++			cal->release();
++		}
++	}
++	IOLog("SWEET BL: DT tables %s, calibration published\n", dtTable ? "ok" : "missing");
+ 	setProperty("brightness-nits", (uint64_t)(625ULL * 65536ULL), 32);
+ 	publishDisplayParams();
+ 	gMainBacklight = this;
+ 	registerService();
