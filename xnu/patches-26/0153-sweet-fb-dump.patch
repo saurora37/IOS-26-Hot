@@ -1,0 +1,117 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -171,6 +171,11 @@
+ 
+ static AppleCLCD *gMainFB;
+ 
++static uintptr_t gFBPixels;
++static uint32_t  gFBStride;
++static void sweet_fb_dump_frame(int slot);
++extern "C" int sweet_fb_dump_write(int slot, const void *buf, uint32_t bytes);
++
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
+ class IOMobileFramebufferUserClient : public IOUserClient {
+@@ -274,6 +279,8 @@
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	gMainFB = this;
++	gFBPixels = fPixels;
++	gFBStride = fRowBytes;
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u (direct=%d)\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH, fDirectPresent ? 1 : 0);
+@@ -282,6 +289,44 @@
+ 
+ static uint64_t sweet_fb_swap_count;
+ 
++/*
++ * Black-panel debug: sample the panel buffer 1:5 into RGB565 and hand it to
++ * sweet_ufs.c, which stores it in front of the console log ring. Pulled from
++ * a recovery, it is a "screenshot" of what the kernel believes it displayed.
++ */
++#define SWEET_DUMP_W 216
++#define SWEET_DUMP_H 480
++
++static void
++sweet_fb_dump_frame(int slot)
++{
++	if (gFBPixels == 0) {
++		return;
++	}
++	uint32_t bytes = SWEET_DUMP_W * SWEET_DUMP_H * 2;
++	uint8_t *out = (uint8_t *)IOMalloc(bytes);
++	if (out == NULL) {
++		IOLog("SWEET FB: dump alloc failed\n");
++		return;
++	}
++	const uint8_t *base = (const uint8_t *)gFBPixels;
++	uint32_t stride = gFBStride != 0 ? gFBStride : SWEET_FB_GPU_ROWBYTES;
++	uint32_t o = 0;
++	for (uint32_t y = 0; y < SWEET_DUMP_H; y++) {
++		const uint32_t *row = (const uint32_t *)(base + (uint64_t)y * 5 * stride);
++		for (uint32_t x = 0; x < SWEET_DUMP_W; x++) {
++			uint32_t p = row[x * 5];
++			uint16_t v = (uint16_t)(((((p >> 16) & 0xff) >> 3) << 11) |
++			    ((((p >> 8) & 0xff) >> 2) << 5) | ((p & 0xff) >> 3));
++			out[o++] = (uint8_t)(v & 0xff);
++			out[o++] = (uint8_t)(v >> 8);
++		}
++	}
++	int err = sweet_fb_dump_write(slot, out, bytes);
++	IOFree(out, bytes);
++	IOLog("SWEET FB: dump %d %u bytes -> %d\n", slot, bytes, err);
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -379,6 +424,9 @@
+ 		fb->fStatPresents++;
+ 		fb->fTotalPresents++;
+ 		IOLockUnlock(fb->fLock);
++		if (fb->fTotalPresents == 600 || fb->fTotalPresents == 3600) {
++			sweet_fb_dump_frame(fb->fTotalPresents == 600 ? 0 : 1);
++		}
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
+ }
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -923,6 +923,37 @@
+ 	}
+ }
+ 
++/*
++ * 1:5 RGB565 copy of the panel buffer, in the 104 blocks in front of the
++ * console log ring. slot 0 is taken ~10 s into the run, slot 1 ~60 s.
++ */
++#define SWEET_FB_DUMP_BLOCKS 52
++
++int
++sweet_fb_dump_write(int slot, const void *buf, uint32_t bytes)
++{
++	if (!su.writable || !su.ready) {
++		return ENXIO;
++	}
++	if (slot < 0 || slot > 1 || bytes == 0 || bytes > SWEET_FB_DUMP_BLOCKS * UFS_BLOCK) {
++		return EINVAL;
++	}
++	uint64_t area = su.first_block + su.nblocks - SWEET_LOG_BLOCKS - 2 * SWEET_FB_DUMP_BLOCKS;
++	uint64_t lba = area + (uint64_t)slot * SWEET_FB_DUMP_BLOCKS;
++	uint32_t blocks = (bytes + UFS_BLOCK - 1) / UFS_BLOCK;
++	lck_mtx_lock(&sweet_ufs_lock);
++	void *bounce = (void *)(su.dma + DMA_BOUNCE);
++	bzero(bounce, blocks * UFS_BLOCK);
++	memcpy(bounce, buf, bytes);
++	int error = ufs_write_blocks(lba, blocks);
++	if (!error) {
++		error = ufs_sync_cache();
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	printf("SWEET FB: dump slot %d at 0x%llx, %u bytes -> %d\n", slot, lba, bytes, error);
++	return error;
++}
++
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+ int sweet_ufs_ro
