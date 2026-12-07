@@ -1,5 +1,5 @@
 name: xnu
-# retrigger: 2026-12-07T16:25Z (macos-15 pool)
+# retrigger: 2026-12-07T16:30Z (macos-26-intel pool)
 
 on:
   workflow_dispatch:
@@ -39,7 +39,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
