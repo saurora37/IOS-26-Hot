@@ -1,5 +1,5 @@
 name: xnu
-# retrigger: 2026-12-07T16:12Z (runner capacity retry)
+# retrigger: 2026-12-07T16:25Z (macos-15 pool)
 
 on:
   workflow_dispatch:
@@ -39,7 +39,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -56,7 +56,6 @@ jobs:
           p = Path("dxb/build.sh")
           s = p.read_text()
 
-          # 1. Honor preset KDKROOT (fake-kdk) instead of downloading the 1.2 GB KDK DMG
           s, n_kdk = re.subn(
               r"KDKROOT='(/Library/Developer/KDKs/[^']+)'",
               r'KDKROOT="${KDKROOT:-\1}"',
@@ -64,14 +63,11 @@ jobs:
           )
           assert n_kdk > 0, "Failed to patch KDKROOT in dxb/build.sh"
 
-          # 2. libfirehose_kernel is built arm64e-only upstream; SWEET kernel is plain arm64
           old_arch = 'ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"'
           new_arch = 'ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"'
           assert old_arch in s, "Failed to find libfirehose_kernel ARCHS in dxb/build.sh"
           s = s.replace(old_arch, new_arch, 1)
 
-          # 3. Keep dxb's own conditional check loop for dxb/patches/26.0 (which has commented-out/26.0-only
-          #    patches), then stage & apply all xnu/patches-26 scripts and patches fail-fast
           old_patches = (
               '        for PATCH in "${PATCH_DIR}"/*.patch; do\n'
               '            if git apply --check "$PATCH" 2> /dev/null; then\n'
@@ -105,12 +101,10 @@ jobs:
           for pkg in jq gum bash cmake ninja; do
             command -v "$pkg" >/dev/null 2>&1 || brew install "$pkg"
           done
-          # build.sh checks command -v xcodes; only install stub if xcodes is not already preinstalled
           if ! command -v xcodes >/dev/null 2>&1; then
             printf '#!/bin/sh\nexit 0\n' | sudo tee "$(brew --prefix)/bin/xcodes" >/dev/null
             sudo chmod +x "$(brew --prefix)/bin/xcodes"
           fi
-          # SWEET links no closed KDK archives (tools/build-xnu.sh); populate fake-kdk with CoreEntitlements V2 headers
           mkdir -p "$PWD/fake-kdk"
           KDKROOT="$PWD/fake-kdk" bash xnu/patches-26/0000-stage-coreentitlements-v2.sh
           echo "KDKROOT=$PWD/fake-kdk" >> "$GITHUB_ENV"
@@ -130,15 +124,12 @@ jobs:
       - name: Build
         working-directory: dxb
         env:
-          # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: bash build.sh
 
       - name: Package build tree for local compiles
         if: failure()
         run: |
-          # Generated headers, config option headers, mig output and the patched
-          # source: enough to re-run any single compile command from the log locally.
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           mkdir -p sdk-kernel-platform
           cp -R "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" sdk-kernel-platform/ || true
