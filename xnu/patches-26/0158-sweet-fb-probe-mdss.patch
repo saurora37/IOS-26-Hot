@@ -1,0 +1,93 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 13:44:01.186142224 +0800
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 14:18:06.076414383 +0800
+@@ -60,6 +60,7 @@
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
++#include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+ #include <IOKit/system.h>
+@@ -201,6 +202,62 @@
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++
++static uint32_t
++sweet_mmio_rd32(uint64_t pa)
++{
++	uint64_t page = pa & ~0xFFFULL;
++	IOMemoryDescriptor *md;
++	IOMemoryMap *map;
++	uint32_t v = 0;
++
++	md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)page, 0x1000, kIODirectionNone);
++	if (md == NULL) {
++		return 0;
++	}
++	map = md->map();
++	if (map != NULL) {
++		v = *(volatile uint32_t *)((uint8_t *)map->getVirtualAddress() + (pa & 0xFFF));
++		map->release();
++	}
++	md->release();
++	return v;
++}
++
++static void
++sweet_fb_probe_mdss(void)
++{
++	const uint64_t mdp = 0x0AE00000ULL;
++	uint32_t en = sweet_mmio_rd32(mdp + 0x6B800 + 0x000);
++	uint32_t cfg = sweet_mmio_rd32(mdp + 0x6B800 + 0x004);
++	uint32_t fc = sweet_mmio_rd32(mdp + 0x6B800 + 0x0AC);
++	uint32_t st = sweet_mmio_rd32(mdp + 0x6B800 + 0x26C);
++	uint32_t mux = sweet_mmio_rd32(mdp + 0x6B800 + 0x25C);
++	uint32_t fmt = sweet_mmio_rd32(mdp + 0x6B800 + 0x090);
++	uint32_t top = sweet_mmio_rd32(mdp + 0x2000 + 0x014);
++	uint32_t l0 = sweet_mmio_rd32(mdp + 0x2000 + 0x000);
++	uint32_t l1 = sweet_mmio_rd32(mdp + 0x2000 + 0x004);
++	uint32_t dctrl = sweet_mmio_rd32(0x0AE94000ULL + 0x000);
++	uint32_t dstat = sweet_mmio_rd32(0x0AE94000ULL + 0x004);
++	uint32_t dfifo = sweet_mmio_rd32(0x0AE94000ULL + 0x008);
++	uint32_t p0 = sweet_mmio_rd32(0x0AE94400ULL + 0x000);
++	uint32_t p1 = sweet_mmio_rd32(0x0AE94400ULL + 0x004);
++	uint32_t p2 = sweet_mmio_rd32(0x0AE94400ULL + 0x008);
++	uint32_t p3 = sweet_mmio_rd32(0x0AE94400ULL + 0x00C);
++	int i;
++
++	IOLog("SWEET FB: intf1 en=%u cfg=%08x fc=%u status=%08x mux=%08x fmt=%08x\n",
++	    en, cfg, fc, st, mux, fmt);
++	IOLog("SWEET FB: ctl top=%08x layer0=%08x layer1=%08x\n", top, l0, l1);
++	IOLog("SWEET FB: dsi0 ctrl=%08x status=%08x fifo=%08x\n", dctrl, dstat, dfifo);
++	IOLog("SWEET FB: phy0 %08x %08x %08x %08x\n", p0, p1, p2, p3);
++	for (i = 0; i < 8; i++) {
++		uint64_t sspp = mdp + 0x5000 + (uint64_t)(i < 4 ? i * 0x2000 : 0x8000 + (i - 4) * 0x2000);
++		IOLog("SWEET FB: sspp%d addr=%08x stride=%08x fmt=%08x\n", i,
++		    sweet_mmio_rd32(sspp + 0x14), sweet_mmio_rd32(sspp + 0x24), sweet_mmio_rd32(sspp + 0x30));
++	}
++}
++
+ static int sweet_fb_freeze;
+ static uint32_t sweet_fb_paint;
+ 
+@@ -382,12 +439,19 @@
+ 		IOLockUnlock(fb->fLock);
+ 		{
+ 			static int late_dumped;
++			static int fc_later_done;
+ 			if (!late_dumped && fb->fTotalPresents >= 300) {
+ 				late_dumped = 1;
+ 				IOLog("SWEET FB: late dump at %llu presents (paint=0x%x freeze=%d)\n",
+ 				    fb->fTotalPresents, sweet_fb_paint, sweet_fb_freeze);
++				sweet_fb_probe_mdss();
+ 				sweet_fb_dump_frame(0);
+ 			}
++			if (!fc_later_done && fb->fTotalPresents >= 420) {
++				fc_later_done = 1;
++				IOLog("SWEET FB: intf1 fc later=%u\n",
++				    sweet_mmio_rd32(0x0AE00000ULL + 0x6B800 + 0x0AC));
++			}
+ 		}
+ 		if (swaps || presents) {
+ 			IOLog("SWEET FB: 5s: %llu swaps (%llu.%llu fps), %llu panel copies, avg copy %llu us\n",
