@@ -1,0 +1,19 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 18:05:31.260869956 +0800
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 18:34:00.779325259 +0800
+@@ -281,6 +281,7 @@
+ 	n += snprintf(buf + n, sizeof(buf) - n, "P7 lm0 %08x %08x\n", lm0, lm1);
+ 	sweet_fb_dump_write(0, buf, (uint32_t)n);
+ 	IOLog("SWEET FB: probe done %d bytes\n", n);
++	IOLog("SWEET FB: PROBEDUMP\n%s", buf);
+ }
+ 
+ 
+@@ -612,7 +613,7 @@
+ 		fb->fTotalPresents++;
+ 		IOLockUnlock(fb->fLock);
+ 		if (fb->fTotalPresents == 600 || fb->fTotalPresents == 3600) {
+-			sweet_fb_dump_frame(fb->fTotalPresents == 600 ? 0 : 1);
++			sweet_fb_dump_frame(1);
+ 		}
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
