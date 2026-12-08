@@ -1,0 +1,72 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 16:20:42.335202783 +0800
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 17:12:53.809552152 +0800
+@@ -229,7 +229,9 @@
+ static void
+ sweet_fb_probe_mdss(void)
+ {
+-	const uint64_t mdp = 0x0AE00000ULL;
++	static char buf[4096];
++	int n = 0;
++	uint64_t mdp = 0x0AE00000ULL;
+ 	uint32_t en = sweet_mmio_rd32(mdp + 0x6B800 + 0x000);
+ 	uint32_t cfg = sweet_mmio_rd32(mdp + 0x6B800 + 0x004);
+ 	uint32_t fc = sweet_mmio_rd32(mdp + 0x6B800 + 0x0AC);
+@@ -241,10 +243,8 @@
+ 	uint32_t l1 = sweet_mmio_rd32(mdp + 0x2000 + 0x004);
+ 	int i;
+ 
+-	IOLog("SWEET FB: intf1 en=%u cfg=%08x fc=%u status=%08x mux=%08x fmt=%08x\n",
+-	    en, cfg, fc, st, mux, fmt);
+-	IOLog("SWEET FB: ctl top=%08x layer0=%08x layer1=%08x\n", top, l0, l1);
+-	/* Force VIG/DMA pipe clocks on before touching SSPP registers. */
++	n += snprintf(buf + n, sizeof(buf) - n, "intf1 en=%u cfg=%08x fc=%u status=%08x mux=%08x fmt=%08x\n", en, cfg, fc, st, mux, fmt);
++	n += snprintf(buf + n, sizeof(buf) - n, "ctl top=%08x layer0=%08x layer1=%08x\n", top, l0, l1);
+ 	{
+ 		static const uint32_t clkoff[4] = { 0x2ac, 0x2b4, 0x2bc, 0x2c4 };
+ 		int c;
+@@ -254,16 +254,25 @@
+ 		}
+ 	}
+ 	for (i = 0; i < 8; i++) {
+-		uint64_t sspp = mdp + 0x5000 + (uint64_t)(i < 4 ? i * 0x2000 : 0x8000 + (i - 4) * 0x2000);
+-		IOLog("SWEET FB: sspp%d addr=%08x stride=%08x fmt=%08x\n", i,
+-		    sweet_mmio_rd32(sspp + 0x14), sweet_mmio_rd32(sspp + 0x24), sweet_mmio_rd32(sspp + 0x30));
+-	}
+-	IOLog("SWEET FB: intf1 tear en=%08x autoreg=%08x cmdtrig=%08x linecnt=%u\n",
+-	    sweet_mmio_rd32(mdp + 0x6B800 + 0x284), sweet_mmio_rd32(mdp + 0x6B800 + 0x2B4),
+-	    sweet_mmio_rd32(mdp + 0x6B800 + 0x084), sweet_mmio_rd32(mdp + 0x6B800 + 0x0B0));
+-	IOLog("SWEET FB: pp0 %08x %08x lm0 %08x %08x\n",
+-	    sweet_mmio_rd32(mdp + 0x71000), sweet_mmio_rd32(mdp + 0x71004),
+-	    sweet_mmio_rd32(mdp + 0x45000), sweet_mmio_rd32(mdp + 0x45004));
++		uint64_t sspp = mdp + (i < 4 ? (0x5000 + (uint64_t)i * 0x2000) : (0x25000 + (uint64_t)(i - 4) * 0x2000));
++		uint32_t a = sweet_mmio_rd32(sspp + 0x14);
++		uint32_t sr = sweet_mmio_rd32(sspp + 0x24);
++		uint32_t f = sweet_mmio_rd32(sspp + 0x30);
++		IOLog("SWEET FB: sspp%d addr=%08x stride=%08x fmt=%08x\n", i, a, sr, f);
++		n += snprintf(buf + n, sizeof(buf) - n, "sspp%d addr=%08x stride=%08x fmt=%08x\n", i, a, sr, f);
++	}
++	uint32_t te = sweet_mmio_rd32(mdp + 0x6B800 + 0x284);
++	uint32_t ar = sweet_mmio_rd32(mdp + 0x6B800 + 0x2B4);
++	uint32_t ct = sweet_mmio_rd32(mdp + 0x6B800 + 0x084);
++	uint32_t lc = sweet_mmio_rd32(mdp + 0x6B800 + 0x0B0);
++	n += snprintf(buf + n, sizeof(buf) - n, "intf1 tear=%08x autoreg=%08x cmdtrig=%08x linecnt=%u\n", te, ar, ct, lc);
++	uint32_t pp0 = sweet_mmio_rd32(mdp + 0x71000);
++	uint32_t pp1 = sweet_mmio_rd32(mdp + 0x71004);
++	uint32_t lm0 = sweet_mmio_rd32(mdp + 0x45000);
++	uint32_t lm1 = sweet_mmio_rd32(mdp + 0x45004);
++	n += snprintf(buf + n, sizeof(buf) - n, "pp0 %08x %08x lm0 %08x %08x\n", pp0, pp1, lm0, lm1);
++	IOLog("SWEET FB: probe save %d bytes to slot0\n", n);
++	sweet_fb_dump_write(0, buf, (uint32_t)n);
+ }
+ 
+ 
+@@ -525,8 +534,8 @@
+ 				IOLog("SWEET FB: late dump at %llu presents (paint=0x%x freeze=%d)\n",
+ 				    fb->fTotalPresents, sweet_fb_paint, sweet_fb_freeze);
+ 				sweet_fb_mdss_power();
+-				sweet_fb_probe_mdss();
+ 				sweet_fb_dump_frame(0);
++				sweet_fb_probe_mdss();
+ 			}
+ 			if (!fc_later_done && fb->fTotalPresents >= 420) {
+ 				fc_later_done = 1;
