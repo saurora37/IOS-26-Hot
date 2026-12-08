@@ -1,0 +1,99 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 14:18:06.076414383 +0800
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 14:53:31.920303304 +0800
+@@ -211,7 +211,7 @@
+ 	IOMemoryMap *map;
+ 	uint32_t v = 0;
+ 
+-	md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)page, 0x1000, kIODirectionNone);
++	md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)page, 0x1000, kIODirectionInOut);
+ 	if (md == NULL) {
+ 		return 0;
+ 	}
+@@ -258,6 +258,78 @@
+ 	}
+ }
+ 
++
++static void
++sweet_mmio_wr32(uint64_t pa, uint32_t v)
++{
++	uint64_t page = pa & ~0xFFFULL;
++	IOMemoryDescriptor *md;
++	IOMemoryMap *map;
++
++	md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)page, 0x1000, kIODirectionInOut);
++	if (md == NULL) {
++		return;
++	}
++	map = md->map();
++	if (map != NULL) {
++		*(volatile uint32_t *)((uint8_t *)map->getVirtualAddress() + (pa & 0xFFF)) = v;
++		map->release();
++	}
++	md->release();
++}
++
++static void
++sweet_fb_mdss_power(void)
++{
++	uint32_t g, v, ahb, mdp, non, ahbsrc, mdpsrc;
++	int i;
++
++	g = sweet_mmio_rd32(0xAF03000ULL);
++	IOLog("SWEET FB: gdscr before=%08x\n", g);
++	g &= ~0x00FFF006u;
++	g |= 0x00282000u;
++	sweet_mmio_wr32(0xAF03000ULL, g & ~1u);
++	for (i = 0; i < 20; i++) {
++		IODelay(50);
++		v = sweet_mmio_rd32(0xAF03000ULL);
++		if (v & 0x80000000u) {
++			break;
++		}
++	}
++	IOLog("SWEET FB: gdscr after=%08x\n", sweet_mmio_rd32(0xAF03000ULL));
++
++	ahb = sweet_mmio_rd32(0xAF02080ULL);
++	mdp = sweet_mmio_rd32(0xAF0200CULL);
++	non = sweet_mmio_rd32(0xAF04004ULL);
++	ahbsrc = sweet_mmio_rd32(0xAF022BCULL);
++	mdpsrc = sweet_mmio_rd32(0xAF020C8ULL);
++	IOLog("SWEET FB: clk before ahb=%08x mdp=%08x non=%08x ahbsrc=%08x mdpsrc=%08x\n",
++	    ahb, mdp, non, ahbsrc, mdpsrc);
++
++	if (!(ahbsrc & 1u)) {
++		sweet_mmio_wr32(0xAF022BCULL + 4, 0);
++		sweet_mmio_wr32(0xAF022BCULL, 1);
++	}
++	if (!(mdpsrc & 1u)) {
++		sweet_mmio_wr32(0xAF020C8ULL + 4, 0);
++		sweet_mmio_wr32(0xAF020C8ULL, 1);
++	}
++	if (!(ahb & 1u)) {
++		sweet_mmio_wr32(0xAF02080ULL, ahb | 1u);
++	}
++	if (!(non & 1u)) {
++		sweet_mmio_wr32(0xAF04004ULL, non | 1u);
++	}
++	if (!(mdp & 1u)) {
++		sweet_mmio_wr32(0xAF0200CULL, mdp | 1u);
++	}
++	IODelay(200);
++	IOLog("SWEET FB: clk after ahb=%08x mdp=%08x non=%08x\n",
++	    sweet_mmio_rd32(0xAF02080ULL), sweet_mmio_rd32(0xAF0200CULL), sweet_mmio_rd32(0xAF04004ULL));
++	IOLog("SWEET FB: mdp hw version=%08x %08x\n",
++	    sweet_mmio_rd32(0xAE00000ULL), sweet_mmio_rd32(0xAE00004ULL));
++}
++
+ static int sweet_fb_freeze;
+ static uint32_t sweet_fb_paint;
+ 
+@@ -444,7 +516,7 @@
+ 				late_dumped = 1;
+ 				IOLog("SWEET FB: late dump at %llu presents (paint=0x%x freeze=%d)\n",
+ 				    fb->fTotalPresents, sweet_fb_paint, sweet_fb_freeze);
+-				sweet_fb_probe_mdss();
++				sweet_fb_mdss_power();
+ 				sweet_fb_dump_frame(0);
+ 			}
+ 			if (!fc_later_done && fb->fTotalPresents >= 420) {
