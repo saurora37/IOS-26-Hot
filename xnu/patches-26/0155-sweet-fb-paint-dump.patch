@@ -1,0 +1,12 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -289,7 +289,9 @@
+ 		}
+ 		IOLog("SWEET FB: painted 0x%08x over %ux%u (freeze=%d)\n",
+ 		    sweet_fb_paint, fWidth, fHeight, sweet_fb_freeze);
++		sweet_fb_dump_frame(0);
+ 	}
++	IOLog("SWEET FB: args paint=0x%x freeze=%d\n", sweet_fb_paint, sweet_fb_freeze);
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
