@@ -1,0 +1,52 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 17:12:53.809552152 +0800
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 17:34:21.539062184 +0800
+@@ -241,10 +241,19 @@
+ 	uint32_t top = sweet_mmio_rd32(mdp + 0x2000 + 0x014);
+ 	uint32_t l0 = sweet_mmio_rd32(mdp + 0x2000 + 0x000);
+ 	uint32_t l1 = sweet_mmio_rd32(mdp + 0x2000 + 0x004);
++	uint32_t te = sweet_mmio_rd32(mdp + 0x6B800 + 0x284);
++	uint32_t ar = sweet_mmio_rd32(mdp + 0x6B800 + 0x2B4);
++	uint32_t ct = sweet_mmio_rd32(mdp + 0x6B800 + 0x084);
++	uint32_t lc = sweet_mmio_rd32(mdp + 0x6B800 + 0x0B0);
+ 	int i;
+ 
+-	n += snprintf(buf + n, sizeof(buf) - n, "intf1 en=%u cfg=%08x fc=%u status=%08x mux=%08x fmt=%08x\n", en, cfg, fc, st, mux, fmt);
+-	n += snprintf(buf + n, sizeof(buf) - n, "ctl top=%08x layer0=%08x layer1=%08x\n", top, l0, l1);
++	/* Stage 1: INTF/CTL only (known-safe), persist before risky reads. */
++	n += snprintf(buf + n, sizeof(buf) - n, "S1 intf1 en=%u cfg=%08x fc=%u status=%08x mux=%08x fmt=%08x\n", en, cfg, fc, st, mux, fmt);
++	n += snprintf(buf + n, sizeof(buf) - n, "S1 ctl top=%08x layer0=%08x layer1=%08x\n", top, l0, l1);
++	n += snprintf(buf + n, sizeof(buf) - n, "S1 intf1 tear=%08x autoreg=%08x cmdtrig=%08x linecnt=%u\n", te, ar, ct, lc);
++	sweet_fb_dump_write(0, buf, (uint32_t)n);
++
++	/* Stage 2: SSPP (force clocks first). */
+ 	{
+ 		static const uint32_t clkoff[4] = { 0x2ac, 0x2b4, 0x2bc, 0x2c4 };
+ 		int c;
+@@ -258,21 +267,18 @@
+ 		uint32_t a = sweet_mmio_rd32(sspp + 0x14);
+ 		uint32_t sr = sweet_mmio_rd32(sspp + 0x24);
+ 		uint32_t f = sweet_mmio_rd32(sspp + 0x30);
+-		IOLog("SWEET FB: sspp%d addr=%08x stride=%08x fmt=%08x\n", i, a, sr, f);
+-		n += snprintf(buf + n, sizeof(buf) - n, "sspp%d addr=%08x stride=%08x fmt=%08x\n", i, a, sr, f);
++		n += snprintf(buf + n, sizeof(buf) - n, "S2 sspp%d addr=%08x stride=%08x fmt=%08x\n", i, a, sr, f);
+ 	}
+-	uint32_t te = sweet_mmio_rd32(mdp + 0x6B800 + 0x284);
+-	uint32_t ar = sweet_mmio_rd32(mdp + 0x6B800 + 0x2B4);
+-	uint32_t ct = sweet_mmio_rd32(mdp + 0x6B800 + 0x084);
+-	uint32_t lc = sweet_mmio_rd32(mdp + 0x6B800 + 0x0B0);
+-	n += snprintf(buf + n, sizeof(buf) - n, "intf1 tear=%08x autoreg=%08x cmdtrig=%08x linecnt=%u\n", te, ar, ct, lc);
++	sweet_fb_dump_write(0, buf, (uint32_t)n);
++
++	/* Stage 3: post-processing / layer mixer. */
+ 	uint32_t pp0 = sweet_mmio_rd32(mdp + 0x71000);
+ 	uint32_t pp1 = sweet_mmio_rd32(mdp + 0x71004);
+ 	uint32_t lm0 = sweet_mmio_rd32(mdp + 0x45000);
+ 	uint32_t lm1 = sweet_mmio_rd32(mdp + 0x45004);
+-	n += snprintf(buf + n, sizeof(buf) - n, "pp0 %08x %08x lm0 %08x %08x\n", pp0, pp1, lm0, lm1);
+-	IOLog("SWEET FB: probe save %d bytes to slot0\n", n);
++	n += snprintf(buf + n, sizeof(buf) - n, "S3 pp0 %08x %08x lm0 %08x %08x\n", pp0, pp1, lm0, lm1);
+ 	sweet_fb_dump_write(0, buf, (uint32_t)n);
++	IOLog("SWEET FB: probe save %d bytes to slot0\n", n);
+ }
+ 
+ 
