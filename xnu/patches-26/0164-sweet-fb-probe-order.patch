@@ -1,0 +1,10 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 18:04:10.202455237 +0800
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 18:05:31.260869956 +0800
+@@ -542,7 +542,6 @@
+ 				IOLog("SWEET FB: late dump at %llu presents (paint=0x%x freeze=%d)\n",
+ 				    fb->fTotalPresents, sweet_fb_paint, sweet_fb_freeze);
+ 				sweet_fb_mdss_power();
+-				sweet_fb_dump_frame(0);
+ 				sweet_fb_probe_mdss();
+ 			}
+ 			if (!fc_later_done && fb->fTotalPresents >= 420) {
