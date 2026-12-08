@@ -1,0 +1,23 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -736,10 +736,6 @@
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 
+-	if (sweet_fb_freeze) {
+-		return;
+-	}
+-
+ 
+ 	if (!fConsolePaused) {
+ 		int quiet = 0;
+@@ -750,6 +746,9 @@
+ 			sweet_console_muted = 1;
+ 		}
+ 	}
++	if (sweet_fb_freeze) {
++		return;
++	}
+ 
+ 	if (!fForceCPU && sweet_gpu_ready() && presentGPU(rec)) {
+ 		fLastPresentGPU = true;
