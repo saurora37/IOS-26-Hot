@@ -1,5 +1,5 @@
---- /tmp/fbsrc3/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 07:38:09.031868029 +0800
-+++ /tmp/fbsrc/iokit/Kernel/arm/SweetFramebuffer.cpp	2026-12-08 08:14:40.548286102 +0800
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -201,6 +201,9 @@
  
  OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
