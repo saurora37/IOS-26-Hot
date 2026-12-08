@@ -1,0 +1,21 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -285,4 +285,18 @@
+ 	uint32_t g, v, ahb, mdp, non, ahbsrc, mdpsrc;
+ 	int i;
+ 
++	{
++		/* 0167: this probe re-inits DISPCC/GDSC and blanks the live panel.
++		 * Keep it behind a boot-arg so normal boots leave ABL's pipeline alone. */
++		static int enable = -1;
++		if (enable < 0) {
++			enable = 0;
++			PE_parse_boot_argn("sweetfb_mdsspower", &enable, sizeof(enable));
++		}
++		if (!enable) {
++			IOLog("SWEET FB: mdss_power skipped (sweetfb_mdsspower=0)\n");
++			return;
++		}
++	}
++
+ 	g = sweet_mmio_rd32(0xAF03000ULL);
