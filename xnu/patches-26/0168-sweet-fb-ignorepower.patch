@@ -1,0 +1,29 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -201,6 +201,7 @@
+ 
+ static int sweet_fb_freeze;
+ static uint32_t sweet_fb_paint;
++static int sweet_fb_ignorepower;
+ 
+ bool
+ AppleCLCD::start(IOService *provider)
+@@ -303,6 +304,7 @@
+ 
+ 	PE_parse_boot_argn("sweetfb_freeze", &sweet_fb_freeze, sizeof(sweet_fb_freeze));
+ 	PE_parse_boot_argn("sweetfb_paint", &sweet_fb_paint, sizeof(sweet_fb_paint));
++	PE_parse_boot_argn("sweetfb_ignorepower", &sweet_fb_ignorepower, sizeof(sweet_fb_ignorepower));
+ 	if (sweet_fb_paint != 0) {
+ 		for (uint32_t y = 0; y < fHeight; y++) {
+ 			uint32_t *row = (uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+@@ -702,6 +704,10 @@
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
+ 			IOLockLock(fFB->fLock);
++			if (off && sweet_fb_ignorepower) {
++				IOLog("SWEET FB: display off ignored (sweetfb_ignorepower)\n");
++				break;
++			}
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
