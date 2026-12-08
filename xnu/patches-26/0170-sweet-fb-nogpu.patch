@@ -1,0 +1,28 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -201,6 +201,7 @@
+ static int sweet_fb_freeze;
+ static uint32_t sweet_fb_paint;
+ static int sweet_fb_ignorepower;
++static int sweet_fb_nogpu;
+ 
+ bool
+ AppleCLCD::start(IOService *provider)
+@@ -301,6 +302,7 @@
+ 	PE_parse_boot_argn("sweetfb_freeze", &sweet_fb_freeze, sizeof(sweet_fb_freeze));
+ 	PE_parse_boot_argn("sweetfb_paint", &sweet_fb_paint, sizeof(sweet_fb_paint));
+ 	PE_parse_boot_argn("sweetfb_ignorepower", &sweet_fb_ignorepower, sizeof(sweet_fb_ignorepower));
++	PE_parse_boot_argn("sweetfb_nogpu", &sweet_fb_nogpu, sizeof(sweet_fb_nogpu));
+ 	if (sweet_fb_paint != 0) {
+ 		for (uint32_t y = 0; y < fHeight; y++) {
+ 			uint32_t *row = (uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+@@ -701,6 +703,9 @@
+ bool
+ AppleCLCD::presentGPU(const uint8_t *rec)
+ {
++	if (sweet_fb_nogpu) {
++		return false;
++	}
+ 	uint32_t mask = get32(rec, 0x104), layer = 0;
+ 	if (mask == 0 || (mask & (mask - 1))) {
+ 		return gpu_fallback(0, "not exactly one layer");
