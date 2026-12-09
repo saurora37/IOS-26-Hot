@@ -1,0 +1,56 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -667,6 +667,25 @@
+ 	}
+ }
+ 
++/*
++ * 0179: crash-surviving breadcrumbs. ufs dump slot 0 is written straight to
++ * disk (bsd/dev/sweet_ufs.c sweet_fb_dump_write) with a cache flush, so the
++ * last line survives a hard hang of the display bring-up.
++ */
++static void
++sweet_dsi_mark(const char *tag)
++{
++	char b[128];
++	int l = snprintf(b, sizeof(b),
++	    "0179 %s dsi004=%08x phy140=%08x pll1b0=%08x cc3000=%08x cc2028=%08x\n",
++	    tag, sweet_dsi_mr(SWEET_DSI0, 0x004), sweet_dsi_mr(SWEET_PHY0, 0x140),
++	    sweet_dsi_mr(SWEET_PLL0, 0x1B0), sweet_dsi_mr(SWEET_DISPCC, 0x3000),
++	    sweet_dsi_mr(SWEET_DISPCC, 0x2028));
++	if (l > 0) {
++		sweet_fb_dump_write(0, b, (uint32_t)l);
++	}
++}
++
+ static void
+ sweet_dsi_bringup(struct IOFramebuffer *fb)
+ {
+@@ -676,12 +695,19 @@
+ 
+ 	IOLog("SWEET DSI REINIT: start stride %u %ux%u\n", stride,
+ 	    (unsigned)fb->fWidth, (unsigned)fb->fHeight);
++	sweet_dsi_mark("start");
+ 	sweet_dsi_mdss_power_on();
++	sweet_dsi_mark("power");
+ 	sweet_dsi_phy_enable();
++	sweet_dsi_mark("phy");
+ 	sweet_dsi_pll_enable();
++	sweet_dsi_mark("pll");
+ 	sweet_dsi_dispcc_clocks();
++	sweet_dsi_mark("clocks");
+ 	sweet_dsi_ctrl_init();
++	sweet_dsi_mark("ctrl");
+ 	sweet_dsi_panel_init();
++	sweet_dsi_mark("panel");
+ 	sweet_dsi_mw(SWEET_DSI0, 0x058, sc);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x060, sc);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x05C, tot);
+@@ -693,6 +719,7 @@
+ 	sweet_dsi_mw(SWEET_INTF1, 0x2B4, 0x80000001u);
+ 	sweet_dsi_mw(0x0AE02000ULL, 0x018, 0x3);
+ 	sweet_dsi_mw(0x0AE02000ULL, 0x01C, 0x1);
++	sweet_dsi_mark("flush");
+ 	IOLog("SWEET DSI REINIT: done ctrl=%x clkst=%x lane=%x ack=%x phy=%x pll=%x flush=%x\n",
+ 	    sweet_dsi_mr(SWEET_DSI0, 0x004), sweet_dsi_mr(SWEET_DSI0, 0x120),
+ 	    sweet_dsi_mr(SWEET_DSI0, 0x0A8), sweet_dsi_mr(SWEET_DSI0, 0x068),
