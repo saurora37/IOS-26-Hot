@@ -1,0 +1,539 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -226,6 +226,480 @@
+ 
+ static void sweet_mmio_wr32(uint64_t pa, uint32_t v);
+ 
++
++/*
++ * Full DSI0 re-bring-up, ported from shim/dsi.c. The kernel cannot rely on
++ * ABL's one-shot setup: once iOS takes over, the DSI link is left configured
++ * but idle and every later CTL flush hangs forever. Re-running the same
++ * PHY -> PLL -> byte/pixel clocks -> DSI ctrl -> panel DCS -> stream sequence
++ * from inside the kernel is the only way to get the panel scanning again.
++ */
++#define SWEET_DSI0	0x0AE94000ULL
++#define SWEET_PHY0	0x0AE94400ULL
++#define SWEET_PLL0	0x0AE94900ULL
++#define SWEET_DISPCC	0x0AF00000ULL
++#define SWEET_INTF1	0x0AE6B800ULL
++
++static void
++sweet_dsi_delay(uint32_t us)
++{
++	for (volatile uint32_t i = 0; i < us * 2000u; i++) {
++		__asm__ volatile("nop");
++	}
++}
++
++static void
++sweet_dsi_mw(uint64_t base, uint32_t off, uint32_t v)
++{
++	sweet_mmio_wr32(base + off, v);
++}
++
++static uint32_t
++sweet_dsi_mr(uint64_t base, uint32_t off)
++{
++	return sweet_mmio_rd32(base + off);
++}
++
++static void
++sweet_dsi_mdss_power_on(void)
++{
++	uint32_t g = sweet_dsi_mr(SWEET_DISPCC, 0x3000);
++	if (!(g & (1u << 16))) {
++		sweet_dsi_mw(SWEET_DISPCC, 0x3000, g & ~1u);
++		for (int i = 0; i < 200; i++) {
++			if (sweet_dsi_mr(SWEET_DISPCC, 0x3000) & (1u << 16)) {
++				break;
++			}
++			sweet_dsi_delay(100);
++		}
++	}
++	sweet_dsi_mw(SWEET_DISPCC, 0x2080, 1);
++	sweet_dsi_mw(SWEET_DISPCC, 0x200c, 1);
++	sweet_dsi_delay(200);
++}
++
++static void
++sweet_dsi_dispcc_clocks(void)
++{
++	sweet_dsi_mw(SWEET_DISPCC, 0x2110, 0x1);
++	sweet_dsi_mw(SWEET_DISPCC, 0x2114, 1u << 8);
++	sweet_dsi_mw(SWEET_DISPCC, 0x2028, 0x1);
++	sweet_dsi_mw(SWEET_DISPCC, 0x2098, 0x1);
++	sweet_dsi_mw(SWEET_DISPCC, 0x209C, 1u << 8);
++	sweet_dsi_mw(SWEET_DISPCC, 0x2004, 0x1);
++	sweet_dsi_mw(SWEET_DISPCC, 0x0000,
++	    sweet_dsi_mr(SWEET_DISPCC, 0x0000) | (1u << 5) | (1u << 7) | (1u << 9));
++}
++
++static const struct { uint16_t off; uint32_t val; } sweet_dsi_pll_init[] = {
++	{ 0x000, 0x00000000 },
++	{ 0x008, 0x0000003F },
++	{ 0x00C, 0x00000000 },
++	{ 0x014, 0x00000000 },
++	{ 0x01C, 0x00000080 },
++	{ 0x028, 0x00000000 },
++	{ 0x02C, 0x00000000 },
++	{ 0x030, 0x00000010 },
++	{ 0x034, 0x00000020 },
++	{ 0x038, 0x00000010 },
++	{ 0x03C, 0x00000002 },
++	{ 0x040, 0x0000001C },
++	{ 0x048, 0x00000000 },
++	{ 0x04C, 0x00000002 },
++	{ 0x050, 0x00000020 },
++	{ 0x054, 0x00000000 },
++	{ 0x058, 0x000000FF },
++	{ 0x05C, 0x00000000 },
++	{ 0x060, 0x0000000A },
++	{ 0x064, 0x00000025 },
++	{ 0x068, 0x000000BA },
++	{ 0x06C, 0x0000004F },
++	{ 0x070, 0x0000000A },
++	{ 0x074, 0x00000000 },
++	{ 0x078, 0x0000000C },
++	{ 0x07C, 0x00000020 },
++	{ 0x080, 0x00000000 },
++	{ 0x084, 0x000000FF },
++	{ 0x088, 0x00000010 },
++	{ 0x08C, 0x00000046 },
++	{ 0x098, 0x00000054 },
++	{ 0x09C, 0x00000000 },
++	{ 0x0A0, 0x00000000 },
++	{ 0x0A4, 0x00000040 },
++	{ 0x0AC, 0x00000004 },
++	{ 0x0B0, 0x00000000 },
++	{ 0x0B4, 0x00000000 },
++	{ 0x0B8, 0x00000000 },
++	{ 0x0BC, 0x00000010 },
++	{ 0x0C0, 0x00000000 },
++	{ 0x0C4, 0x00000008 },
++	{ 0x0C8, 0x00000008 },
++	{ 0x0DC, 0x00000000 },
++	{ 0x100, 0x00000003 },
++	{ 0x104, 0x00000000 },
++	{ 0x108, 0x00000000 },
++	{ 0x10C, 0x00000000 },
++	{ 0x110, 0x00000000 },
++	{ 0x114, 0x00000000 },
++	{ 0x118, 0x00000000 },
++	{ 0x11C, 0x00000000 },
++	{ 0x120, 0x00000000 },
++	{ 0x124, 0x00000000 },
++	{ 0x128, 0x00000000 },
++	{ 0x12C, 0x00000000 },
++	{ 0x130, 0x00000000 },
++	{ 0x134, 0x00000000 },
++	{ 0x138, 0x00000000 },
++	{ 0x13C, 0x00000000 },
++	{ 0x140, 0x00000000 },
++	{ 0x144, 0x00000000 },
++	{ 0x148, 0x00000000 },
++	{ 0x14C, 0x00000000 },
++	{ 0x150, 0x00000000 },
++	{ 0x154, 0x00000000 },
++	{ 0x158, 0x00000040 },
++	{ 0x15C, 0x00000040 },
++	{ 0x160, 0x0000000C },
++	{ 0x164, 0x0000000A },
++	{ 0x168, 0x000000C0 },
++	{ 0x16C, 0x00000000 },
++	{ 0x170, 0x00000054 },
++	{ 0x174, 0x00000054 },
++	{ 0x178, 0x0000004C },
++	{ 0x17C, 0x0000004C },
++	{ 0x180, 0x00000003 },
++	{ 0x184, 0x00000000 },
++	{ 0x188, 0x00000000 },
++	{ 0x18C, 0x00000000 },
++	{ 0x190, 0x00000080 },
++	{ 0x194, 0x00000006 },
++	{ 0x198, 0x00000019 },
++	{ 0x19C, 0x00000000 },
++	{ 0x1A0, 0x00000000 },
++	{ 0x1A4, 0x00000066 },
++	{ 0x1A8, 0x00000020 },
++	{ 0x1AC, 0x00000000 },
++	{ 0x1D4, 0x00000002 },
++	{ 0x1D8, 0x00000011 },
++	{ 0x1E4, 0x00000080 },
++	{ 0x1EC, 0x00000000 },
++	{ 0x1F0, 0x00000000 },
++	{ 0x214, 0x00000000 },
++	{ 0x220, 0x00000000 },
++	{ 0x224, 0x00000000 },
++	{ 0x228, 0x0000001D },
++	{ 0x22C, 0x0000001C },
++	{ 0x230, 0x000000FF },
++	{ 0x234, 0x00000022 },
++	{ 0x238, 0x00000009 },
++	{ 0x23C, 0x00000000 },
++	{ 0x240, 0x00000000 },
++	{ 0x244, 0x00000000 },
++	{ 0x248, 0x00000040 },
++	{ 0x24C, 0x00000000 },
++	{ 0x250, 0x00000010 },
++	{ 0x254, 0x00000010 },
++	{ 0x258, 0x00000001 },
++	{ 0x25C, 0x00000003 },
++};
++
++static void
++sweet_dsi_phy_timings(void)
++{
++	static const uint8_t t[11] = { 0x23, 0x06, 0x08, 0x0D, 0x0F, 0x06, 0x08, 0x06, 0x03, 0x04, 0x00 };
++	sweet_dsi_mw(SWEET_PHY0, 0x0B4, 0x00);
++	for (int i = 0; i < 11; i++) {
++		sweet_dsi_mw(SWEET_PHY0, 0x0B4 + 4 * (uint32_t)(i + 1), t[i]);
++	}
++}
++
++#define SW_MW(off, val)	sweet_dsi_mw(SWEET_PHY0, (off), (val))
++#define SW_LN(n, add)	(0x200u + 0x80u * (uint32_t)(n) + (add))
++
++static void
++sweet_dsi_phy_enable(void)
++{
++	uint32_t st = 0;
++
++	for (int i = 0; i < 1000; i++) {
++		st = sweet_dsi_mr(SWEET_PHY0, 0x140);
++		if (st & 1) {
++			break;
++		}
++		sweet_dsi_delay(10);
++	}
++
++	SW_MW(0x024, (1u << 6) | (1u << 5));
++	SW_MW(0x03C, 0x00);
++	SW_MW(0x01C, 0x00);
++	SW_MW(0x034, 0x10);
++	SW_MW(0x038, 0x32);
++	SW_MW(0x020, 0x5B);
++	SW_MW(0x110, 0x5C);
++	SW_MW(0x030, 0x00);
++	SW_MW(0x10C, 0x03);
++	SW_MW(0x0EC, 0x66);
++	SW_MW(0x104, 0x00);
++	SW_MW(0x0F4, 0x03);
++	SW_MW(0x0F8, 0x3C);
++	SW_MW(0x100, 0x55);
++	SW_MW(0x024, 0x7F);
++	SW_MW(0x0A0, 0x1F);
++	SW_MW(0x02C, 0x40);
++	SW_MW(0x014, 0x00);
++
++	sweet_dsi_phy_timings();
++
++	for (int i = 0; i < 5; i++) {
++		SW_MW(SW_LN(i, 0x14), 0);
++		SW_MW(SW_LN(i, 0x00), 0x00);
++		SW_MW(SW_LN(i, 0x04), 0x00);
++		SW_MW(SW_LN(i, 0x08), i == 4 ? 0x8A : 0x0A);
++		SW_MW(SW_LN(i, 0x10), 0);
++	}
++	SW_MW(SW_LN(0, 0x14), 0x03);
++	SW_MW(SW_LN(0, 0x18), 0x00);
++	SW_MW(SW_LN(1, 0x18), 0x00);
++	SW_MW(SW_LN(2, 0x18), 0x00);
++	SW_MW(SW_LN(3, 0x18), 0x04);
++	SW_MW(SW_LN(4, 0x18), 0x01);
++	SW_MW(SW_LN(3, 0x18), 0x05);
++	SW_MW(SW_LN(3, 0x18), 0x04);
++}
++
++static void
++sweet_dsi_pll_enable(void)
++{
++	const uint32_t dec = 57, frac = 75937;
++	uint32_t st = 0;
++
++	for (unsigned i = 0; i < sizeof(sweet_dsi_pll_init) / sizeof(sweet_dsi_pll_init[0]); i++) {
++		sweet_dsi_mw(SWEET_PLL0, sweet_dsi_pll_init[i].off, sweet_dsi_pll_init[i].val);
++	}
++
++	sweet_dsi_mw(SWEET_PLL0, 0x258, 0x01);
++	sweet_dsi_mw(SWEET_PLL0, 0x240, 0x00);
++	sweet_dsi_mw(SWEET_PLL0, 0x234, 0x21);
++	sweet_dsi_mw(SWEET_PLL0, 0x018, 0x01);
++	sweet_dsi_mw(SWEET_PLL0, 0x004, 0x03);
++	sweet_dsi_mw(SWEET_PLL0, 0x010, 0x00);
++	sweet_dsi_mw(SWEET_PLL0, 0x020, 0x00);
++	sweet_dsi_mw(SWEET_PLL0, 0x024, 0x4E);
++	sweet_dsi_mw(SWEET_PLL0, 0x044, 0x40);
++	sweet_dsi_mw(SWEET_PLL0, 0x068, 0xBA);
++	sweet_dsi_mw(SWEET_PLL0, 0x078, 0x0C);
++	sweet_dsi_mw(SWEET_PLL0, 0x0A8, 0x00);
++	sweet_dsi_mw(SWEET_PLL0, 0x0B8, 0x00);
++	sweet_dsi_mw(SWEET_PLL0, 0x0C8, 0x08);
++	sweet_dsi_mw(SWEET_PLL0, 0x160, 0x0A);
++	sweet_dsi_mw(SWEET_PLL0, 0x168, 0xC0);
++	sweet_dsi_mw(SWEET_PLL0, 0x170, 0x84);
++	sweet_dsi_mw(SWEET_PLL0, 0x170, 0x82);
++	sweet_dsi_mw(SWEET_PLL0, 0x178, 0x4C);
++	sweet_dsi_mw(SWEET_PLL0, 0x190, 0x80);
++	sweet_dsi_mw(SWEET_PLL0, 0x090, 0x29);
++	sweet_dsi_mw(SWEET_PLL0, 0x090, 0x2F);
++	sweet_dsi_mw(SWEET_PLL0, 0x094, 0x2A);
++	sweet_dsi_mw(SWEET_PLL0, 0x094, 0x30);
++	sweet_dsi_mw(SWEET_PLL0, 0x0BC, 0x12);
++	sweet_dsi_mw(SWEET_PLL0, 0x0E0, dec);
++	sweet_dsi_mw(SWEET_PLL0, 0x0E4, frac & 0xFF);
++	sweet_dsi_mw(SWEET_PLL0, 0x0E8, (frac >> 8) & 0xFF);
++	sweet_dsi_mw(SWEET_PLL0, 0x0EC, (frac >> 16) & 0x03);
++	sweet_dsi_mw(SWEET_PLL0, 0x158, 0x40);
++	sweet_dsi_mw(SWEET_PLL0, 0x194, 0x06);
++	sweet_dsi_mw(SWEET_PLL0, 0x250, 0x10);
++	sweet_dsi_mw(SWEET_PLL0, 0x248, 0x00);
++	sweet_dsi_mw(SWEET_PLL0, 0x120, 714 & 0xFF);
++	sweet_dsi_mw(SWEET_PLL0, 0x124, (714 >> 8) & 0xFF);
++	sweet_dsi_mw(SWEET_PLL0, 0x128, 302 & 0xFF);
++	sweet_dsi_mw(SWEET_PLL0, 0x12C, (302 >> 8) & 0xFF);
++	sweet_dsi_mw(SWEET_PLL0, 0x130, 2);
++	sweet_dsi_mw(SWEET_PLL0, 0x134, 0);
++	sweet_dsi_mw(SWEET_PLL0, 0x150, 0x02);
++
++	sweet_dsi_mw(SWEET_PHY0, 0x024, sweet_dsi_mr(SWEET_PHY0, 0x024) | (1u << 5));
++	sweet_dsi_mw(SWEET_PLL0, 0x028, 0xC0);
++	sweet_dsi_delay(250);
++
++	sweet_dsi_mw(SWEET_PHY0, 0x014, sweet_dsi_mr(SWEET_PHY0, 0x014) & ~0x03u);
++	sweet_dsi_mw(SWEET_PHY0, 0x03C, 0x01);
++
++	for (int i = 0; i < 400; i++) {
++		st = sweet_dsi_mr(SWEET_PLL0, 0x1B0);
++		if (st & 1) {
++			break;
++		}
++		sweet_dsi_delay(50);
++	}
++	IOLog("SWEET DSI REINIT: pll status %x\n", st);
++
++	sweet_dsi_mw(SWEET_PHY0, 0x128, 1);
++	sweet_dsi_mw(SWEET_PHY0, 0x128, 0);
++	sweet_dsi_mw(SWEET_PHY0, 0x030, 0x04);
++	sweet_dsi_mw(SWEET_PHY0, 0x014, sweet_dsi_mr(SWEET_PHY0, 0x014) | (1u << 5) | (1u << 4));
++	sweet_dsi_mw(SWEET_PHY0, 0x010, 0x32);
++}
++
++static void
++sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
++{
++	uint8_t pkt[48];
++	int len;
++
++	pkt[0] = dtype;
++	if (dtype == 0x05 || dtype == 0x15 || dtype == 0x35) {
++		pkt[1] = n > 0 ? d[0] : 0;
++		pkt[2] = n > 1 ? d[1] : 0;
++		pkt[3] = 0x80;
++		len = 4;
++	} else {
++		pkt[1] = (uint8_t)(n & 0xFF);
++		pkt[2] = (uint8_t)((n >> 8) & 0xFF);
++		pkt[3] = 0x80;
++		for (int i = 0; i < n; i++) {
++			pkt[4 + i] = d[i];
++		}
++		len = 4 + n;
++	}
++	while (len & 3) {
++		pkt[len++] = 0;
++	}
++
++	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 1);
++	sweet_dsi_delay(2);
++	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 0);
++	sweet_dsi_mw(SWEET_DSI0, 0x15C, (1u << 1) | (1u << 2) | (3u << 16));
++	for (int i = 0; i < len; i += 4) {
++		uint32_t w = (uint32_t)pkt[i] | ((uint32_t)pkt[i + 1] << 8) |
++		    ((uint32_t)pkt[i + 2] << 16) | ((uint32_t)pkt[i + 3] << 24);
++		sweet_dsi_mw(SWEET_DSI0, 0x17C, w);
++	}
++	if ((len / 4) & 1) {
++		sweet_dsi_mw(SWEET_DSI0, 0x17C, 0);
++	}
++	sweet_dsi_mw(SWEET_DSI0, 0x03C, (1u << 28) | (1u << 26));
++	sweet_dsi_mw(SWEET_DSI0, 0x090, 1);
++
++	for (int i = 0; i < 3000; i++) {
++		if (!(sweet_dsi_mr(SWEET_DSI0, 0x090) & 1)) {
++			return;
++		}
++		sweet_dsi_delay(10);
++	}
++}
++
++static void
++sweet_dsi_ctrl_init(void)
++{
++	sweet_dsi_mw(SWEET_DSI0, 0x12C, (1u << 24) | 1u);
++	sweet_dsi_delay(1000);
++	sweet_dsi_mw(SWEET_DSI0, 0x12C, 0);
++	sweet_dsi_delay(100);
++
++	uint32_t ctrl = sweet_dsi_mr(SWEET_DSI0, 0x004);
++	sweet_dsi_mw(SWEET_DSI0, 0x004, ctrl & ~0x7u);
++	uint32_t clk = sweet_dsi_mr(SWEET_DSI0, 0x11C);
++	sweet_dsi_mw(SWEET_DSI0, 0x11C, clk | 0x200B3Fu);
++	sweet_dsi_mw(SWEET_DSI0, 0x118, 1);
++	sweet_dsi_delay(2);
++	sweet_dsi_mw(SWEET_DSI0, 0x118, 0);
++	sweet_dsi_mw(SWEET_DSI0, 0x11C, clk);
++
++	sweet_dsi_mw(SWEET_DSI0, 0x054, 0x00000900);
++	sweet_dsi_mw(SWEET_DSI0, 0x0B8, 0xFFFFFFFF);
++	sweet_dsi_mw(SWEET_DSI0, 0x0BC, 0x0000FFFF);
++	sweet_dsi_mw(SWEET_DSI0, 0x0AC, 0x01000000);
++	sweet_dsi_mw(SWEET_DSI0, 0x0C8, 0x010F0F08);
++	sweet_dsi_mw(SWEET_DSI0, 0x0CC, 0x00000000);
++	sweet_dsi_mw(SWEET_DSI0, 0x0C4, 0x00000000);
++	sweet_dsi_mw(SWEET_DSI0, 0x004, (1u << 8) | 0xF0);
++	sweet_dsi_mw(SWEET_DSI0, 0x11C, 0x23F);
++	sweet_dsi_mw(SWEET_DSI0, 0x0CC, 0x00);
++	sweet_dsi_mw(SWEET_DSI0, 0x0C4, (0x0B << 8) | 0x03);
++	sweet_dsi_mw(SWEET_DSI0, 0x10C, 0xFFFFFFFF);
++	sweet_dsi_mw(SWEET_DSI0, 0x110, 0xFFFFFFFF);
++	sweet_dsi_mw(SWEET_DSI0, 0x040, 0x06100006);
++	sweet_dsi_mw(SWEET_DSI0, 0x1B8, 0x00000006);
++	sweet_dsi_mw(SWEET_DSI0, 0x044, 0x00003C2C);
++	sweet_dsi_mw(SWEET_DSI0, 0x0BC, 0x3FD08);
++	sweet_dsi_mw(SWEET_DSI0, 0x004,
++	    sweet_dsi_mr(SWEET_DSI0, 0x004) | (1u << 0) | (1u << 2));
++}
++
++struct sweet_dsi_ent { uint8_t dtype; uint8_t n; uint8_t d[14]; };
++
++static void
++sweet_dsi_panel_init(void)
++{
++	static const struct sweet_dsi_ent seq[] = {
++		{ 0x05, 1,  { 0x11 } },
++		{ 0x39, 3,  { 0xF0, 0x5A, 0x5A } },
++		{ 0x15, 2,  { 0x35, 0x00 } },
++		{ 0x39, 3,  { 0xB7, 0x01, 0x4B } },
++		{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
++		{ 0x39, 5,  { 0x2B, 0x00, 0x00, 0x09, 0x23 } },
++		{ 0x39, 3,  { 0xF0, 0x5A, 0x5A } },
++		{ 0x39, 3,  { 0xFC, 0x5A, 0x5A } },
++		{ 0x15, 2,  { 0xB0, 0x23 } },
++		{ 0x15, 2,  { 0xD1, 0x11 } },
++		{ 0x39, 12, { 0xE9, 0x11, 0x55, 0xA6, 0x75, 0xA3, 0xB9, 0xA1, 0x4A, 0x00, 0x1A, 0xB8 } },
++		{ 0x39, 7,  { 0xE1, 0x00, 0x00, 0x02, 0x02, 0x42, 0x02 } },
++		{ 0x39, 7,  { 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
++		{ 0x15, 2,  { 0xB0, 0x0C } },
++		{ 0x15, 2,  { 0xE1, 0x19 } },
++		{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
++		{ 0x39, 3,  { 0xFC, 0xA5, 0xA5 } },
++		{ 0x15, 2,  { 0x53, 0x20 } },
++		{ 0x39, 3,  { 0x51, 0x07, 0xFF } },
++		{ 0x15, 2,  { 0x55, 0x00 } },
++		{ 0x05, 1,  { 0x29 } },
++	};
++
++	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
++		sweet_dsi_send_mode(seq[i].dtype, seq[i].d, seq[i].n);
++		if (seq[i].d[0] == 0x11) {
++			sweet_dsi_delay(10000);
++		}
++		if (seq[i].d[0] == 0x55) {
++			sweet_dsi_delay(67000);
++		}
++	}
++}
++
++static void
++sweet_dsi_bringup(struct IOFramebuffer *fb)
++{
++	uint32_t stride = (uint32_t)fb->fRowBytes;
++	uint32_t sc = ((stride + 1) << 16) | 0x39;
++	uint32_t tot = ((uint32_t)fb->fHeight << 16) | (uint32_t)fb->fWidth;
++
++	IOLog("SWEET DSI REINIT: start stride %u %ux%u\n", stride,
++	    (unsigned)fb->fWidth, (unsigned)fb->fHeight);
++	sweet_dsi_mdss_power_on();
++	sweet_dsi_phy_enable();
++	sweet_dsi_pll_enable();
++	sweet_dsi_dispcc_clocks();
++	sweet_dsi_ctrl_init();
++	sweet_dsi_panel_init();
++	sweet_dsi_mw(SWEET_DSI0, 0x058, sc);
++	sweet_dsi_mw(SWEET_DSI0, 0x060, sc);
++	sweet_dsi_mw(SWEET_DSI0, 0x05C, tot);
++	sweet_dsi_mw(SWEET_DSI0, 0x064, tot);
++	sweet_dsi_mw(SWEET_INTF1, 0x090, 0x213F);
++	sweet_dsi_mw(SWEET_INTF1, 0x0A8, 0x3);
++	sweet_dsi_mw(SWEET_INTF1, 0x084, 0x1);
++	sweet_dsi_mw(SWEET_INTF1, 0x284, 0x1);
++	sweet_dsi_mw(SWEET_INTF1, 0x2B4, 0x80000001u);
++	sweet_dsi_mw(0x0AE02000ULL, 0x018, 0x3);
++	sweet_dsi_mw(0x0AE02000ULL, 0x01C, 0x1);
++	IOLog("SWEET DSI REINIT: done ctrl=%x clkst=%x lane=%x ack=%x phy=%x pll=%x flush=%x\n",
++	    sweet_dsi_mr(SWEET_DSI0, 0x004), sweet_dsi_mr(SWEET_DSI0, 0x120),
++	    sweet_dsi_mr(SWEET_DSI0, 0x0A8), sweet_dsi_mr(SWEET_DSI0, 0x068),
++	    sweet_dsi_mr(SWEET_PHY0, 0x140), sweet_dsi_mr(SWEET_PLL0, 0x1B0),
++	    sweet_dsi_mr(0x0AE02000ULL, 0x018));
++}
++
+ static void
+ sweet_fb_probe_mdss(void)
+ {
+@@ -378,6 +852,7 @@
+ static int sweet_fb_nobzero;
+ static int sweet_fb_pixlog;
+ static uint32_t sweet_fb_kick;	/* >0: CTL flush + INTF1 re-arm every N vsyncs */
++static bool sweet_fb_reinited;	/* one-shot full DSI re-bring-up */
+ static uint32_t sweet_fb_clock;	/* >0: repaint the panel with the next palette colour every N seconds */
+ static uint32_t sweet_fb_dsiwatch;	/* >0: log DSI/PHY/PLL registers every N seconds */
+ static uint32_t sweet_fb_revote;	/* >0: re-enable DISPCC clocks every second */
+@@ -613,13 +1088,47 @@
+ 		    sweet_mmio_rd32(0x0AF02028ULL), sweet_mmio_rd32(0x0AF02004ULL),
+ 		    sweet_mmio_rd32(0x0AF00000ULL));
+ 	}
++	if (sweet_fb_kick != 0 && !sweet_fb_reinited && count >= sweet_fb_kick * 2) {
++		/*
++		 * The panel is already dark by now: ABL's link setup does not
++		 * survive iOS taking over, so re-run the whole shim bring-up
++		 * (PHY, PLL, clocks, ctrl, panel DCS, stream, INTF, flush) once.
++		 */
++		sweet_fb_reinited = true;
++		sweet_dsi_bringup(fb);
++	}
+ 	if (sweet_fb_kick != 0 && (count % sweet_fb_kick) == 0) {
+ 		/*
+ 		 * Command-mode panel: the DSI stream carries one frame per CTL flush and
+ 		 * INTF1's auto-refresh latches a single frame, so a panel that stops
+ 		 * refreshing keeps the frame it last received. Re-flush the CTL and
+ 		 * re-arm INTF1 exactly like shim/dsi.c dsi_kick()+dsi_intf_cmd_on().
++		 *
++		 * A stuck CTL flush (the bit never clears) means the DSI command engine
++		 * never drained the frame: the panel gets a partial frame and blanks.
++		 * Drop the pending flush and re-arm the DSI command-mode path the way
++		 * shim/dsi.c ctrl_init()+dsi_setup_stream() did before pushing again.
+ 		 */
++		uint32_t stuck = sweet_mmio_rd32(0x0AE02000ULL + 0x018);
++		if (stuck != 0) {
++			sweet_mmio_wr32(0x0AE02000ULL + 0x018, 0);
++			sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0);
++		}
++		{
++			uint32_t stride = (uint32_t)fb->fRowBytes;
++			uint32_t sc = ((stride + 1) << 16) | 0x39;
++			uint32_t tot = ((uint32_t)fb->fHeight << 16) | (uint32_t)fb->fWidth;
++			sweet_mmio_wr32(0x0AE94000ULL + 0x058, sc);	/* STREAM0_CTRL */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x060, sc);	/* STREAM1_CTRL */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x05C, tot);	/* STREAM0_TOTAL */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x064, tot);	/* STREAM1_TOTAL */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x040, 0x06100006); /* CMD_MDP_CTRL */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x1B8, 0x00000006); /* CMD_MDP_CTRL2 */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x044, 0x00003C2C); /* MDP DCS 0x2C/0x3C */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x0BC, 0x0003FD08); /* HS_TIMER */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x004,
++			    sweet_mmio_rd32(0x0AE94000ULL + 0x004) | (1u << 0) | (1u << 2));
++		}
+ 		sweet_mmio_wr32(0x0AE6B800ULL + 0x084, 0x1);		/* CMD_MODE_TRIG */
+ 		sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1);		/* TEAR_EN */
+ 		sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);	/* AUTOREFRESH */
