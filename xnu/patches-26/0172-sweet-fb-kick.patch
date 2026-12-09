@@ -1,0 +1,58 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -377,6 +377,7 @@
+ static uint32_t sweet_fb_gpustride;
+ static int sweet_fb_nobzero;
+ static int sweet_fb_pixlog;
++static uint32_t sweet_fb_kick;	/* >0: CTL flush + INTF1 re-arm every N vsyncs */
+ 
+ bool
+ AppleCLCD::start(IOService *provider)
+@@ -459,6 +460,10 @@
+ 	PE_parse_boot_argn("sweetfb_gpustride", &sweet_fb_gpustride, sizeof(sweet_fb_gpustride));
+ 	PE_parse_boot_argn("sweetfb_nobzero", &sweet_fb_nobzero, sizeof(sweet_fb_nobzero));
+ 	PE_parse_boot_argn("sweetfb_pixlog", &sweet_fb_pixlog, sizeof(sweet_fb_pixlog));
++	PE_parse_boot_argn("sweetfb_kick", &sweet_fb_kick, sizeof(sweet_fb_kick));
++	if (sweet_fb_kick != 0) {
++		IOLog("SWEET FB: kick every %u vsyncs (CTL flush + INTF1 re-arm)\n", sweet_fb_kick);
++	}
+ 	if (sweet_fb_paint != 0) {
+ 		for (uint32_t y = 0; y < fHeight; y++) {
+ 			uint32_t *row = (uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+@@ -543,6 +548,19 @@
+ 		fb->fNextVsync = now + fb->fVsyncAbs;
+ 	}
+ 	sender->wakeAtTime(fb->fNextVsync);
++	if (sweet_fb_kick != 0 && (count % sweet_fb_kick) == 0) {
++		/*
++		 * Command-mode panel: the DSI stream carries one frame per CTL flush and
++		 * INTF1's auto-refresh latches a single frame, so a panel that stops
++		 * refreshing keeps the frame it last received. Re-flush the CTL and
++		 * re-arm INTF1 exactly like shim/dsi.c dsi_kick()+dsi_intf_cmd_on().
++		 */
++		sweet_mmio_wr32(0x0AE6B800ULL + 0x084, 0x1);		/* CMD_MODE_TRIG */
++		sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1);		/* TEAR_EN */
++		sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);	/* AUTOREFRESH */
++		sweet_mmio_wr32(0x0AE02000ULL + 0x018, 0x3);		/* flush CTL + LM0 */
++		sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1);		/* start */
++	}
+ 	if ((count % 300) == 0) {
+ 		/* Every 5 s: frames backboardd swapped, frames copied to the panel. */
+ 		IOLockLock(fb->fLock);
+@@ -579,6 +597,16 @@
+ 			IOLog("SWEET FB: 5s: %llu swaps (%llu.%llu fps), %llu panel copies, avg copy %llu us\n",
+ 			    swaps, swaps / 5, (swaps * 2) % 10, presents, avg_us);
+ 		}
++		if (sweet_fb_kick != 0) {
++			IOLog("SWEET FB: kick %u intf en=%x tear=%x ar=%x ctl top=%x flush=%x start=%x\n",
++			    sweet_fb_kick,
++			    sweet_mmio_rd32(0x0AE6B800ULL + 0x000),
++			    sweet_mmio_rd32(0x0AE6B800ULL + 0x284),
++			    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4),
++			    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
++			    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
++			    sweet_mmio_rd32(0x0AE02000ULL + 0x01C));
++		}
+ 	}
+ 	/*
+ 	 * CA::WindowServer::IOMFBServer::vsync_callback(fb, a1, a2, a3, refcon): a1 only goes to kdebug, a2 is
