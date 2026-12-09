@@ -1,6 +1,6 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -1,19 +1,13 @@
+@@ -616,19 +616,13 @@
  	if (sweet_fb_kick != 0 && (count % sweet_fb_kick) == 0) {
  		if (sweet_fb_fwflip) {
  			uint64_t mdp = 0x0AE00000ULL;
@@ -21,7 +21,7 @@
  			sweet_mmio_wr32(mdp + 0x5014, (uint32_t)fb->fPhys);
  			sweet_mmio_wr32(mdp + 0x2018, 0x1);	/* VIG0 flush only */
  			if (!(ar & 0x80000000u)) {
-@@ -25,10 +19,7 @@
+@@ -640,10 +634,7 @@
  				fl = sweet_mmio_rd32(mdp + 0x2018);
  			}
  			top = sweet_mmio_rd32(mdp + 0x2014);
