@@ -1,0 +1,66 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1134,36 +1134,40 @@
+ 			    fl, top, ar, sweet_mmio_rd32(mdp + 0x6B800 + 0x284));
+ 		} else {
+ 		static bool sweet_dsi_reinited_once;
++		static int sweet_legacy_dbg;
++		uint32_t fl0;
++
+ 		if (!sweet_dsi_reinited_once) {
+ 			sweet_dsi_reinited_once = true;
+ 			sweet_dsi_reinit((uint32_t)fb->fWidth,
+ 			    (uint32_t)fb->fHeight, (uint32_t)fb->fRowBytes);
+ 		}
+-		uint32_t stuck = sweet_mmio_rd32(0x0AE02000ULL + 0x018);
+-		if (stuck != 0) {
+-			sweet_mmio_wr32(0x0AE02000ULL + 0x018, 0);
+-			sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0);
++		/*
++		 * 0180: the re-init already pushed one frame (flush drained).
++		 * From here on only re-point VIG0 at our buffer and flush when
++		 * the previous one has retired; re-arming INTF or DSI per kick
++		 * is what wedged the flush at 3.
++		 */
++		fl0 = sweet_mmio_rd32(0x0AE02000ULL + 0x018);
++		sweet_mmio_wr32(0x0AE05014ULL, (uint32_t)fb->fPhys);
++		if (fl0 == 0) {
++			sweet_mmio_wr32(0x0AE02018ULL, 0x1);
+ 		}
+-		{
+-			uint32_t stride = (uint32_t)fb->fRowBytes;
+-			uint32_t sc = ((stride + 1) << 16) | 0x39;
+-			uint32_t tot = ((uint32_t)fb->fHeight << 16) | (uint32_t)fb->fWidth;
+-			sweet_mmio_wr32(0x0AE94000ULL + 0x058, sc);
+-			sweet_mmio_wr32(0x0AE94000ULL + 0x060, sc);
+-			sweet_mmio_wr32(0x0AE94000ULL + 0x05C, tot);
+-			sweet_mmio_wr32(0x0AE94000ULL + 0x064, tot);
+-			sweet_mmio_wr32(0x0AE94000ULL + 0x040, 0x06100006);
+-			sweet_mmio_wr32(0x0AE94000ULL + 0x1B8, 0x00000006);
+-			sweet_mmio_wr32(0x0AE94000ULL + 0x044, 0x00003C2C);
+-			sweet_mmio_wr32(0x0AE94000ULL + 0x0BC, 0x0003FD08);
+-			sweet_mmio_wr32(0x0AE94000ULL + 0x004,
+-			    sweet_mmio_rd32(0x0AE94000ULL + 0x004) | (1u << 0) | (1u << 2));
++		IODelay(500);
++		if (sweet_legacy_dbg < 6) {
++			char m[96];
++			int ml;
++
++			sweet_legacy_dbg++;
++			ml = snprintf(m, sizeof(m), "0180 fl0=%x fl=%x src=%08x ar=%08x\n",
++			    fl0, sweet_mmio_rd32(0x0AE02018ULL),
++			    sweet_mmio_rd32(0x0AE05014ULL),
++			    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4));
++			sweet_fb_dump_write(0, m, ml);
++			IOLog("SWEET LEGACY: fl0=%x fl=%x ar=%08x\n", fl0,
++			    sweet_mmio_rd32(0x0AE02018ULL),
++			    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4));
+ 		}
+-		sweet_mmio_wr32(0x0AE6B800ULL + 0x084, 0x1);
+-		sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1);
+-		sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
+-		sweet_mmio_wr32(0x0AE02000ULL + 0x018, 0x3);
+-		sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1);
+ 		}
+ 	}
+ 	if (sweet_fb_dsiwatch != 0 && (count % 60) == 0) {
