@@ -1,0 +1,35 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -619,7 +619,32 @@
+ 		 * INTF1's auto-refresh latches a single frame, so a panel that stops
+ 		 * refreshing keeps the frame it last received. Re-flush the CTL and
+ 		 * re-arm INTF1 exactly like shim/dsi.c dsi_kick()+dsi_intf_cmd_on().
++		 *
++		 * A stuck CTL flush (the bit never clears) means the DSI command engine
++		 * never drained the frame: the panel gets a partial frame and blanks.
++		 * Drop the pending flush and re-arm the DSI command-mode path the way
++		 * shim/dsi.c ctrl_init()+dsi_setup_stream() did before pushing again.
+ 		 */
++		uint32_t stuck = sweet_mmio_rd32(0x0AE02000ULL + 0x018);
++		if (stuck != 0) {
++			sweet_mmio_wr32(0x0AE02000ULL + 0x018, 0);
++			sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0);
++		}
++		{
++			uint32_t stride = (uint32_t)fb->fRowBytes;
++			uint32_t sc = ((stride + 1) << 16) | 0x39;
++			uint32_t tot = ((uint32_t)fb->fHeight << 16) | (uint32_t)fb->fWidth;
++			sweet_mmio_wr32(0x0AE94000ULL + 0x058, sc);	/* STREAM0_CTRL */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x060, sc);	/* STREAM1_CTRL */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x05C, tot);	/* STREAM0_TOTAL */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x064, tot);	/* STREAM1_TOTAL */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x040, 0x06100006); /* CMD_MDP_CTRL */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x1B8, 0x00000006); /* CMD_MDP_CTRL2 */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x044, 0x00003C2C); /* MDP DCS 0x2C/0x3C */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x0BC, 0x0003FD08); /* HS_TIMER */
++			sweet_mmio_wr32(0x0AE94000ULL + 0x004,
++			    sweet_mmio_rd32(0x0AE94000ULL + 0x004) | (1u << 0) | (1u << 2));
++		}
+ 		sweet_mmio_wr32(0x0AE6B800ULL + 0x084, 0x1);		/* CMD_MODE_TRIG */
+ 		sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1);		/* TEAR_EN */
+ 		sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);	/* AUTOREFRESH */
