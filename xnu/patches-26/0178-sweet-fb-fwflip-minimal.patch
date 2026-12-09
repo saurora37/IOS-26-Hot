@@ -1,0 +1,36 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1,19 +1,13 @@
+ 	if (sweet_fb_kick != 0 && (count % sweet_fb_kick) == 0) {
+ 		if (sweet_fb_fwflip) {
+ 			uint64_t mdp = 0x0AE00000ULL;
+-			uint32_t gcc_a = sweet_mmio_rd32(0x010B00CULL);
+-			uint32_t gcc_b = sweet_mmio_rd32(0x0127004ULL);
+-			uint32_t dcc = sweet_mmio_rd32(0x0AF02080ULL);
+ 			uint32_t ar = sweet_mmio_rd32(mdp + 0x6B800 + 0x2B4);
+ 			uint32_t src0 = sweet_mmio_rd32(mdp + 0x5014);
+ 			uint32_t stride0 = sweet_mmio_rd32(mdp + 0x5024);
+ 			uint32_t size0 = sweet_mmio_rd32(mdp + 0x5000);
+-			uint32_t fl, top, irq;
++			uint32_t fl, top;
+ 			int w;
+ 
+-			sweet_mmio_wr32(0x010B00CULL, gcc_a | 1u);
+-			sweet_mmio_wr32(0x0127004ULL, gcc_b | 1u);
+-			sweet_mmio_wr32(0x0AF02080ULL, dcc | 1u);
+ 			sweet_mmio_wr32(mdp + 0x5014, (uint32_t)fb->fPhys);
+ 			sweet_mmio_wr32(mdp + 0x2018, 0x1);	/* VIG0 flush only */
+ 			if (!(ar & 0x80000000u)) {
+@@ -25,10 +19,7 @@
+ 				fl = sweet_mmio_rd32(mdp + 0x2018);
+ 			}
+ 			top = sweet_mmio_rd32(mdp + 0x2014);
+-			irq = sweet_mmio_rd32(mdp + 0x6E804ULL);
+-			IOLog("SWEET FWFLIP: src=%08x->%08x stride=%08x size=%08x flush=%x top=%x irq=%x ar=%08x tear=%x gccA=%08x gccB=%08x dispcc=%08x\n",
++			IOLog("SWEET FWFLIP: src=%08x->%08x stride=%08x size=%08x flush=%x top=%x ar=%08x tear=%x\n",
+ 			    src0, sweet_mmio_rd32(mdp + 0x5014), stride0, size0,
+-			    fl, top, irq, ar, sweet_mmio_rd32(mdp + 0x6B800 + 0x284),
+-			    sweet_mmio_rd32(0x010B00CULL), sweet_mmio_rd32(0x0127004ULL),
+-			    sweet_mmio_rd32(0x0AF02080ULL));
++			    fl, top, ar, sweet_mmio_rd32(mdp + 0x6B800 + 0x284));
+ 		} else {
