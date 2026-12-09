@@ -1,0 +1,58 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -374,6 +374,9 @@
+ static uint32_t sweet_fb_paint;
+ static int sweet_fb_ignorepower;
+ static int sweet_fb_nogpu;
++static uint32_t sweet_fb_gpustride;
++static int sweet_fb_nobzero;
++static int sweet_fb_pixlog;
+ 
+ bool
+ AppleCLCD::start(IOService *provider)
+@@ -453,6 +456,9 @@
+ 	PE_parse_boot_argn("sweetfb_paint", &sweet_fb_paint, sizeof(sweet_fb_paint));
+ 	PE_parse_boot_argn("sweetfb_ignorepower", &sweet_fb_ignorepower, sizeof(sweet_fb_ignorepower));
+ 	PE_parse_boot_argn("sweetfb_nogpu", &sweet_fb_nogpu, sizeof(sweet_fb_nogpu));
++	PE_parse_boot_argn("sweetfb_gpustride", &sweet_fb_gpustride, sizeof(sweet_fb_gpustride));
++	PE_parse_boot_argn("sweetfb_nobzero", &sweet_fb_nobzero, sizeof(sweet_fb_nobzero));
++	PE_parse_boot_argn("sweetfb_pixlog", &sweet_fb_pixlog, sizeof(sweet_fb_pixlog));
+ 	if (sweet_fb_paint != 0) {
+ 		for (uint32_t y = 0; y < fHeight; y++) {
+ 			uint32_t *row = (uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+@@ -881,13 +887,16 @@
+ 		return gpu_fallback(6, "GPU mapping failed");
+ 	}
+ 	if (!fGPU) {
++		uint32_t stride = sweet_fb_gpustride ? sweet_fb_gpustride : SWEET_FB_GPU_ROWBYTES;
+ 		IOLockLock(fLock);
+-		sweet_gpu_panel_stride(SWEET_FB_GPU_ROWBYTES);
+-		fRowBytes = SWEET_FB_GPU_ROWBYTES;
+-		bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
++		sweet_gpu_panel_stride(stride);
++		fRowBytes = stride;
++		if (!sweet_fb_nobzero) {
++			bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
++		}
+ 		fGPU = true;
+ 		IOLockUnlock(fLock);
+-		IOLog("SWEET FB: frames now scaled to fit by the GPU (panel stride %u)\n", fRowBytes);
++		IOLog("SWEET FB: GPU present stride %u (arg %u, nobzero %d)\n", stride, sweet_fb_gpustride, sweet_fb_nobzero);
+ 	}
+ 	static int always_clean = -1;
+ 	if (always_clean < 0) {
+@@ -918,6 +927,14 @@
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	if (sweet_fb_pixlog) {
++		static uint32_t plog;
++		if ((plog++ % 120) == 0) {
++			uint32_t *p = (uint32_t *)fPixels;
++			IOLog("SWEET PIX: %08x %08x %08x %08x stride %u\n",
++			    p[0], p[1000], p[(fRowBytes / 4) * 1170], p[(fRowBytes / 4) * 2339], fRowBytes);
++		}
++	}
+ 
+ 
+ 	if (!fConsolePaused) {
