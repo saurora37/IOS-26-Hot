@@ -1,0 +1,80 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -379,6 +379,8 @@
+ static int sweet_fb_pixlog;
+ static uint32_t sweet_fb_kick;	/* >0: CTL flush + INTF1 re-arm every N vsyncs */
+ static uint32_t sweet_fb_clock;	/* >0: repaint the panel with the next palette colour every N seconds */
++static uint32_t sweet_fb_dsiwatch;	/* >0: log DSI/PHY/PLL registers every N seconds */
++static uint32_t sweet_fb_revote;	/* >0: re-enable DISPCC clocks every second */
+ 
+ bool
+ AppleCLCD::start(IOService *provider)
+@@ -469,6 +471,14 @@
+ 	if (sweet_fb_clock != 0) {
+ 		IOLog("SWEET FB: colour clock every %u s\n", sweet_fb_clock);
+ 	}
++	PE_parse_boot_argn("sweetfb_dsiwatch", &sweet_fb_dsiwatch, sizeof(sweet_fb_dsiwatch));
++	if (sweet_fb_dsiwatch != 0) {
++		IOLog("SWEET FB: dsi watch every %u s\n", sweet_fb_dsiwatch);
++	}
++	PE_parse_boot_argn("sweetfb_revote", &sweet_fb_revote, sizeof(sweet_fb_revote));
++	if (sweet_fb_revote != 0) {
++		IOLog("SWEET FB: dispcc revote every 1 s\n");
++	}
+ 	if (sweet_fb_paint != 0) {
+ 		for (uint32_t y = 0; y < fHeight; y++) {
+ 			uint32_t *row = (uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+@@ -576,6 +586,33 @@
+ 			IOLog("SWEET CLOCK: step %u colour %08x\n", step, c);
+ 		}
+ 	}
++	if (sweet_fb_revote != 0 && (count % 60) == 0) {
++		/*
++		 * Bring DISPCC back up the way shim/dsi.c mdss_power_on()+dispcc_clocks()
++		 * did at boot: GDSC on, mdss ahb/mdp clocks on, dsi0 byte/pclk branches on.
++		 * If userspace power management gated the display clocks, this revives
++		 * the pipe and the following CTL flush pushes a fresh frame.
++		 */
++		uint32_t g = sweet_mmio_rd32(0x0AF03000ULL);
++		if (g & (1u << 16)) {
++			sweet_mmio_wr32(0x0AF03000ULL, g & ~1u);
++			sweet_mmio_wr32(0x0AF02080ULL, 1);	/* mdss_ahb_clk */
++			sweet_mmio_wr32(0x0AF0200CULL, 1);	/* mdss_mdp_clk */
++			sweet_mmio_wr32(0x0AF02110ULL, 1);	/* byte0 src */
++			sweet_mmio_wr32(0x0AF02114ULL, 1u << 8);
++			sweet_mmio_wr32(0x0AF02028ULL, 1);	/* byte0 branch */
++			sweet_mmio_wr32(0x0AF02098ULL, 1);	/* pclk0 src */
++			sweet_mmio_wr32(0x0AF0209CULL, 1u << 8);
++			sweet_mmio_wr32(0x0AF02004ULL, 1);	/* pclk0 branch */
++			sweet_mmio_wr32(0x0AF00000ULL,
++			    sweet_mmio_rd32(0x0AF00000ULL) | (1u << 5) | (1u << 7) | (1u << 9));
++			g = sweet_mmio_rd32(0x0AF03000ULL);
++		}
++		IOLog("SWEET FB: revote gdsc=%08x ahb=%08x mdp=%08x byte=%x pclk=%x misc=%x\n",
++		    g, sweet_mmio_rd32(0x0AF02080ULL), sweet_mmio_rd32(0x0AF0200CULL),
++		    sweet_mmio_rd32(0x0AF02028ULL), sweet_mmio_rd32(0x0AF02004ULL),
++		    sweet_mmio_rd32(0x0AF00000ULL));
++	}
+ 	if (sweet_fb_kick != 0 && (count % sweet_fb_kick) == 0) {
+ 		/*
+ 		 * Command-mode panel: the DSI stream carries one frame per CTL flush and
+@@ -589,6 +626,19 @@
+ 		sweet_mmio_wr32(0x0AE02000ULL + 0x018, 0x3);		/* flush CTL + LM0 */
+ 		sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1);		/* start */
+ 	}
++	if (sweet_fb_dsiwatch != 0 && (count % 60) == 0) {
++		IOLog("SWEET DSI: ctrl=%08x clkst=%08x lane=%08x ack=%08x phy=%08x pll=%08x intf=%08x ctl=%08x flush=%08x start=%08x\n",
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x004),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x120),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x0A8),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x068),
++		    sweet_mmio_rd32(0x0AE94400ULL + 0x140),
++		    sweet_mmio_rd32(0x0AE94900ULL + 0x0A8),
++		    sweet_mmio_rd32(0x0AE6B800ULL + 0x000),
++		    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
++		    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
++		    sweet_mmio_rd32(0x0AE02000ULL + 0x01C));
++	}
+ 	if ((count % 300) == 0) {
+ 		/* Every 5 s: frames backboardd swapped, frames copied to the panel. */
+ 		IOLockLock(fb->fLock);
