@@ -1,0 +1,1 @@
+$(cat /tmp/p83/0183-stage-kick-ar.sh)
