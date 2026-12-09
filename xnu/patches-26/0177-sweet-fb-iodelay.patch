@@ -1,0 +1,13 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index cc1a9ae..2f634af 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -638,7 +638,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			}
+ 			fl = sweet_mmio_rd32(mdp + 0x2018);
+ 			for (w = 0; w < 500 && (fl & 1u); w++) {
+-				sweet_dsi_delay(100);
++				IODelay(100);
+ 				fl = sweet_mmio_rd32(mdp + 0x2018);
+ 			}
+ 			top = sweet_mmio_rd32(mdp + 0x2014);
