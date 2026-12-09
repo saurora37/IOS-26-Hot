@@ -1,0 +1,51 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -378,6 +378,7 @@
+ static int sweet_fb_nobzero;
+ static int sweet_fb_pixlog;
+ static uint32_t sweet_fb_kick;	/* >0: CTL flush + INTF1 re-arm every N vsyncs */
++static uint32_t sweet_fb_clock;	/* >0: repaint the panel with the next palette colour every N seconds */
+ 
+ bool
+ AppleCLCD::start(IOService *provider)
+@@ -464,6 +465,10 @@
+ 	if (sweet_fb_kick != 0) {
+ 		IOLog("SWEET FB: kick every %u vsyncs (CTL flush + INTF1 re-arm)\n", sweet_fb_kick);
+ 	}
++	PE_parse_boot_argn("sweetfb_clock", &sweet_fb_clock, sizeof(sweet_fb_clock));
++	if (sweet_fb_clock != 0) {
++		IOLog("SWEET FB: colour clock every %u s\n", sweet_fb_clock);
++	}
+ 	if (sweet_fb_paint != 0) {
+ 		for (uint32_t y = 0; y < fHeight; y++) {
+ 			uint32_t *row = (uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+@@ -548,6 +553,29 @@
+ 		fb->fNextVsync = now + fb->fVsyncAbs;
+ 	}
+ 	sender->wakeAtTime(fb->fNextVsync);
++	if (sweet_fb_clock != 0) {
++		/*
++		 * Colour clock: the panel shows one flat colour per step, cycling through
++		 * a fixed palette, so the last colour visible before the screen dies gives
++		 * the exact second it died (no need to trust a stopwatch).
++		 */
++		static const uint32_t palette[8] = {
++			0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu,
++			0xFFFFFF00u, 0xFFFF00FFu, 0xFF00FFFFu, 0xFF404040u,
++		};
++		uint32_t period = sweet_fb_clock * 60u;		/* vsyncs per colour */
++		if (period != 0 && (count % period) == 0) {
++			uint32_t step = (uint32_t)(count / period);
++			uint32_t c = palette[step & 7u];
++			for (uint32_t y = 0; y < fb->fHeight; y++) {
++				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
++				for (uint32_t x = 0; x < fb->fWidth; x++) {
++					row[x] = c;
++				}
++			}
++			IOLog("SWEET CLOCK: step %u colour %08x\n", step, c);
++		}
++	}
+ 	if (sweet_fb_kick != 0 && (count % sweet_fb_kick) == 0) {
+ 		/*
+ 		 * Command-mode panel: the DSI stream carries one frame per CTL flush and
