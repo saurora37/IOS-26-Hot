@@ -1,0 +1,51 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -3324,4 +3324,48 @@
+ 			sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm);
+ 			break;
+ 		}
++		case 78: {
++			#define PW_R(a) sweet_mmio_rd32((uint64_t)(a))
++			#define PW_W(a, v) sweet_mmio_wr32((uint64_t)(a), (uint32_t)(v))
++			char pm[288]; int pl; int pok = 0, pto = 0, pi;
++			unsigned char pkt[16]; int j, len;
++			auto dsend = [&](unsigned char dt, unsigned char a0, unsigned char a1) -> int {
++				pkt[0] = dt;
++				if (dt == 0x05 || dt == 0x15 || dt == 0x35) {
++					pkt[1] = a0; pkt[2] = a1; len = 3;
++				} else {
++					pkt[1] = 1; pkt[2] = 0; pkt[3] = a0; len = 4;
++				}
++				while (len & 3) pkt[len++] = 0;
++				PW_W(0x0AE9404CULL, (uint32_t)len);
++				for (j = 0; j < len; j += 4) {
++					uint32_t v = (uint32_t)pkt[j] | ((uint32_t)pkt[j+1] << 8) |
++					             ((uint32_t)pkt[j+2] << 16) | ((uint32_t)pkt[j+3] << 24);
++					PW_W(0x0AE94038ULL, v);
++				}
++				PW_W(0x0AE9403CULL, 0x00100008u);
++				PW_W(0x0AE94090ULL, 1u);
++				for (j = 0; j < 300; j++) {
++					if (!(PW_R(0x0AE94090ULL) & 1u)) return 0;
++					sweet_dsi_delay(10);
++				}
++				return -1;
++			};
++			PW_W(0x0AE94004ULL, (PW_R(0x0AE94004ULL) & ~0x7u) | 0x5u);
++			PW_W(0x0AE9411CULL, 0x23Fu);
++			PW_W(0x0AE94110ULL, 0xFFFFFFFFu);
++			{ static const unsigned char cmd[4][3] = { {0x11,0x00,0x00}, {0x51,0xFF,0x00}, {0x29,0x00,0x00}, {0x35,0x00,0x00} };
++			  for (pi = 0; pi < 4; pi++) {
++				int rr = dsend(cmd[pi][0], cmd[pi][1], cmd[pi][2]);
++				if (rr) pto++; else pok++;
++				pl = snprintf(pm, sizeof(pm), "QD i=%d t=%02x rr=%d trig=%x ack=%x fifo=%x len=%x",
++				    pi, cmd[pi][0], rr, PW_R(0x0AE94090ULL), PW_R(0x0AE94068ULL), PW_R(0x0AE9400CULL), PW_R(0x0AE9404CULL));
++				sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm);
++				if (cmd[pi][0] == 0x11) sweet_dsi_delay(120000);
++			  } }
++			pl = snprintf(pm, sizeof(pm), "QD done ok=%d to=%d ctrl=%x clk=%x lane=%x phy=%x",
++			    pok, pto, PW_R(0x0AE94004ULL), PW_R(0x0AE9411CULL), PW_R(0x0AE940A8ULL), PW_R(0x0AE94400ULL));
++			sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm);
++			break;
++		}
+ 		case 68:
