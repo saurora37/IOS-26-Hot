@@ -1,0 +1,69 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -3672,4 +3672,66 @@
+ 			#undef ZW
+ 			break;
+ 		}
++		case 91: {
++			#define YR(a) sweet_mmio_rd32((uint64_t)(a))
++			#define YW(a, v) sweet_mmio_wr32((uint64_t)(a), (uint32_t)(v))
++			char ym[200]; int yl;
++			auto ylog = [&](const char *tag) {
++				yl = snprintf(ym, sizeof(ym), "%s ctrl=%x st=%x len=%x fifo=%x ack=%x pll=%x",
++				    tag, YR(0x0AE94004ULL), YR(0x0AE94008ULL), YR(0x0AE9404CULL),
++				    YR(0x0AE94038ULL), YR(0x0AE94068ULL), YR(0x0AE94AB0ULL));
++				sweet_fb_dump_write(0, ym, yl); IOLog("%s", ym);
++			};
++			auto ysend = [&](unsigned char a0, unsigned char a1) -> int {
++				uint32_t w;
++				YW(0x0AE941ECULL, 1); sweet_dsi_delay(2); YW(0x0AE941ECULL, 0);
++				YW(0x0AE9415CULL, (1u << 1) | (1u << 2) | (3u << 16));
++				w = 0x80000015u | ((uint32_t)a1 << 8) | ((uint32_t)a0 << 16);
++				YW(0x0AE9417CULL, w);
++				YW(0x0AE9404CULL, 4u);
++				YW(0x0AE9403CULL, 0x00100008u);
++				YW(0x0AE94090ULL, 1u);
++				for (int q = 0; q < 600; q++) {
++					if (!(YR(0x0AE94090ULL) & 1u)) return 0;
++					sweet_dsi_delay(10);
++				}
++				return -1;
++			};
++			ylog("YA");
++			YW(0x0AE94110ULL, 0xFFFFFFFFu);
++			{
++				uint32_t yc = YR(0x0AE94004ULL);
++				uint32_t yk = YR(0x0AE9411CULL);
++				YW(0x0AE94004ULL, yc & ~0x7u);
++				YW(0x0AE9411CULL, yk | 0x200B3Fu);
++				YW(0x0AE94118ULL, 1u); sweet_dsi_delay(5); YW(0x0AE94118ULL, 0u);
++				YW(0x0AE9411CULL, 0x23Fu);
++				YW(0x0AE94004ULL, 0x1F5u);
++			}
++			ylog("YB");
++			if (YR(0x0AE94008ULL) & 0x4u) {
++				YW(0x0AE9412CULL, (1u << 24) | 1u);
++				sweet_dsi_delay(1000);
++				YW(0x0AE9412CULL, 0u);
++				sweet_dsi_delay(500);
++			}
++			ylog("YC");
++			{
++				int y0 = ysend(0x11, 0x00);
++				yl = snprintf(ym, sizeof(ym), "YD s11 rr=%d st=%x ack=%x", y0,
++				    YR(0x0AE94008ULL), YR(0x0AE94068ULL));
++				sweet_fb_dump_write(0, ym, yl); IOLog("%s", ym);
++				sweet_dsi_delay(120000);
++				if (y0 == 0) {
++					int y1 = ysend(0x29, 0x00);
++					yl = snprintf(ym, sizeof(ym), "YE s29 rr=%d st=%x ack=%x", y1,
++					    YR(0x0AE94008ULL), YR(0x0AE94068ULL));
++					sweet_fb_dump_write(0, ym, yl); IOLog("%s", ym);
++					ylog("YF");
++				}
++			}
++			#undef YR
++			#undef YW
++			break;
++		}
+ 		case 68:
