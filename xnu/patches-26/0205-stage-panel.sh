@@ -1,0 +1,46 @@
+#!/bin/bash
+# 0205: kick mode 74 - 用 TPG 通道 + trigger 自清判据重发原厂面板序列(含 0x11/0x29)
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT="$DIR/0205-sweet-fb-panel.sh.patch"
+cat > "$OUT" <<'B64EOF'
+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
+Xvcfp6+r6XERAAA=
+B64EOF
+python3 - "$OUT" <<'PYEOF'
+import base64, gzip, sys
+p = sys.argv[1]
+raw = open(p, 'rb').read().strip()
+open(p, 'wb').write(gzip.decompress(base64.b64decode(raw)))
+PYEOF
+echo "0205: generated $OUT ($(wc -c < "$OUT") bytes)"
