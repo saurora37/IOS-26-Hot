@@ -1,0 +1,75 @@
+#!/bin/bash
+# 0195: kick mode 40-43 - reorder the init so the DSI PHY survives.
+# 0194 m36 phase probes: h0 (mdss on) pll=0x82 lk=0x51 / h1 (PHY static) lock
+# drops to 0x22 then h2 brings it back to 0x51 / h3 (after PLL table + DISPCC
+# latch) still 0x82+0x51 and lc moving / h4 (after DSI host re-arm + stream)
+# everything reads zero. So the DSI host re-arm is what kills the PHY.
+# m40 = reorder (re-arm first, PHY/PLL after, DISPCC, then stream)
+# m41 = reorder without the 0x0AE9412C bit24 pulse
+# m42 = reorder without the 0x0AE94118 soft reset
+# m43 = reorder without either
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT="$DIR/0195-sweet-fb-rearm.sh.patch"
+cat > "$OUT" <<'B64EOF'
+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
+MZWoQFw4AAA=
+B64EOF
+python3 - "$OUT" <<'PYEOF'
+import base64, gzip, sys
+p = sys.argv[1]
+raw = open(p, 'rb').read().strip()
+open(p, 'wb').write(gzip.decompress(base64.b64decode(raw)))
+PYEOF
+echo "0195: generated $OUT ($(wc -c < "$OUT") bytes)"
