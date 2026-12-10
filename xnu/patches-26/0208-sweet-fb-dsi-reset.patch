@@ -1,0 +1,70 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -3368,4 +3368,67 @@
+ 			sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm);
+ 			break;
+ 		}
++		case 80: {
++			#define PW_R(a) sweet_mmio_rd32((uint64_t)(a))
++			#define PW_W(a, v) sweet_mmio_wr32((uint64_t)(a), (uint32_t)(v))
++			char pm[288]; int pl; int pok = 0, pto = 0; unsigned pi;
++			unsigned char pkt[16]; int j, len;
++			auto dsend = [&](unsigned char dt, unsigned char a0) -> int {
++				pkt[0] = dt;
++				if (dt == 0x05 || dt == 0x15 || dt == 0x35) { pkt[1] = a0; pkt[2] = 0; len = 3; }
++				else { pkt[1] = 1; pkt[2] = 0; pkt[3] = a0; len = 4; }
++				while (len & 3) pkt[len++] = 0;
++				PW_W(0x0AE9404CULL, (uint32_t)len);
++				for (j = 0; j < len; j += 4) {
++					uint32_t v = (uint32_t)pkt[j] | ((uint32_t)pkt[j + 1] << 8) |
++					             ((uint32_t)pkt[j + 2] << 16) | ((uint32_t)pkt[j + 3] << 24);
++					PW_W(0x0AE94038ULL, v);
++				}
++				PW_W(0x0AE9403CULL, 0x00100008u);
++				PW_W(0x0AE94090ULL, 1u);
++				for (j = 0; j < 400; j++) {
++					if (!(PW_R(0x0AE94090ULL) & 1u)) return 0;
++					sweet_dsi_delay(10);
++				}
++				return -1;
++			};
++			pl = snprintf(pm, sizeof(pm), "QR pre ctrl=%x clk=%x clkst=%x sr=%x trig=%x dma=%x int=%x",
++			    PW_R(0x0AE94004ULL), PW_R(0x0AE9411CULL), PW_R(0x0AE94120ULL), PW_R(0x0AE94118ULL),
++			    PW_R(0x0AE94090ULL), PW_R(0x0AE9403CULL), PW_R(0x0AE94110ULL));
++			sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm);
++			{
++				uint32_t c0 = PW_R(0x0AE94004ULL);
++				uint32_t ck = PW_R(0x0AE9411CULL);
++				PW_W(0x0AE94004ULL, c0 & ~0x7u);
++				PW_W(0x0AE9411CULL, ck | 0x200B3Fu);
++				PW_W(0x0AE94118ULL, 1u);
++				sweet_dsi_delay(5);
++				PW_W(0x0AE94118ULL, 0u);
++				PW_W(0x0AE9411CULL, 0x23Fu);
++				PW_W(0x0AE94004ULL, 0x1F5u);
++			}
++			pl = snprintf(pm, sizeof(pm), "QR post ctrl=%x clk=%x sr=%x trig=%x", PW_R(0x0AE94004ULL),
++			    PW_R(0x0AE9411CULL), PW_R(0x0AE94118ULL), PW_R(0x0AE94090ULL));
++			sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm);
++			{
++				static const unsigned char cmd[3] = { 0x11, 0x51, 0x29 };
++				for (pi = 0; pi < 3; pi++) {
++					int rr = dsend(cmd[pi], 0xFF);
++					if (rr) pto++; else pok++;
++					pl = snprintf(pm, sizeof(pm), "QS i=%u t=%02x rr=%d trig=%x ack=%x fifo=%x",
++					    pi, cmd[pi], rr, PW_R(0x0AE94090ULL), PW_R(0x0AE94068ULL), PW_R(0x0AE9400CULL));
++					sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm);
++					if (cmd[pi] == 0x11) sweet_dsi_delay(120000);
++				}
++			}
++			pl = snprintf(pm, sizeof(pm), "QS done ok=%d to=%d ctrl=%x lane=%x phy=%x", pok, pto,
++			    PW_R(0x0AE94004ULL), PW_R(0x0AE940A8ULL), PW_R(0x0AE94400ULL));
++			sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm);
++			PW_W(0x0AE6B890ULL, 0x213Fu);
++			PW_W(0x0AE6B884ULL, 0x1u);
++			PW_W(0x0AE6B8A8ULL, 0x3u);
++			PW_W(0x0AE6B884ULL, 0x1u);
++			PW_W(0x0AE6BB14ULL, 0x80000001u);
++			break;
++		}
+ 		case 68:
