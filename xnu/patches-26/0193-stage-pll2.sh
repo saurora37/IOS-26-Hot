@@ -1,0 +1,76 @@
+#!/bin/bash
+# 0193: kick mode 32-35 - same PHY clock experiment as 0192, but every dump
+# line also goes through IOLog. 0192 proved the code ran ("dump slot 0 ... 80
+# bytes") yet nothing appeared in sweetlog, because sweet_fb_dump_write only
+# fills the RAM slot; the fused log only gets what goes through IOLog.
+# m32 = CLK_EN on + pixel div /1, m33 = div /2,
+# m34 = dump only (ABL state), m35 = m24 control (no CFG write).
+# lc is printed every second; the delta is the parent frequency.
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT="$DIR/0193-sweet-fb-pll2.sh.patch"
+cat > "$OUT" <<'B64EOF'
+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
+bfFPKP8B6GpobiczAAA=
+B64EOF
+python3 - "$OUT" <<'PYEOF'
+import base64, gzip, sys
+p = sys.argv[1]
+raw = open(p, 'rb').read().strip()
+open(p, 'wb').write(gzip.decompress(base64.b64decode(raw)))
+PYEOF
+echo "0193: generated $OUT ($(wc -c < "$OUT") bytes)"
