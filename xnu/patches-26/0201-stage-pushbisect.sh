@@ -4,7 +4,7 @@ set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT="$DIR/0201-sweet-fb-pushbisect.sh.patch"
 cat > "$OUT" <<'B64EOF'
-H4sIAEBvGmsC/41Va2+bSBT97PyKu1mlggD14AdxnLiNkzRStN6mSlxVq6qyxjAUZF5iwEl26/++
+H4sIAGB0GmsC/41Va2+bSBT97PyKu1mlggD14AdxnLiNkzRStN6mSlxVq6qyxjAUZF5iwEl26/++
 d2bAYNeV6g/McB9nzj33MrYsC2g3TFdh0f2L5QmLujSPu0/PjBV3OY3ZsvR9lr91s+zIMAxY/mbs
 1RVYvfORbdpgyHU4hKurI6PTcSln4AzGzX7Y2jut/dkY/hNvne4pkB6xxxA7BLKSB8yDm/kMeEHz
 wiAv5Hxg0LJIc+bnjAewLAvpf5pPH+eQsDXLJQ6cAmeRb7kRozli0MQDXxAHNy2TQuC9otkG6x0k
@@ -20,7 +20,7 @@ GpOtaC0s0quxDpckLjpFTENlLi+BiAOqvdPan7X2dvulb+u/wL3ZO3fT5isvh52i0bKX4KnZJIf0
 qkr10xwVl0FQwCUMxWoYW7/MOijjm201RMdwqA6zL2CZM7q6gE2FoIYYP9CFxyL6qtnY9rriTauw
 WHynPMlyHGpfi03g4b8sxZ1eXb/4O/40g9Xk5AXvKvkciScvxDP2MrFErngihFgEp8mJd9wA7F8Y
 OzNSz6e+Z1Wz16LR8taN0vemTXXjJ6Rr8kukrbTquqskagiXcYa3QFgwjZiA8sRRFXL/MEu/a8cn
-/BiNlU31QGw3R1D/QxPxD/0/oN8cxkMIAAA=
+/BiNlU31QGw3R1D/Q5Px0f9YwTBiQQgAAA==
 B64EOF
 python3 - "$OUT" <<'PYEOF'
 import base64, gzip, sys
