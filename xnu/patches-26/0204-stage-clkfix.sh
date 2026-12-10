@@ -1,0 +1,41 @@
+#!/bin/bash
+# 0204: kick mode 72 - 先只读快照 dispcc/DSI 真值，再补 byte0_intf/esc0/MDP 分支，再推一帧
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT="$DIR/0204-sweet-fb-clkfix.sh.patch"
+cat > "$OUT" <<'B64EOF'
+H4sIAEOYGmsC/6VXbW8TRxD+7PyKUapUPuzgvbOTOAmuEpyEoiYivIlWVWX55UxO9sX2+RxCC1KK
+muDQvKmiBQqlpRSRhpYAQmBC1PyY+i7Op/yFzt6e7Yu9NqH4g3dubnb22dnZeea6u7sh6lMyKUX3
+fSZr03LaF9VU39lLsqyPaVFVjhWSSVk7Gs9mOzweD8QOaTs0BN1+EpS8AfBYY9APQ0Md4HK5Tp4a
+z1x0d3blO72gCoOWLqbJ0ZQlXu3wuFzxaF6GPmkAvqFPLt8RIBIJDNB/PxiLy+bqWuX3J+bK+u7O
+23/nroUnRiJnwifOQEzRCZi3N4Fqzk+ODJ8b3d8uGgt3xMr1DbM0v7+9uL+9ZPmEI1DZfGvcvQ8E
+jKdLxvy6+fdDo1Ta376r9gZh9+fvIBZPXgyJRPRlmUBwxkvz9grkpxQVzFt/Gq9fmDduVN3FLusy
+Qdt0CjH89sa89Wrvh1/NlUdG8RmMnD1JYPLTL2ByfBzKpRsImu1l4Q6Ex06EEMPqcmVuCbFX3aFn
+c2ttb27RLK6VtxbgXPjzUwgeN2K8fm6u3Td+WUUv5r2/dheL5s03uBOEs7exVNn81pjbRkvjzavK
+g0e4WPntivHHS4RhPPun5v3Fg/LWlrE9V9m5bu2Vgo8o03oSfCDn4wSHiZFJxLpYLm0YxQXz5qax
+sFzZ/BGjbpQe49JVVwBqJkGPC0JgzBeN1Q0a2J0nu/OP4fQYoUgWlss7T1lAoPsT1Ip0QE/l0hw6
+YzoJjvgsnx8l5KQyLcPpC5Ez7qgAeZpgEVVVMhEt4Zfc7gLi7A1EdAHfCo1TLrijXpg5MOuS1jjL
+C9ajX6KPM7aT+FRUg5z6pV8iXw0CvoZc2h51L+QSmWl50DK0VEllFjcsMk0ujXJ+OqvRCLpzqhfy
+ytdyhoqClwUKf50YDlCVfDzURYKzcDFRlaJTMSaoiWxdymvxmhxXE6GuWbBfWpnJpIQyY0t0aSbi
++dmGcs0waw9VRWcdlhVnMkuGxwj9nR8fx/g4lH6eUiJBpuS5kQgJc2aEucpgGzdSsHmGKAY4Sqmt
+G97Cfp7vQLjdpjgLk35rhsDygCVdMhZJFNQs5p2iy26CuYMJkUvbNs76l1OF906gRF6BuK6l2YFi
+uWFCXmcjOmBCUklmmJSOTstM0u0xbWdWduqyLaTTLdNitD/QvHVUimKYo5RapYU1gzTPaM4Vqhxu
+dZ6jvceDw41HR5XH2yzcE+AsPMxmfOjRKUlw02og2GxF6UoUWEUFLZPRB4DeZNFtkQBGnAYbMgXd
+MsHzQ1j0Fls1UfT3He2ZqFZCl1XPDuS9F/CR/pCYCjaCBjPiNCMOMwQmCcAYqi0wTLE6LsJFw/Le
+gYZw0ZD+YBs0fjtMEbqOTwSPk4cY6SB/IzzkisdG8ZVxZ50S6upDxiVILchtSGWMx5Dd+YGTGjC0
+gCqFW0E9aNZuRwHBYs8Bi65B7D8qTeAOxiepNpqVYffmOmtC2O6c8PnYA4cCJQaCh8Lub4e9R7Ao
+P57RZCwrmXhqACo7t82la8a9dbYfs/gT9l0wdambFiA8lEe7Tx8Yz56b3y/STgqbGwKBXlLPX3o3
+3BwOgI8RQ9/YWEGAUAhIAa5cYRPoxW0xwS0W4NgxkIgg1K7awd2FG1Kyp7a7BruWUbjKiRlpeQKs
+ZOBliSTkdPSyG21J9d27C3q1oosHuN5B7TxCzzYzf6fD3TvplkueVX5s4YdHlDbtcUn4YHjaV1R+
+SaXZWO8Om+5FjUm8PHaBK3hWPbxLPuqsjiLvNRFZati5RqgzW+51yH0OWXQ++EWB7zbcelUku/5A
+42ur28QMIvZzMqMhy+iWBttROAY9luDx1O8CvWy8eNSujkjozYGqb3EQ2HcX2GnflNCiI6GZzdX3
+61YkSNG29X8leLWhwcnUB21Z7O7G2dvQvYS6Eo6+pZ52eSWlxFPew9+KD+weq5eC04JUc6CxzekP
+vGcn076Fso72Qxsa+2PcQ08b7I/x3uBAx39br6vuLBAAAA==
+B64EOF
+python3 - "$OUT" <<'PYEOF'
+import base64, gzip, sys
+p = sys.argv[1]
+raw = open(p, 'rb').read().strip()
+open(p, 'wb').write(gzip.decompress(base64.b64decode(raw)))
+PYEOF
+echo "0204: generated $OUT ($(wc -c < "$OUT") bytes)"
