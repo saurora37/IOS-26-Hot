@@ -1,0 +1,60 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -3774,4 +3774,57 @@
+ 			#undef WW
+ 			break;
+ 		}
++		case 93: {
++			#define XR(a) sweet_mmio_rd32((uint64_t)(a))
++			#define XW(a, v) sweet_mmio_wr32((uint64_t)(a), (uint32_t)(v))
++			char xm[200]; int xl;
++			auto xlog = [&](const char *tag) {
++				xl = snprintf(xm, sizeof(xm), "%s ctrl=%x st=%x t3c=%x ack=%x",
++				    tag, XR(0x0AE94004ULL), XR(0x0AE94008ULL),
++				    XR(0x0AE9403CULL), XR(0x0AE94068ULL));
++				sweet_fb_dump_write(0, xm, xl); IOLog("%s", xm);
++			};
++			xlog("XA");
++			XW(0x0AE94110ULL, 0xFFFFFFFFu);
++			XW(0x0AE94118ULL, 1u); sweet_dsi_delay(10); XW(0x0AE94118ULL, 0u);
++			sweet_dsi_delay(2000);
++			xlog("XB");
++			XW(0x0AE9403CULL, 0x14000000u);
++			{
++				uint32_t xo = fb->fRowBytes * fb->fHeight - 256u;
++				volatile uint32_t *bp = (volatile uint32_t *)((char *)fb->fPixels + xo);
++				uint32_t pa = fb->fPhys + xo;
++				int k0, k1 = -1;
++				bp[0] = 0x80050011u;
++				XW(0x0AE94048ULL, pa);
++				XW(0x0AE9404CULL, 4u);
++				XW(0x0AE94090ULL, 1u);
++				for (k0 = 0; k0 < 600; k0++) {
++					if (!(XR(0x0AE94090ULL) & 1u)) { k1 = 0; break; }
++					sweet_dsi_delay(100);
++				}
++				xl = snprintf(xm, sizeof(xm), "XC pa=%x rr=%d st=%x ack=%x",
++				    pa, k1, XR(0x0AE94008ULL), XR(0x0AE94068ULL));
++				sweet_fb_dump_write(0, xm, xl); IOLog("%s", xm);
++				sweet_dsi_delay(120000);
++				if (k1 == 0) {
++					int k3 = -1;
++					bp[0] = 0x80050029u;
++					XW(0x0AE94048ULL, pa);
++					XW(0x0AE9404CULL, 4u);
++					XW(0x0AE94090ULL, 1u);
++					for (k0 = 0; k0 < 600; k0++) {
++						if (!(XR(0x0AE94090ULL) & 1u)) { k3 = 0; break; }
++						sweet_dsi_delay(100);
++					}
++					xl = snprintf(xm, sizeof(xm), "XD rr=%d st=%x ack=%x",
++					    k3, XR(0x0AE94008ULL), XR(0x0AE94068ULL));
++					sweet_fb_dump_write(0, xm, xl); IOLog("%s", xm);
++				}
++			}
++			xlog("XE");
++			#undef XR
++			#undef XW
++			break;
++		}
+ 		case 68:
