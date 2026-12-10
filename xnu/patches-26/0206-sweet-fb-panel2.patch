@@ -1,0 +1,107 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -3224,4 +3224,104 @@
+ 			sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm);
+ 			break;
+ 		}
++		case 76: {
++			#define PW_R(a) sweet_mmio_rd32((uint64_t)(a))
++			#define PW_W(a, v) sweet_mmio_wr32((uint64_t)(a), (uint32_t)(v))
++			static const struct { unsigned char t; unsigned char n; unsigned char d[12]; } pseq[] = {
++				{ 0x05, 1,  { 0x11 } },
++				{ 0x39, 3,  { 0xF0, 0x5A, 0x5A } },
++				{ 0x15, 2,  { 0x35, 0x00 } },
++				{ 0x39, 3,  { 0xB7, 0x01, 0x4B } },
++				{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
++				{ 0x39, 5,  { 0x2B, 0x00, 0x00, 0x09, 0x23 } },
++				{ 0x39, 3,  { 0xF0, 0x5A, 0x5A } },
++				{ 0x39, 3,  { 0xFC, 0x5A, 0x5A } },
++				{ 0x15, 2,  { 0xB0, 0x23 } },
++				{ 0x15, 2,  { 0xD1, 0x11 } },
++				{ 0x39, 12, { 0xE9, 0x11, 0x55, 0xA6, 0x75, 0xA3, 0xB9, 0xA1, 0x4A, 0x00, 0x1A, 0xB8 } },
++				{ 0x39, 7,  { 0xE1, 0x00, 0x00, 0x02, 0x02, 0x42, 0x02 } },
++				{ 0x39, 7,  { 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
++				{ 0x15, 2,  { 0xB0, 0x0C } },
++				{ 0x15, 2,  { 0xE1, 0x19 } },
++				{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
++				{ 0x39, 3,  { 0xFC, 0xA5, 0xA5 } },
++				{ 0x15, 2,  { 0x53, 0x20 } },
++				{ 0x39, 3,  { 0x51, 0x07, 0xFF } },
++				{ 0x15, 2,  { 0x55, 0x00 } },
++				{ 0x05, 1,  { 0x29 } },
++			};
++			char pm[288]; int pl; unsigned pi; int pok = 0, pto = 0;
++			auto psend = [&](unsigned char dt, const unsigned char *d, int n) -> int {
++				unsigned char pkt[32]; int len = 0, j, i;
++				pkt[0] = dt;
++				if (dt == 0x05 || dt == 0x15 || dt == 0x35) {
++					pkt[1] = n > 0 ? d[0] : 0;
++					pkt[2] = n > 1 ? d[1] : 0;
++					pkt[3] = 0x80;
++					len = 4;
++				} else {
++					pkt[1] = (unsigned char)(n & 0xFF);
++					pkt[2] = (unsigned char)((n >> 8) & 0xFF);
++					pkt[3] = 0x80;
++					for (j = 0; j < n; j++) pkt[4 + j] = d[j];
++					len = 4 + n;
++				}
++				while (len & 3) pkt[len++] = 0;
++				PW_W(0x0AE941ECULL, 1);
++				sweet_dsi_delay(2);
++				PW_W(0x0AE941ECULL, 0);
++				PW_W(0x0AE9415CULL, (1u << 1) | (1u << 2) | (3u << 16));
++				for (j = 0; j < len; j += 4) {
++					uint32_t w = (uint32_t)pkt[j] | ((uint32_t)pkt[j + 1] << 8) |
++					             ((uint32_t)pkt[j + 2] << 16) | ((uint32_t)pkt[j + 3] << 24);
++					PW_W(0x0AE9417CULL, w);
++				}
++				if ((len / 4) & 1) PW_W(0x0AE9417CULL, 0);
++				PW_W(0x0AE9403CULL, (1u << 28));
++				PW_W(0x0AE94090ULL, 1);
++				for (i = 0; i < 200; i++) {
++					if (!(PW_R(0x0AE94090ULL) & 1u)) return 0;
++					sweet_dsi_delay(10);
++				}
++				return -1;
++			};
++			/* shim ctrl_init: 0x1F0 只是关引擎, 必须再置 bit0|bit2 -> 0x1F5 */
++			PW_W(0x0AE94004ULL, (PW_R(0x0AE94004ULL) & ~0x7u) | 0x5u);
++			PW_W(0x0AE94054ULL, 0x00000900u);
++			PW_W(0x0AE940B8ULL, 0xFFFFFFFFu);
++			PW_W(0x0AE940ACULL, 0x01000000u);
++			PW_W(0x0AE940C8ULL, 0x010F0F08u);
++			PW_W(0x0AE940CCULL, 0x00000000u);
++			PW_W(0x0AE940C4ULL, 0x00000B03u);
++			PW_W(0x0AE94040ULL, 0x06100006u);
++			PW_W(0x0AE941B8ULL, 0x00000006u);
++			PW_W(0x0AE94044ULL, 0x00003C2Cu);
++			PW_W(0x0AE940BCULL, 0x0003FD08u);
++			PW_W(0x0AE9411CULL, 0x23Fu);
++			PW_W(0x0AE94110ULL, 0xFFFFFFFFu);
++			for (pi = 0; pi < (unsigned)(sizeof(pseq) / sizeof(pseq[0])); pi++) {
++				int rr = psend(pseq[pi].t, pseq[pi].d, pseq[pi].n);
++				if (rr) { pto++; if (pto <= 2) {
++					pl = snprintf(pm, sizeof(pm), "QG fail i=%u t=%02x trig=%x ack=%x lane=%x",
++					    pi, pseq[pi].t, PW_R(0x0AE94090ULL), PW_R(0x0AE94068ULL), PW_R(0x0AE940A8ULL));
++					sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm); } }
++				else pok++;
++				if (pseq[pi].d[0] == 0x11) sweet_dsi_delay(10000);
++				if (pseq[pi].d[0] == 0x55) sweet_dsi_delay(67000);
++			}
++			pl = snprintf(pm, sizeof(pm), "QG panel ok=%d to=%d ack=%08x lane=%08x trig=%x ctrl=%x clk=%x",
++			    pok, pto, PW_R(0x0AE94068ULL), PW_R(0x0AE940A8ULL),
++			    PW_R(0x0AE94090ULL), PW_R(0x0AE94004ULL), PW_R(0x0AE9411CULL));
++			sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm);
++			PW_W(0x0AE6B890ULL, 0x213Fu);
++			PW_W(0x0AE6B884ULL, 0x1u);
++			PW_W(0x0AE6B8A8ULL, 0x3u);
++			PW_W(0x0AE6B884ULL, 0x1u);
++			PW_W(0x0AE6BB14ULL, 0x80000001u);
++			pl = snprintf(pm, sizeof(pm), "QG intf fmt=%x trig=%x lc=%x ar=%x",
++			    PW_R(0x0AE6B890ULL), PW_R(0x0AE6B884ULL),
++			    PW_R(0x0AE6B8A8ULL), PW_R(0x0AE6BB14ULL));
++			sweet_fb_dump_write(0, pm, pl); IOLog("%s", pm);
++			break;
++		}
+ 		case 68:
