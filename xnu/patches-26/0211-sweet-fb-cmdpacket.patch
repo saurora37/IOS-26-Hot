@@ -1,0 +1,47 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -3734,4 +3734,44 @@
+ 			#undef YW
+ 			break;
+ 		}
++		case 92: {
++			#define WR(a) sweet_mmio_rd32((uint64_t)(a))
++			#define WW(a, v) sweet_mmio_wr32((uint64_t)(a), (uint32_t)(v))
++			char wm[200]; int wl;
++			auto wlog = [&](const char *tag) {
++				wl = snprintf(wm, sizeof(wm), "%s ctrl=%x st=%x t84=%x ack=%x",
++				    tag, WR(0x0AE94004ULL), WR(0x0AE94008ULL),
++				    WR(0x0AE94084ULL), WR(0x0AE94068ULL));
++				sweet_fb_dump_write(0, wm, wl); IOLog("%s", wm);
++			};
++			auto wone = [&](unsigned char cmd) -> int {
++				WW(0x0AE9403CULL, 0x80050000u | (uint32_t)cmd);
++				WW(0x0AE94090ULL, 1u);
++				for (int q = 0; q < 300; q++) {
++					if (!(WR(0x0AE94090ULL) & 1u)) return 0;
++					sweet_dsi_delay(100);
++				}
++				return -1;
++			};
++			wlog("WA");
++			WW(0x0AE94084ULL, 0x04u);
++			WW(0x0AE94004ULL, 0x1F5u);
++			{
++				int w0 = wone(0x11);
++				wl = snprintf(wm, sizeof(wm), "WB s11 rr=%d st=%x ack=%x fifo=%x",
++				    w0, WR(0x0AE94008ULL), WR(0x0AE94068ULL), WR(0x0AE94038ULL));
++				sweet_fb_dump_write(0, wm, wl); IOLog("%s", wm);
++				sweet_dsi_delay(120000);
++				if (w0 == 0) {
++					int w1 = wone(0x29);
++					wl = snprintf(wm, sizeof(wm), "WC s29 rr=%d st=%x ack=%x",
++					    w1, WR(0x0AE94008ULL), WR(0x0AE94068ULL));
++					sweet_fb_dump_write(0, wm, wl); IOLog("%s", wm);
++				}
++			}
++			wlog("WD");
++			#undef WR
++			#undef WW
++			break;
++		}
+ 		case 68:
