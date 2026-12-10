@@ -1,0 +1,74 @@
+#!/bin/bash
+# 0194: kick mode 36-39 - bisect which write kills the ABL DSI PHY state.
+# 0193 result: m34 (dump only) keeps ABL's PLL alive (pll=0x82 lk=0x51) and the
+# INTF line counter runs (lc +0xAEC per second); m32/m33/m35 (any init at all)
+# leave the whole PLL page reading zero and lc frozen. So the killer is
+# somewhere in the init body itself.
+# m36 = full body with phase probes h0..h4 (mdss / PHY static / lane / PLL / end)
+# m37 = DISPCC only, no PHY writes
+# m38 = dump only (control)
+# m39 = full body, gentle: keep CMN_CTRL_3, CMN_CLK_CFG1, PLL 0x28 alive
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT="$DIR/0194-sweet-fb-pll3.sh.patch"
+cat > "$OUT" <<'B64EOF'
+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
+B64EOF
+python3 - "$OUT" <<'PYEOF'
+import base64, gzip, sys
+p = sys.argv[1]
+raw = open(p, 'rb').read().strip()
+open(p, 'wb').write(gzip.decompress(base64.b64decode(raw)))
+PYEOF
+echo "0194: generated $OUT ($(wc -c < "$OUT") bytes)"
