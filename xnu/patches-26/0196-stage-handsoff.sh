@@ -1,0 +1,68 @@
+#!/bin/bash
+# 0196: kick mode 44-47 - hands off the PHY/PLL/DISPCC again.
+# 0183 mode 7 (autorefresh only, ABL DSI state untouched) is still the only
+# time the panel showed our own frame buffer. 0189..0195 kept re-programming
+# the DSI PHY and the picture never came back, so this batch isolates it:
+# m44 stream only / m45 + host cfg (no pulse, no 0x118) / m46 + host cfg
+# (no pulse, with 0x118) / m47 = m46 + full PHY+PLL+DISPCC control.
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT="$DIR/0196-sweet-fb-hands-off.sh.patch"
+cat > "$OUT" <<'B64EOF'
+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
+B64EOF
+python3 - "$OUT" <<'PYEOF'
+import base64, gzip, sys
+p = sys.argv[1]
+raw = open(p, 'rb').read().strip()
+open(p, 'wb').write(gzip.decompress(base64.b64decode(raw)))
+PYEOF
+echo "0196: generated $OUT ($(wc -c < "$OUT") bytes)"
