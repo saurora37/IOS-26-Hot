@@ -1,0 +1,54 @@
+#!/bin/bash
+# 0200: kick mode 60-63 - push frames on ABL-init panel (CTL start + DSI 0x094), HS commands
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT="$DIR/0200-sweet-fb-push.sh.patch"
+cat > "$OUT" <<'B64EOF'
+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
+B64EOF
+python3 - "$OUT" <<'PYEOF'
+import base64, gzip, sys
+p = sys.argv[1]
+raw = open(p, 'rb').read().strip()
+open(p, 'wb').write(gzip.decompress(base64.b64decode(raw)))
+PYEOF
+echo "0200: generated $OUT ($(wc -c < "$OUT") bytes)"
