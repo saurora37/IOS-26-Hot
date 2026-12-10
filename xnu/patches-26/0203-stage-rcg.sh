@@ -1,0 +1,46 @@
+#!/bin/bash
+# 0203: kick mode 70-71 - reprogram byte0/pclk0 RCG (root clocks) then HS DCS + push
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT="$DIR/0203-sweet-fb-rcg.sh.patch"
+cat > "$OUT" <<'B64EOF'
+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
+dI+3/wXkzXbPIBQAAA==
+B64EOF
+python3 - "$OUT" <<'PYEOF'
+import base64, gzip, sys
+p = sys.argv[1]
+raw = open(p, 'rb').read().strip()
+open(p, 'wb').write(gzip.decompress(base64.b64decode(raw)))
+PYEOF
+echo "0203: generated $OUT ($(wc -c < "$OUT") bytes)"
