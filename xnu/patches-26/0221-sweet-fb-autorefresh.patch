@@ -1,0 +1,18 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -688,1 +688,15 @@
++	if (count == 1 || (count % 60) == 0) {
++		uint32_t dtop = sweet_mmio_rd32(0x0AE71000ULL);
++		uint32_t dcfg = sweet_mmio_rd32(0x0AE71030ULL);
++		IOLog("SWEET DA: top=%x cfg=%x ctl=%x flush=%x start=%x\n",
++		    dtop, dcfg,
++		    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
++		    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
++		    sweet_mmio_rd32(0x0AE02000ULL + 0x01C));
++		if (count == 1 && (dtop & 1) != 0) {
++			sweet_mmio_wr32(0x0AE71030ULL, 0x80000001);
++			sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1);
++			IOLog("SWEET DA: autorefresh on cfg=%x\n", sweet_mmio_rd32(0x0AE71030ULL));
++		}
++	}
+ 	if (sweet_fb_dsiwatch != 0 && (count % 60) == 0) {
