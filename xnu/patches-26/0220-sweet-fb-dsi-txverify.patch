@@ -1,31 +1,59 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -688,1 +688,28 @@
+@@ -688,1 +688,56 @@
 +		{
-+			uint32_t ph = (uint32_t)((count / 3000) % 2);
++			uint32_t ph = (uint32_t)((count / 3000) % 6);
 +			uint32_t maxst = 0;
-+			if (ph == 1 && (count % 900) == 0) {
-+				sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x1);
-+				sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x0);
-+				sweet_mmio_wr32(0x0AE94000ULL + 0x11C, 0x23F);
-+				sweet_mmio_wr32(0x0AE94000ULL + 0x004, 0x1F5);
-+				sweet_mmio_wr32(0x0AE94000ULL + 0x15C, 0x30006);
-+				sweet_mmio_wr32(0x0AE94000ULL + 0x17C, 0x80050011);
-+				sweet_mmio_wr32(0x0AE94000ULL + 0x17C, 0x0);
-+				sweet_mmio_wr32(0x0AE94000ULL + 0x03C, 0x14000000);
-+				sweet_mmio_wr32(0x0AE94000ULL + 0x04C, 0x4);
-+				sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x1);
-+				for (int _i = 0; _i < 400; _i++) {
-+					uint32_t _s = sweet_mmio_rd32(0x0AE94000ULL + 0x008);
-+					if (_s > maxst) { maxst = _s; }
++			if ((count % 900) == 0) {
++				if (ph == 1) {
++					sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x1);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x0);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x11C, 0x23F);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x004, 0x1F5);
++				} else if (ph == 2) {
++					sweet_mmio_wr32(0x09C00000ULL, 0x80050011);
++				} else if (ph == 3) {
++					sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x1);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x0);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x11C, 0x23F);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x004, 0x1F5);
++					sweet_mmio_wr32(0x09C00000ULL, 0x80050011);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x048, 0x09C00000);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x04C, 0x4);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x1);
++					for (int _i = 0; _i < 600; _i++) {
++						uint32_t _s = sweet_mmio_rd32(0x0AE94000ULL + 0x008);
++						if (_s > maxst) { maxst = _s; }
++					}
++					sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x0);
++				} else if (ph == 4) {
++					sweet_mmio_wr32(0x0AE94000ULL + 0x048, 0x09C00000);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x04C, 0x1);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x1);
++					for (int _i = 0; _i < 600; _i++) {
++						uint32_t _s = sweet_mmio_rd32(0x0AE94000ULL + 0x008);
++						if (_s > maxst) { maxst = _s; }
++					}
++					sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x0);
++				} else if (ph == 5) {
++					sweet_mmio_wr32(0x09C00000ULL, 0x80050011);
++					sweet_mmio_wr32(0x09C00004ULL, 0x00000000);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x048, 0x09C00000);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x04C, 0x8);
++					sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x1);
++					for (int _i = 0; _i < 600; _i++) {
++						uint32_t _s = sweet_mmio_rd32(0x0AE94000ULL + 0x008);
++						if (_s > maxst) { maxst = _s; }
++					}
++					sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x0);
 +				}
-+				sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x0);
 +			}
-+			IOLog("SWEET DS3: ph=%u maxst=%x st=%x t90=%x ack=%x fifo=%x\n",
++			IOLog("SWEET DS4: ph=%u maxst=%x st=%x t90=%x ack=%x fifo=%x fbv=%x\n",
 +			    ph, maxst,
 +			    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
 +			    sweet_mmio_rd32(0x0AE94000ULL + 0x090),
 +			    sweet_mmio_rd32(0x0AE94000ULL + 0x068),
-+			    sweet_mmio_rd32(0x0AE94000ULL + 0x00C));
++			    sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++			    sweet_mmio_rd32(0x09C00000ULL));
 +		}
  	if (sweet_fb_dsiwatch != 0 && (count % 60) == 0) {
