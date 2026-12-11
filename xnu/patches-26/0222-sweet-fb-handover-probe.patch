@@ -11,4 +11,4 @@
 +            sweet_mmio_rd32(0x0AE02000ULL + 0x018),
 +            sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
 +            sweet_mmio_rd32(0x0AE94000ULL + 0x008),
-+            sweet_mmio_rd32(0x0AE94000ULL + 0x068));
++            sweet_mmio_rd32(0x0AE94000ULL + 0x068)); 
