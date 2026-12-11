@@ -1,8 +1,6 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -386,3 +386,11 @@
- AppleCLCD::start(IOService *provider)
- {
+@@ -385,3 +385,11 @@
 +        IOLog("SWEET EA: top=%x cfg=%x ctl=%x flush=%x start=%x st=%x ack=%x\n",
 +            sweet_mmio_rd32(0x0AE71000ULL),
 +            sweet_mmio_rd32(0x0AE71030ULL),
@@ -11,4 +9,6 @@
 +            sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
 +            sweet_mmio_rd32(0x0AE94000ULL + 0x008),
 +            sweet_mmio_rd32(0x0AE94000ULL + 0x068));
- 	PE_Video video;
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
