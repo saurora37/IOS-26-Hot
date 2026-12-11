@@ -1,0 +1,27 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -982,4 +982,11 @@
+ 	uint32_t mask = get32(rec, 0x104), layer = 0;
++	{
++		static uint32_t pdn;
++		if ((pdn++ % 60) == 0) {
++			IOLog("SWEET FB: PD mask=%x id0=%x id1=%x rb=%u %ux%u\n",
++			    mask, get32(rec, 0x54), get32(rec, 0x58), fRowBytes, fWidth, fHeight);
++		}
++	}
+ 	if (mask == 0 || (mask & (mask - 1))) {
+ 		return gpu_fallback(0, "not exactly one layer");
+ 	}
+@@ -1059,5 +1066,12 @@
+ 	int rc = sweet_gpu_present(slot, kva, s->offset, s->width, s->height, s->bytesPerRow,
+ 	    fRowBytes, fCornerRadius, &dx, &dy, &dw, &dh);
++	if (rc) {
++		static uint32_t rdn;
++		if ((rdn++ % 60) == 0) {
++			IOLog("SWEET FB: GP rc=%d id=%x %ux%u bpr=%u rb=%u dirty=%d\n",
++			    rc, id, s->width, s->height, s->bytesPerRow, fRowBytes, (int)dirty);
++		}
++	}
+ 	if (rc && dirty) {
+ 		s->markCpuDirty();
+ 	}
