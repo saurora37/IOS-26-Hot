@@ -1,0 +1,10 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -492,2 +492,7 @@
+ 	    sweet_mmio_rd32(0x0AE94400ULL + 0x140), sweet_mmio_rd32(0x0AF00000ULL));
++	IOLog("SWEET MAP: lane_st=%x lane=%x int=%x softrst=%x clkctl=%x clkst=%x physw=%x eot=%x\n",
++	    sweet_mmio_rd32(0x0AE94000ULL + 0x0B0), sweet_mmio_rd32(0x0AE94000ULL + 0x0B4),
++	    sweet_mmio_rd32(0x0AE94000ULL + 0x0E0), sweet_mmio_rd32(0x0AE94000ULL + 0x0E4),
++	    sweet_mmio_rd32(0x0AE94000ULL + 0x0E8), sweet_mmio_rd32(0x0AE94000ULL + 0x0EC),
++	    sweet_mmio_rd32(0x0AE94000ULL + 0x0F0), sweet_mmio_rd32(0x0AE94000ULL + 0x0D0));
+ 	PE_parse_boot_argn("sweetfb_nobzero", &sweet_fb_nobzero, sizeof(sweet_fb_nobzero));
