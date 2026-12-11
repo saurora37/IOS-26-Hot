@@ -24,6 +24,7 @@ jobs:
         run: |
           set -u
           : > ci-log.txt
+          : > ci-job-log.txt
           curl -s -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs" \
             -o jobs.json
@@ -37,12 +38,12 @@ jobs:
             if ! python3 -c "import zipfile;zipfile.ZipFile('job-$j.dat').extractall('log-$j')" 2>/dev/null; then
               cp "job-$j.dat" "log-$j/raw.txt"
             fi
-            grep -h -n -E "error:|fatal error|patch failed|does not apply|corrupt patch|Error [0-9]|exit code|Applying" -r "log-$j" | head -400 >> ci-log.txt || true
+            grep -h -n -E "error:|fatal error|patch failed|does not apply|corrupt patch|Error [0-9]|exit code" -r "log-$j" | head -400 >> ci-log.txt || true
             for f in $(find "log-$j" -type f); do
               echo "----- tail $f -----" >> ci-log.txt
-              tail -n 80 "$f" >> ci-log.txt || true
+              tail -n 60 "$f" >> ci-log.txt || true
             done
-            cp "log-$j/raw.txt" ci-job-log.txt 2>/dev/null || true
+            cat "log-$j/raw.txt" >> ci-job-log.txt 2>/dev/null || true
           done
           wc -c ci-log.txt ci-job-log.txt 2>/dev/null || true
       - name: Commit log to ci-logs branch
@@ -50,7 +51,8 @@ jobs:
           git config user.name ci
           git config user.email ci@users.noreply.github.com
           git checkout -B ci-logs
-          git rm -rf --ignore-unmatch job-*.dat log-* jobs.json ci-job-log.txt
+          git rm -rf --ignore-unmatch job-*.dat log-* jobs.json
           git add -f ci-log.txt
+          git add -f ci-job-log.txt 2>/dev/null || true
           git commit -m "ci log for run ${{ github.event.workflow_run.run_number }}"
           git push -f origin ci-logs
