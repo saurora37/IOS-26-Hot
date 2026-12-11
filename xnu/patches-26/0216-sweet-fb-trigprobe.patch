@@ -1,0 +1,43 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -3995,4 +3995,40 @@
+ 			#undef KW
+ 			break;
+ 		}
++		case 97: {
++			#define KR(a) sweet_mmio_rd32((uint64_t)(a))
++			#define KW(a, v) sweet_mmio_wr32((uint64_t)(a), (uint32_t)(v))
++			char km[200]; int kl;
++			kl = snprintf(km, sizeof(km), "F0 physt=%x pctrl0=%x ppll=%x pclk0=%x pclk1=%x",
++			    KR(0x0AE94540ULL), KR(0x0AE94424ULL), KR(0x0AE9443CULL),
++			    KR(0x0AE94410ULL), KR(0x0AE94414ULL));
++			sweet_fb_dump_write(0, km, kl); IOLog("%s", km);
++			auto f = [&](const char *tag) {
++				int sv = -1;
++				for (int q = 0; q < 300; q++) {
++					if (!(KR(0x0AE94090ULL) & 1u)) { sv = 0; break; }
++					sweet_dsi_delay(100);
++				}
++				kl = snprintf(km, sizeof(km), "%s st=%x ack=%x t90=%x sw=%d",
++				    tag, KR(0x0AE94008ULL), KR(0x0AE94068ULL),
++				    KR(0x0AE94090ULL), sv);
++				sweet_fb_dump_write(0, km, kl); IOLog("%s", km);
++			};
++			KW(0x0AE94084ULL, 0x4u);
++			KW(0x0AE94090ULL, 0x1u);
++			f("F1");
++			KW(0x0AE9408CULL, 0x1u);
++			f("F2");
++			KW(0x0AE94094ULL, 0x1u);
++			f("F3");
++			KW(0x0AE94084ULL, 0x0u);
++			KW(0x0AE94090ULL, 0x1u);
++			f("F4");
++			kl = snprintf(km, sizeof(km), "F5 t3c=%x t11c=%x physt=%x",
++			    KR(0x0AE9403CULL), KR(0x0AE9411CULL), KR(0x0AE94540ULL));
++			sweet_fb_dump_write(0, km, kl); IOLog("%s", km);
++			#undef KR
++			#undef KW
++			break;
++		}
+ 		case 68:
