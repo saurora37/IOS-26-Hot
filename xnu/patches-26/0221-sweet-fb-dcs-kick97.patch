@@ -1,0 +1,33 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -3975,6 +3975,31 @@
+ 			kl = snprintf(km, sizeof(km), "F5 t3c=%x t11c=%x physt=%x",
+ 			    KR(0x0AE9403CULL), KR(0x0AE9411CULL), KR(0x0AE94540ULL));
+ 			sweet_fb_dump_write(0, km, kl); IOLog("%s", km);
++			/* 0221: DCS kick on the proven case-97 path (runs every 1 s) */
++			static int dcs21 = 0;
++			if (dcs21 == 0) {
++				dcs21 = 1;
++				KW(0x0AE94004ULL, 0x0u); sweet_dsi_delay(2000);
++				KW(0x0AE94118ULL, 0x1u); sweet_dsi_delay(1000);
++				KW(0x0AE94118ULL, 0x0u); sweet_dsi_delay(1000);
++				KW(0x0AE9411CULL, 0x23fu); sweet_dsi_delay(1000);
++				KW(0x0AE94004ULL, 0x1f5u); sweet_dsi_delay(5000);
++				KW(0x0AE9415CULL, 0x30006u);
++				KW(0x0AE9417CULL, 0x80050011u);
++				KW(0x0AE9417CULL, 0x00000000u);
++				KW(0x0AE9403CULL, 0x14000000u);
++				KW(0x0AE94390ULL, KR(0x0AE94390ULL) & ~2u);
++				KW(0x0AE9404CULL, 4u);
++				KW(0x0AE94090ULL, 1u);
++				for (int q21 = 0; q21 < 3000; q21++) {
++					if (!(KR(0x0AE94110ULL) & 1u)) { break; }
++					sweet_dsi_delay(100);
++				}
++				kl = snprintf(km, sizeof(km), "D0 st=%x fl=%x t90=%x int=%x fifo=%x t3c=%x t15c=%x t390=%x",
++				    KR(0x0AE94008ULL), KR(0x0AE02018ULL), KR(0x0AE94090ULL), KR(0x0AE94110ULL),
++				    KR(0x0AE9400CULL), KR(0x0AE9403CULL), KR(0x0AE9415CULL), KR(0x0AE94390ULL));
++				sweet_fb_dump_write(0, km, kl); IOLog("%s", km);
++			}
+ 			#undef KR
+ 			#undef KW
