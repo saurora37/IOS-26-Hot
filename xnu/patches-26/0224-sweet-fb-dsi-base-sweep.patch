@@ -1,0 +1,10 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -487,2 +487,7 @@
+ 	}
++	IOLog("SWEET BS: dsi0 hv=%x ctrl=%x st=%x fifo=%x | phy0 %x %x %x | dispcc=%x\n",
++	    sweet_mmio_rd32(0x0AE94000ULL), sweet_mmio_rd32(0x0AE94000ULL + 0x004),
++	    sweet_mmio_rd32(0x0AE94000ULL + 0x008), sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++	    sweet_mmio_rd32(0x0AE94400ULL), sweet_mmio_rd32(0x0AE94400ULL + 0x004),
++	    sweet_mmio_rd32(0x0AE94400ULL + 0x140), sweet_mmio_rd32(0x0AF00000ULL));
+ 	PE_parse_boot_argn("sweetfb_nobzero", &sweet_fb_nobzero, sizeof(sweet_fb_nobzero));
