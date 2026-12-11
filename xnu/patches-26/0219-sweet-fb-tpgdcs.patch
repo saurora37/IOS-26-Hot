@@ -1,0 +1,52 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -4053,4 +4053,49 @@
+ 			#undef SR
+ 			break;
+ 		}
++		case 102: {
++			static int once102 = 0;
++			if (once102) { break; }
++			once102 = 1;
++			#define KR(a) sweet_mmio_rd32((uint64_t)(a))
++			#define KW(a, v) sweet_mmio_wr32((uint64_t)(a), (uint32_t)(v))
++			char km[220]; int kl;
++			kl = snprintf(km, sizeof(km), "G1 st=%x fifo=%x t3c=%x t90=%x t15c=%x phy=%x ppll=%x",
++			    KR(0x0AE94008ULL), KR(0x0AE9400CULL), KR(0x0AE9403CULL), KR(0x0AE94090ULL),
++			    KR(0x0AE9415CULL), KR(0x0AE94540ULL), KR(0x0AE9443CULL));
++			sweet_fb_dump_write(0, km, kl); IOLog("%s", km);
++			KW(0x0AE94004ULL, 0x0u); sweet_dsi_delay(2000);
++			KW(0x0AE94118ULL, 0x1u); sweet_dsi_delay(1000);
++			KW(0x0AE94118ULL, 0x0u); sweet_dsi_delay(1000);
++			KW(0x0AE9411CULL, 0x23fu); sweet_dsi_delay(1000);
++			KW(0x0AE94004ULL, 0x1f5u); sweet_dsi_delay(5000);
++			kl = snprintf(km, sizeof(km), "G2 st=%x fifo=%x t3c=%x t90=%x",
++			    KR(0x0AE94008ULL), KR(0x0AE9400CULL), KR(0x0AE9403CULL), KR(0x0AE94090ULL));
++			sweet_fb_dump_write(0, km, kl); IOLog("%s", km);
++			KW(0x0AE9415CULL, 0x30006u);
++			KW(0x0AE9417CULL, 0x80050011u);
++			KW(0x0AE9417CULL, 0x00000000u);
++			KW(0x0AE9403CULL, 0x14000000u);
++			KW(0x0AE94390ULL, KR(0x0AE94390ULL) & ~2u);
++			KW(0x0AE9404CULL, 4u);
++			KW(0x0AE94090ULL, 1u);
++			int g3 = -1;
++			for (int q = 0; q < 3000; q++) {
++				if (!(KR(0x0AE94110ULL) & 1u)) { g3 = q; break; }
++				sweet_dsi_delay(100);
++			}
++			kl = snprintf(km, sizeof(km), "G3 ms=%d st=%x ack=%x intl=%x t90=%x fifo=%x t15c=%x t390=%x",
++			    g3, KR(0x0AE94008ULL), KR(0x0AE94068ULL), KR(0x0AE94110ULL),
++			    KR(0x0AE94090ULL), KR(0x0AE9400CULL), KR(0x0AE9415CULL), KR(0x0AE94390ULL));
++			sweet_fb_dump_write(0, km, kl); IOLog("%s", km);
++			KW(0x0AE941ECULL, 0x1u); sweet_dsi_delay(1000);
++			KW(0x0AE941ECULL, 0x0u); sweet_dsi_delay(1000);
++			kl = snprintf(km, sizeof(km), "G4 st=%x ack=%x intl=%x t90=%x fifo=%x",
++			    KR(0x0AE94008ULL), KR(0x0AE94068ULL), KR(0x0AE94110ULL),
++			    KR(0x0AE94090ULL), KR(0x0AE9400CULL));
++			sweet_fb_dump_write(0, km, kl); IOLog("%s", km);
++			#undef KR
++			#undef KW
++			break;
++		}
+ 		case 68:
