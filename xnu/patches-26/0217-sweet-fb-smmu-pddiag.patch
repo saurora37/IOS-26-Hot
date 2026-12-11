@@ -1,0 +1,56 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1610,3 +1610,10 @@
+ AppleCLCD::presentGPU(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104), layer = 0;
++	{
++		static uint32_t pdn;
++		if ((pdn++ % 60) == 0) {
++			IOLog("SWEET FB: PD mask=%x id0=%x id1=%x rb=%u %ux%u\n",
++			    mask, get32(rec, 0x54), get32(rec, 0x58), fRowBytes, fWidth, fHeight);
++		}
++	}
+ 	if (mask == 0 || (mask & (mask - 1))) {
+ 		return gpu_fallback(0, "not exactly one layer");
+ 	}
+@@ -1700,5 +1707,12 @@
+ 	uint32_t dx = 0, dw = 0;
+ 	int rc = sweet_gpu_present(slot, s->offset, s->width, s->height, s->bytesPerRow, fRowBytes, &dx, &dw);
++	if (rc) {
++		static uint32_t rdn;
++		if ((rdn++ % 60) == 0) {
++			IOLog("SWEET FB: GP rc=%d id=%x %ux%u bpr=%u rb=%u\n",
++			    rc, id, s->width, s->height, s->bytesPerRow, fRowBytes);
++		}
++	}
+ 	s->release();
+ 	if (rc) {
+ 		return gpu_fallback(7, "GPU blit failed");
+@@ -4031,4 +4031,26 @@
+ 			#undef KW
+ 			break;
+ 		}
++		case 100: {
++			#define SR(a) sweet_mmio_rd32((uint64_t)(a))
++			char sm[220]; int sl;
++			sl = snprintf(sm, sizeof(sm), "S0 scr=%x gfsr=%x cbar0=%x cbar1=%x",
++			    SR(0x15000000ULL), SR(0x15000048ULL), SR(0x1500C000ULL), SR(0x1500C004ULL));
++			sweet_fb_dump_write(0, sm, sl); IOLog("%s", sm);
++			sl = snprintf(sm, sizeof(sm), "S1 s2cr0..3=%x %x %x %x",
++			    SR(0x15000C00ULL), SR(0x15000C04ULL), SR(0x15000C08ULL), SR(0x15000C0CULL));
++			sweet_fb_dump_write(0, sm, sl); IOLog("%s", sm);
++			sl = snprintf(sm, sizeof(sm), "S2 s2cr4..7=%x %x %x %x",
++			    SR(0x15000C10ULL), SR(0x15000C14ULL), SR(0x15000C18ULL), SR(0x15000C1CULL));
++			sweet_fb_dump_write(0, sm, sl); IOLog("%s", sm);
++			sl = snprintf(sm, sizeof(sm), "S3 smr0..3=%x %x %x %x",
++			    SR(0x15000800ULL), SR(0x15000804ULL), SR(0x15000808ULL), SR(0x1500080CULL));
++			sweet_fb_dump_write(0, sm, sl); IOLog("%s", sm);
++			sl = snprintf(sm, sizeof(sm), "S4 smr4..7=%x %x %x %x s2cr8..11=%x %x %x %x",
++			    SR(0x15000810ULL), SR(0x15000814ULL), SR(0x15000818ULL), SR(0x1500081CULL),
++			    SR(0x15000C20ULL), SR(0x15000C24ULL), SR(0x15000C28ULL), SR(0x15000C2CULL));
++			sweet_fb_dump_write(0, sm, sl); IOLog("%s", sm);
++			#undef SR
++			break;
++		}
+ 		case 68:
