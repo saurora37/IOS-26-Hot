@@ -1,0 +1,25 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -468,3 +468,22 @@
+ 	    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
+ 	    sweet_mmio_rd32(0x0AE94000ULL + 0x068));
++	/* 0223: can DSI_CTRL be set at all? write+readback, once, at start() */
++	{
++	    uint32_t c0, c1, c2;
++	    c0 = sweet_mmio_rd32(0x0AE94000ULL + 0x004);
++	    IOLog("SWEET CT: before ctrl=%x st=%x fifo=%x lane=%x clk=%x phy=%x pll=%x\n",
++	        c0, sweet_mmio_rd32(0x0AE94000ULL + 0x008), sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++	        sweet_mmio_rd32(0x0AE94000ULL + 0x0A8), sweet_mmio_rd32(0x0AE94000ULL + 0x120),
++	        sweet_mmio_rd32(0x0AE94400ULL + 0x140), sweet_mmio_rd32(0x0AE94400ULL + 0x03C));
++	    sweet_mmio_wr32(0x0AE94000ULL + 0x004, c0 | 0x1u);
++	    IODelay(50);
++	    c1 = sweet_mmio_rd32(0x0AE94000ULL + 0x004);
++	    sweet_mmio_wr32(0x0AE94000ULL + 0x0A8, 0x01000000u);
++	    IODelay(50);
++	    c2 = sweet_mmio_rd32(0x0AE94000ULL + 0x004);
++	    IOLog("SWEET CT: after ctrl=%x ctrl2=%x lane=%x st=%x fifo=%x clk=%x\n",
++	        c1, c2, sweet_mmio_rd32(0x0AE94000ULL + 0x0A8),
++	        sweet_mmio_rd32(0x0AE94000ULL + 0x008), sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++	        sweet_mmio_rd32(0x0AE94000ULL + 0x120));
++	}
+ 	PE_parse_boot_argn("sweetfb_nobzero", &sweet_fb_nobzero, sizeof(sweet_fb_nobzero));
