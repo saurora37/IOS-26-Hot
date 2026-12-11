@@ -1,6 +1,6 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -3975,6 +3975,31 @@
+@@ -3975,5 +3975,30 @@
  			kl = snprintf(km, sizeof(km), "F5 t3c=%x t11c=%x physt=%x",
  			    KR(0x0AE9403CULL), KR(0x0AE9411CULL), KR(0x0AE94540ULL));
  			sweet_fb_dump_write(0, km, kl); IOLog("%s", km);
