@@ -1,25 +1,22 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -688,1 +688,61 @@
+@@ -688,1 +688,57 @@
 +	if ((count % 900) == 0) {
 +		uint32_t ph = (uint32_t)((count / 3000) % 6);
 +		uint32_t maxst = 0;
-+		volatile uint32_t *cmdw = (volatile uint32_t *)fPixels;
 +		if (ph == 1) {
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x1);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x0);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x11C, 0x23F);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x004, 0x1F5);
 +		} else if (ph == 2) {
-+			cmdw[0] = 0x80050011;
-+			__asm__ volatile("dsb sy" ::: "memory");
++			sweet_mmio_wr32(0x09C00000ULL, 0x80050011);
 +		} else if (ph == 3) {
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x1);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x0);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x11C, 0x23F);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x004, 0x1F5);
-+			cmdw[0] = 0x80050011;
-+			__asm__ volatile("dsb sy" ::: "memory");
++			sweet_mmio_wr32(0x09C00000ULL, 0x80050011);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x048, 0x09C00000);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x04C, 0x4);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x1);
@@ -38,9 +35,8 @@
 +			}
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x0);
 +		} else if (ph == 5) {
-+			cmdw[0] = 0x80050011;
-+			cmdw[1] = 0x00000000;
-+			__asm__ volatile("dsb sy" ::: "memory");
++			sweet_mmio_wr32(0x09C00000ULL, 0x80050011);
++			sweet_mmio_wr32(0x09C00004ULL, 0x00000000);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x048, 0x09C00000);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x04C, 0x8);
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x1);
@@ -50,13 +46,13 @@
 +			}
 +			sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x0);
 +		}
-+		IOLog("SWEET DS4: ph=%u maxst=%x st=%x t90=%x ack=%x fifo=%x w0=%x\n",
++		IOLog("SWEET DS4: ph=%u maxst=%x st=%x t90=%x ack=%x fifo=%x fbv=%x\n",
 +		    ph, maxst,
 +		    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
 +		    sweet_mmio_rd32(0x0AE94000ULL + 0x090),
 +		    sweet_mmio_rd32(0x0AE94000ULL + 0x068),
 +		    sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
-+		    cmdw[0]);
++		    sweet_mmio_rd32(0x09C00000ULL));
 +	}
 +	if (count == 1) {
 +		IOLog("SWEET DS5: present tick 1\n");
