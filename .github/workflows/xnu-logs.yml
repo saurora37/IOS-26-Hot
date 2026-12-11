@@ -1,0 +1,50 @@
+name: xnu-logs
+
+on:
+  workflow_run:
+    workflows: ["xnu"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  dumplog:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - name: Collect failed job log
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -u
+          : > ci-log.txt
+          curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs" \
+            -o jobs.json
+          echo "==== jobs ====" >> ci-log.txt
+          cat jobs.json >> ci-log.txt
+          for j in $(jq -r '.jobs[].id' jobs.json); do
+            curl -sL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/jobs/${j}/logs" -o "job-$j.zip" || true
+            rm -rf "log-$j"; mkdir -p "log-$j"
+            unzip -o -q "job-$j.zip" -d "log-$j" 2>/dev/null || true
+            echo "===== JOB $j ====" >> ci-log.txt
+            grep -h -n -E "error:|fatal error|patch failed|does not apply|Error [0-9]|exit code" -r "log-$j" >> ci-log.txt || true
+            echo "----- step tails -----" >> ci-log.txt
+            find "log-$j" -type f -name '*.txt' -print0 | xargs -0 -r tail -n 120 >> ci-log.txt 2>/dev/null || true
+          done
+          wc -c ci-log.txt
+      - name: Commit log to ci-logs branch
+        run: |
+          git config user.name ci
+          git config user.email ci@users.noreply.github.com
+          git checkout -B ci-logs
+          git add -f ci-log.txt
+          git commit -m "ci log for run ${{ github.event.workflow_run.run_number }}"
+          git push -f origin ci-logs
