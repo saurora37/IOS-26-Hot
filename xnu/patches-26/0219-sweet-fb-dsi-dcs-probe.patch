@@ -1,0 +1,20 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -688,3 +688,16 @@
+	if (sweet_fb_dsiwatch != 0 && (count % 60) == 0) {
+-		IOLog("SWEET DSI: ctrl=%08x clkst=%08x lane=%08x ack=%08x phy=%08x pll=%08x intf=%08x ctl=%08x flush=%08x start=%08x\n",
++		if ((count % 600) == 0) {
++			sweet_mmio_wr32(0x0AE94000ULL + 0x004, 0x1F5);
++			sweet_mmio_wr32(0x0AE94000ULL + 0x110, 0x1);
++			sweet_mmio_wr32(0x0AE94000ULL + 0x15C, 0x30006);
++			sweet_mmio_wr32(0x0AE94000ULL + 0x17C, 0x80050011);
++			sweet_mmio_wr32(0x0AE94000ULL + 0x17C, 0x0);
++			sweet_mmio_wr32(0x0AE94000ULL + 0x03C, 0x14000000);
++			sweet_mmio_wr32(0x0AE94000ULL + 0x04C, 0x4);
++			sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x1);
++		}
++		IOLog("SWEET DSI: st=%x t90=%x fifo=%x ctrl=%08x clkst=%08x lane=%08x ack=%08x phy=%08x pll=%08x intf=%08x ctl=%08x flush=%08x start=%08x\n",
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x090),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
+		    sweet_mmio_rd32(0x0AE94000ULL + 0x004),
