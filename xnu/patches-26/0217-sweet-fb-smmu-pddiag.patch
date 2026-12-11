@@ -1,32 +1,5 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -1610,3 +1610,10 @@
- AppleCLCD::presentGPU(const uint8_t *rec)
- {
- 	uint32_t mask = get32(rec, 0x104), layer = 0;
-+	{
-+		static uint32_t pdn;
-+		if ((pdn++ % 60) == 0) {
-+			IOLog("SWEET FB: PD mask=%x id0=%x id1=%x rb=%u %ux%u\n",
-+			    mask, get32(rec, 0x54), get32(rec, 0x58), fRowBytes, fWidth, fHeight);
-+		}
-+	}
- 	if (mask == 0 || (mask & (mask - 1))) {
- 		return gpu_fallback(0, "not exactly one layer");
- 	}
-@@ -1700,5 +1707,12 @@
- 	uint32_t dx = 0, dw = 0;
- 	int rc = sweet_gpu_present(slot, s->offset, s->width, s->height, s->bytesPerRow, fRowBytes, &dx, &dw);
-+	if (rc) {
-+		static uint32_t rdn;
-+		if ((rdn++ % 60) == 0) {
-+			IOLog("SWEET FB: GP rc=%d id=%x %ux%u bpr=%u rb=%u\n",
-+			    rc, id, s->width, s->height, s->bytesPerRow, fRowBytes);
-+		}
-+	}
- 	s->release();
- 	if (rc) {
- 		return gpu_fallback(7, "GPU blit failed");
 @@ -4031,4 +4031,26 @@
  			#undef KW
  			break;
