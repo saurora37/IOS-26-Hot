@@ -31,24 +31,26 @@ jobs:
           jq -r '.jobs[] | .name as $n | .steps[] | select(.conclusion=="failure") | "\($n) / step \(.number): \(.name)"' jobs.json >> ci-log.txt
           for j in $(jq -r '.jobs[] | select(.conclusion=="failure") | .id' jobs.json); do
             code=$(curl -sL -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/jobs/${j}/logs" -o "job-$j.zip")
-            echo "===== JOB $j http=$code size=$(stat -c%s "job-$j.zip" 2>/dev/null) =====" >> ci-log.txt
-            rm -rf "log-$j"
-            python3 -c "import sys,zipfile;zipfile.ZipFile('job-$j.zip').extractall('log-$j')" >> ci-log.txt 2>&1 || head -c 400 "job-$j.zip" >> ci-log.txt
-            find "log-$j" -type f | sed "s/^/FILE /" >> ci-log.txt || true
-            grep -h -n -E "error:|fatal error|patch failed|does not apply|corrupt patch|Error [0-9]|exit code" -r "log-$j" | head -200 >> ci-log.txt || true
-            for f in $(find "log-$j" -type f -name '*.txt'); do
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/jobs/${j}/logs" -o "job-$j.dat")
+            echo "===== JOB $j http=$code size=$(stat -c%s "job-$j.dat" 2>/dev/null) ===" >> ci-log.txt
+            rm -rf "log-$j"; mkdir -p "log-$j"
+            if ! python3 -c "import zipfile;zipfile.ZipFile('job-$j.dat').extractall('log-$j')" 2>/dev/null; then
+              cp "job-$j.dat" "log-$j/raw.txt"
+            fi
+            grep -h -n -E "error:|fatal error|patch failed|does not apply|corrupt patch|Error [0-9]|exit code|Applying" -r "log-$j" | head -400 >> ci-log.txt || true
+            for f in $(find "log-$j" -type f); do
               echo "----- tail $f -----" >> ci-log.txt
-              tail -n 60 "$f" >> ci-log.txt || true
+              tail -n 80 "$f" >> ci-log.txt || true
             done
+            cp "log-$j/raw.txt" ci-job-log.txt 2>/dev/null || true
           done
-          wc -c ci-log.txt
+          wc -c ci-log.txt ci-job-log.txt 2>/dev/null || true
       - name: Commit log to ci-logs branch
         run: |
           git config user.name ci
           git config user.email ci@users.noreply.github.com
           git checkout -B ci-logs
-          git rm -rf --ignore-unmatch job-*.zip log-* jobs.json
+          git rm -rf --ignore-unmatch job-*.dat log-* jobs.json ci-job-log.txt
           git add -f ci-log.txt
           git commit -m "ci log for run ${{ github.event.workflow_run.run_number }}"
           git push -f origin ci-logs
