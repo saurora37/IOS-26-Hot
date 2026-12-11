@@ -1,0 +1,31 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -688,1 +688,28 @@
++		{
++			uint32_t ph = (uint32_t)((count / 3000) % 2);
++			uint32_t maxst = 0;
++			if (ph == 1 && (count % 900) == 0) {
++				sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x1);
++				sweet_mmio_wr32(0x0AE94000ULL + 0x118, 0x0);
++				sweet_mmio_wr32(0x0AE94000ULL + 0x11C, 0x23F);
++				sweet_mmio_wr32(0x0AE94000ULL + 0x004, 0x1F5);
++				sweet_mmio_wr32(0x0AE94000ULL + 0x15C, 0x30006);
++				sweet_mmio_wr32(0x0AE94000ULL + 0x17C, 0x80050011);
++				sweet_mmio_wr32(0x0AE94000ULL + 0x17C, 0x0);
++				sweet_mmio_wr32(0x0AE94000ULL + 0x03C, 0x14000000);
++				sweet_mmio_wr32(0x0AE94000ULL + 0x04C, 0x4);
++				sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x1);
++				for (int _i = 0; _i < 400; _i++) {
++					uint32_t _s = sweet_mmio_rd32(0x0AE94000ULL + 0x008);
++					if (_s > maxst) { maxst = _s; }
++				}
++				sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x0);
++			}
++			IOLog("SWEET DS3: ph=%u maxst=%x st=%x t90=%x ack=%x fifo=%x\n",
++			    ph, maxst,
++			    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++			    sweet_mmio_rd32(0x0AE94000ULL + 0x090),
++			    sweet_mmio_rd32(0x0AE94000ULL + 0x068),
++			    sweet_mmio_rd32(0x0AE94000ULL + 0x00C));
++		}
+ 	if (sweet_fb_dsiwatch != 0 && (count % 60) == 0) {
