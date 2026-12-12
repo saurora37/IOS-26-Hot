@@ -1,0 +1,31 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -459,2 +459,28 @@
+ 	PE_parse_boot_argn("sweetfb_nogpu", &sweet_fb_nogpu, sizeof(sweet_fb_nogpu));
++	{
++	    int sweet_twrp = 0;
++	    if (PE_parse_boot_argn("sweetfb_twrp", &sweet_twrp, sizeof(sweet_twrp)) && sweet_twrp) {
++	        IOLog("SWEET TWRP: pre ctrl=%x mdp=%x ctl2=%x dcs=%x clkst=%x lane=%x fifo=%x\n",
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x004), sweet_mmio_rd32(0x0AE94000ULL + 0x040),
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x1B8), sweet_mmio_rd32(0x0AE94000ULL + 0x044),
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x120), sweet_mmio_rd32(0x0AE94000ULL + 0x0A8),
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x00C));
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x040, 0x06100006);
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x1B8, 0x00000006);
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x044, 0x00003C2C);
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x0C8, 0x010F0F08);
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x0AC, 0x01000000);
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x0B0, 0x00000000);
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x0B8, 0xFFFFFFFF);
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x0BC, 0x0000FFFF);
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x10C, 0x7FFFFBFF);
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x110, 0x02000000);
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x054, 0x00000900);
++	        IOLog("SWEET TWRP: post ctrl=%x mdp=%x ctl2=%x dcs=%x clkst=%x lane=%x fifo=%x\n",
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x004), sweet_mmio_rd32(0x0AE94000ULL + 0x040),
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x1B8), sweet_mmio_rd32(0x0AE94000ULL + 0x044),
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x120), sweet_mmio_rd32(0x0AE94000ULL + 0x0A8),
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x00C));
++	    }
++	}
+ 	PE_parse_boot_argn("sweetfb_gpustride", &sweet_fb_gpustride, sizeof(sweet_fb_gpustride));
