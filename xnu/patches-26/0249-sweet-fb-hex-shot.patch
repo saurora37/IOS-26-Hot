@@ -1,0 +1,34 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1301,3 +1301,31 @@
+ 	if (mask != 0xFFFFFFFFu) {
++		static uint32_t hexshot;
++		hexshot++;
++		if (hexshot == 1500u || hexshot == 3500u) {
++			const uint32_t *hbase = (const uint32_t *)fPixels;
++			uint32_t hstepx = fWidth / 108u;
++			uint32_t hstepy = fHeight / 234u;
++			if (hstepx == 0u) {
++				hstepx = 1u;
++			}
++			if (hstepy == 0u) {
++				hstepy = 1u;
++			}
++			IOLog("SWEET HEX begin %ux%u step %u %u n=%u\n", fWidth, fHeight, hstepx, hstepy, hexshot);
++			for (uint32_t hy = 0; hy < 234u; hy++) {
++				const uint32_t *hrow = hbase + (uint64_t)(hy * hstepy) * (fRowBytes / 4u);
++				for (uint32_t hx = 0; hx < 108u; hx += 6u) {
++					IOLog("SWEET HEX %03u %03u %06x %06x %06x %06x %06x %06x\n",
++					    hy, hx,
++					    hrow[hx * hstepx] & 0xFFFFFFu,
++					    hrow[(hx + 1u) * hstepx] & 0xFFFFFFu,
++					    hrow[(hx + 2u) * hstepx] & 0xFFFFFFu,
++					    hrow[(hx + 3u) * hstepx] & 0xFFFFFFu,
++					    hrow[(hx + 4u) * hstepx] & 0xFFFFFFu,
++					    hrow[(hx + 5u) * hstepx] & 0xFFFFFFu);
++				}
++			}
++			IOLog("SWEET HEX end\n");
++		}
+ 		static uint32_t shotn;
+ 		shotn++;
