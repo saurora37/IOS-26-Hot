@@ -2,9 +2,9 @@
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -502,3 +502,21 @@
 +	{
-+		extern vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
-+		volatile uint32_t *io = (volatile uint32_t *)ml_io_map(0x9C000000ULL, 0x00C00000ULL);
-+		if (io != NULL) {
++		extern "C" uintptr_t ml_io_map(uintptr_t phys, size_t size);
++		volatile uint32_t *io = (volatile uint32_t *)ml_io_map(0x9C000000UL, 0x00C00000UL);
++		if (io != nullptr) {
 +			for (uint32_t i = 0; i < 0x00300000U; i++) {
 +				io[i] = 0x00FF00FFU;
 +			}
