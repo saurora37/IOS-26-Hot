@@ -1,0 +1,28 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -702,4 +702,25 @@
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	static int sweet_fb_delay = -1;
++	if (sweet_fb_delay < 0) {
++		int d = 2;
++		PE_parse_boot_argn("sweetfb_delay", &d, sizeof(d));
++		sweet_fb_delay = d < 0 ? 0 : (d > 3 ? 3 : d);
++	}
++	if (sweet_fb_delay > 0) {
++		static uint8_t ring[4][SWEET_FB_SWAP_REC_SIZE];
++		static uint32_t ring_idx, ring_cnt;
++		uint8_t cur[SWEET_FB_SWAP_REC_SIZE];
++		uint32_t rd = (ring_idx + 4u - (uint32_t)sweet_fb_delay) % 4u;
++		memcpy(cur, rec, SWEET_FB_SWAP_REC_SIZE);
++		memcpy(ring[ring_idx], cur, SWEET_FB_SWAP_REC_SIZE);
++		if (ring_cnt < (uint32_t)sweet_fb_delay) {
++			ring_cnt++;
++			ring_idx = (ring_idx + 1u) % 4u;
++			return;
++		}
++		rec = ring[rd];
++		ring_idx = (ring_idx + 1u) % 4u;
++	}
+ 
