@@ -1,9 +1,10 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -502,3 +502,17 @@
+@@ -502,3 +502,18 @@
 +	{
 +		uint32_t npx = 1080U * 2340U;
-+		volatile uint32_t *dp = (volatile uint32_t *)(uintptr_t)0x9C000000ULL;
++		volatile uint32_t *dp =
++		    (volatile uint32_t *)(uintptr_t)0xFFFFFE0002000000ULL;
 +		uint32_t i;
 +		for (i = 0; i < npx / 2U; i++) {
 +			dp[i] = 0x0000FF00U;
@@ -12,7 +13,7 @@
 +			dp[i] = 0x00FF0000U;
 +		}
 +		__asm__ __volatile__("dsb sy" ::: "memory");
-+		IOLog("SWEET TOP6: direct fill dp=%p rd0=%08x rdmid=%08x rdend=%08x\n",
++		IOLog("SWEET TOP7: earlyva fill dp=%p rd0=%08x rdmid=%08x rdend=%08x\n",
 +		    (void *)dp, dp[0], dp[npx / 2U], dp[npx - 1U]);
 +	}
  		if (PE_parse_boot_argn("sweetfb_topstub", &stub, sizeof(stub)) && stub != 0) {
