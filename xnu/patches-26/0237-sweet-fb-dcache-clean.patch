@@ -1,6 +1,6 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -502,3 +502,18 @@
+@@ -502,3 +502,14 @@
 +		if (px != NULL) {
 +			uint64_t ca = (uint64_t)(uintptr_t)px & ~63ULL;
 +			uint64_t ce = ((uint64_t)(uintptr_t)px + 0x00C00000ULL) & ~63ULL;
@@ -11,10 +11,6 @@
 +			sweet_mmio_wr32(0x0AE6B284ULL, 1);
 +			sweet_mmio_wr32(0x0AE6B000ULL, 1);
 +			IOLog("SWEET TOP3: dcache cleaned %llx..%llx, retriggered\n", ca, ce);
-+			for (volatile uint64_t w = 0; w < 600000000ULL; w++) { }
-+			IOLog("SWEET TOP3: alive after paint window, forcing panic for pstore\n");
-+			*(volatile uint32_t *)0x40ULL = 0xDEAD;
-+			IOLog("SWEET TOP3: null write survived (unexpected)\n");
 +		}
  		if (PE_parse_boot_argn("sweetfb_topstub", &stub, sizeof(stub)) && stub != 0) {
  			IOLog("SWEET TOP: stub return, leaving ABL link untouched\n");
