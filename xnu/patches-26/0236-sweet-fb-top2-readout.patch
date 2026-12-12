@@ -1,20 +1,14 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -500,2 +500,18 @@
+@@ -500,2 +500,12 @@
  		IOLog("SWEET TOP: magenta painted, va=%p\n", px);
-+		IOLog("SWEET TOP2: sspp0 src=%08x stride=%08x fmt=%08x ctl_top=%08x flush=%08x\n",
++		IOLog("SWEET TOP2: sspp0 src=%08x stride=%08x fmt=%08x ctl_top=%08x\n",
 +		    sweet_mmio_rd32(0x0AE05014ULL), sweet_mmio_rd32(0x0AE05024ULL),
-+		    sweet_mmio_rd32(0x0AE05030ULL), sweet_mmio_rd32(0x0AE02014ULL),
-+		    sweet_mmio_rd32(0x0AE02018ULL));
-+		IOLog("SWEET TOP2: dsi ctrl=%08x st=%08x fifo=%08x phy=%08x/%08x/%08x/%08x\n",
++		    sweet_mmio_rd32(0x0AE05030ULL), sweet_mmio_rd32(0x0AE02014ULL));
++		IOLog("SWEET TOP2: dsi ctrl=%08x st=%08x fifo=%08x phy=%08x/%08x\n",
 +		    sweet_mmio_rd32(0x0AE94000ULL), sweet_mmio_rd32(0x0AE94004ULL),
 +		    sweet_mmio_rd32(0x0AE94008ULL), sweet_mmio_rd32(0x0AE94400ULL),
-+		    sweet_mmio_rd32(0x0AE94404ULL), sweet_mmio_rd32(0x0AE94408ULL),
-+		    sweet_mmio_rd32(0x0AE9440CULL));
-+		IOLog("SWEET TOP2: dispcc byte=%08x rcg=%08x/%08x intf_en=%08x cfg=%08x\n",
-+		    sweet_mmio_rd32(0x0AF02028ULL), sweet_mmio_rd32(0x0AF02110ULL),
-+		    sweet_mmio_rd32(0x0AF02114ULL), sweet_mmio_rd32(0x0AE6B800ULL),
-+		    sweet_mmio_rd32(0x0AE6B804ULL));
++		    sweet_mmio_rd32(0x0AE94404ULL));
 +		if (px != NULL) {
 +			IOLog("SWEET TOP2: readback px0=%08x px1080=%08x\n", px[0], px[1080]);
 +		}
