@@ -1,2 +1,2 @@
-# no-op touch 2026-12-12T01:46Z
-:
+#!/bin/sh
+# build trigger 184: 0239 dropped (it killed the boot before sweet_ufs_init)
