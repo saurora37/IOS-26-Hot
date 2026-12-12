@@ -1,0 +1,18 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -562,2 +562,15 @@
+ 	        IOLog("SWEET RCG2: trig=%x fifo=%x ctrl=%x clkst=%x\n", sweet_mmio_rd32(0x0AE94000ULL + 0x090), sweet_mmio_rd32(0x0AE94000ULL + 0x00C), sweet_mmio_rd32(0x0AE94000ULL + 0x004), sweet_mmio_rd32(0x0AE94000ULL + 0x120));
++	{
++	    int sweet_cc = 0;
++	    if (PE_parse_boot_argn("sweetfb_ccs", &sweet_cc, sizeof(sweet_cc)) && sweet_cc) {
++	        sweet_mmio_wr32(0x0AF00000ULL, sweet_mmio_rd32(0x0AF00000ULL) | (1u << 5) | (1u << 7) | (1u << 9));
++	        IOLog("SWEET CCS: cc=%x byte=%x ahb=%x\n", sweet_mmio_rd32(0x0AF00000ULL), sweet_mmio_rd32(0x0AF02028ULL), sweet_mmio_rd32(0x0AF02080ULL));
++	        sweet_mmio_wr32(0x0AF02110ULL, 0x00000104u);
++	        sweet_mmio_wr32(0x0AF02114ULL, 0x00000000u);
++	        IOLog("SWEET CCS2: src=%x d=%x byte=%x\n", sweet_mmio_rd32(0x0AF02110ULL), sweet_mmio_rd32(0x0AF02114ULL), sweet_mmio_rd32(0x0AF02028ULL));
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x090, 0x00000001u);
++	        for (volatile int sweet_k = 0; sweet_k < 3000000; sweet_k++) { }
++	        IOLog("SWEET CCS3: trig=%x fifo=%x ctrl=%x\n", sweet_mmio_rd32(0x0AE94000ULL + 0x090), sweet_mmio_rd32(0x0AE94000ULL + 0x00C), sweet_mmio_rd32(0x0AE94000ULL + 0x004));
++	    }
++	}
+ 	    }
