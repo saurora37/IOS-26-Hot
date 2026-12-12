@@ -1,6 +1,6 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -689,9 +689,32 @@
+@@ -689,9 +689,46 @@
  		IOLog("SWEET DB: top=%x cfg=%x ctl=%x flush=%x start=%x st=%x fifo=%x ack=%x\n",
  		    dtop, dcfg,
  		    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
@@ -30,6 +30,20 @@
 +			}
 +			if (tmd != NULL) {
 +				tmd->release();
++			}
++		}
++		if (count == 120 || count == 240) {
++			volatile uint32_t *fp = (volatile uint32_t *)(uintptr_t)0xFFFFFE0002000000ULL;
++			uint32_t npix = 1080U * 2340U;
++			if (count == 120) {
++				for (uint32_t i = 0; i < npix; i++) {
++					fp[i] = 0xFF00FF00U;
++				}
++				__asm__ __volatile__("dsb sy" ::: "memory");
++				IOLog("SWEET TOPA: full frame filled green at count=%u\n", count);
++			} else {
++				IOLog("SWEET TOPB: 2s later rd0=%08x rdmid=%08x rdend=%08x\n",
++				    fp[0], fp[npix / 2U], fp[npix - 1U]);
 +			}
 +		}
  		if (count <= 300) {
