@@ -1,6 +1,6 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -502,3 +502,29 @@
+@@ -502,3 +502,35 @@
 +	{
 +		uint32_t npx = 1080U * 2340U;
 +		IOMemoryDescriptor *fbd = IOMemoryDescriptor::withPhysicalAddress(
@@ -9,22 +9,28 @@
 +			IOMemoryMap *fbm = fbd->map();
 +			if (fbm != NULL) {
 +				volatile uint32_t *io = (volatile uint32_t *)fbm->getVirtualAddress();
++				uintptr_t a, end;
 +				uint32_t i;
 +				for (i = 0; i < npx; i++) {
 +					io[i] = 0x00FF00FFU;
 +				}
++				a = (uintptr_t)io;
++				end = a + (uintptr_t)npx * 4U;
++				for (; a < end; a += 64U) {
++					__asm__ __volatile__("dc cvac, %0" :: "r"(a) : "memory");
++				}
 +				__asm__ __volatile__("dsb sy" ::: "memory");
-+				IOLog("SWEET TOP4: desc fill n=%u rd0=%08x rdend=%08x va=%p\n",
++				IOLog("SWEET TOP5: fill+cvac n=%u rd0=%08x rdend=%08x va=%p\n",
 +				    npx, io[0], io[npx - 1], (void *)io);
 +				sweet_mmio_wr32(0x0AE6BA84ULL, 1);
 +				sweet_mmio_wr32(0x0AE6BAB4ULL, 0x80000001u);
 +				fbm->release();
 +			} else {
-+				IOLog("SWEET TOP4: map failed\n");
++				IOLog("SWEET TOP5: map failed\n");
 +			}
 +			fbd->release();
 +		} else {
-+			IOLog("SWEET TOP4: descriptor failed\n");
++			IOLog("SWEET TOP5: descriptor failed\n");
 +		}
 +	}
  		if (PE_parse_boot_argn("sweetfb_topstub", &stub, sizeof(stub)) && stub != 0) {
