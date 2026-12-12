@@ -14,10 +14,10 @@
 +					io[i] = 0x00FF00FFU;
 +				}
 +				__asm__ __volatile__("dsb sy" ::: "memory");
-+				IOLog("SWEET TOP4: desc fill n=%u rd0=%08x rdend=%08x va=%p px=%p\n",
-+				    npx, io[0], io[npx - 1], (void *)io, (void *)px);
-+				sweet_mmio_wr32(0x0AE6B284ULL, 1);
-+				sweet_mmio_wr32(0x0AE6B000ULL, 1);
++				IOLog("SWEET TOP4: desc fill n=%u rd0=%08x rdend=%08x va=%p\n",
++				    npx, io[0], io[npx - 1], (void *)io);
++				sweet_mmio_wr32(0x0AE6BA84ULL, 1);
++				sweet_mmio_wr32(0x0AE6BAB4ULL, 0x80000001u);
 +				fbm->release();
 +			} else {
 +				IOLog("SWEET TOP4: map failed\n");
