@@ -1,0 +1,24 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1362,4 +1362,21 @@
+ 			IOLog("SWEET PIX: %08x %08x %08x %08x stride %u\n",
+ 			    p[0], p[1000], p[(fRowBytes / 4) * 1170], p[(fRowBytes / 4) * 2339], fRowBytes);
++			if (plog == 900u || plog == 3000u || plog == 9000u) {
++				for (uint32_t gy = 0; gy < 72; gy++) {
++					char ln[49];
++					uint32_t py = (uint32_t)(((uint64_t)fHeight * gy) / 72u);
++					const uint32_t *rw = (const uint32_t *)(fPixels + (uint64_t)py * fRowBytes);
++					for (uint32_t gx = 0; gx < 44; gx++) {
++						uint32_t px = (uint32_t)(((uint64_t)fWidth * gx) / 44u);
++						uint32_t v = rw[px];
++						uint32_t r = (v >> 16) & 0xFFu, g = (v >> 8) & 0xFFu, b = v & 0xFFu;
++						uint32_t lu = (r * 77u + g * 151u + b * 28u) >> 8;
++						ln[gx] = lu < 8u ? ' ' : (lu < 48u ? '.' : (lu < 128u ? '+' : '#'));
++					}
++					ln[44] = 0;
++					IOLog("SWEET SHOT|%s|\n", ln);
++				}
++				IOLog("SWEET SHOT end plog=%u\n", plog);
++			}
+ 		}
+ 	}
