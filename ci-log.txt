@@ -1,0 +1,75 @@
+==== failed steps ====
+build / step 5: Build
+===== JOB 150605461473 http=200 size=24876829 ===
+23585:2026-12-12T11:07:17.6768750Z /Users/runner/work/IOS-26-Hot/IOS-26-Hot/dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp:1215:10: error: expected unqualified-id
+23591:2026-12-12T11:07:17.6896850Z /Users/runner/work/IOS-26-Hot/IOS-26-Hot/dxb/xnu/iokit/Kernel/arm/SweetFramebuffer.cpp:1216:48: error: use of undeclared identifier 'ml_io_map'; did you mean 'ml_io_read'?
+24812:2026-12-12T11:07:19.8174480Z make[7]: *** [SweetFramebuffer.cpo] Error 1
+46533:2026-12-12T11:09:05.7039140Z make[6]: *** [build_all] Error 2
+46535:2026-12-12T11:09:05.7695670Z make[5]: *** [do_all] Error 2
+46539:2026-12-12T11:09:05.7707030Z make[4]: *** [build_all] Error 2
+46541:2026-12-12T11:09:05.7739140Z make[3]: *** [build_all_recurse_into_conf] Error 2
+46545:2026-12-12T11:09:05.8359600Z make[2]: *** [build_all_recurse_into_iokit] Error 2
+56891:2026-12-12T11:11:28.6854150Z make[1]: *** [build_all_bootstrap_DEVELOPMENT^ARM64^SWEET] Error 2
+56893:2026-12-12T11:11:28.6859260Z make: *** [install] Error 2
+56894:2026-12-12T11:11:28.6894520Z ##[error]Process completed with exit code 2.
+----- tail log-150605461473/raw.txt -----
+2026-12-12T11:11:40.4584220Z   name: xnu-kernel-debug
+2026-12-12T11:11:40.4584710Z   path: out-debug/
+2026-12-12T11:11:40.4585120Z   retention-days: 3
+2026-12-12T11:11:40.4585590Z   if-no-files-found: ignore
+2026-12-12T11:11:40.4586080Z   compression-level: 6
+2026-12-12T11:11:40.4586610Z   overwrite: false
+2026-12-12T11:11:40.4587100Z   include-hidden-files: false
+2026-12-12T11:11:40.4587580Z env:
+2026-12-12T11:11:40.4588090Z   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+2026-12-12T11:11:40.4588840Z   DXB_SHA: bd88697145b2d8008bbed951fef99795308262f0
+2026-12-12T11:11:40.4589460Z   MACOS_VERSION: 26.5
+2026-12-12T11:11:40.4589940Z   KERNEL_CONFIG: DEVELOPMENT
+2026-12-12T11:11:40.4590440Z   MACHINE_CONFIG: SWEET
+2026-12-12T11:11:40.4591030Z   KDKROOT: /Users/runner/work/IOS-26-Hot/IOS-26-Hot/fake-kdk
+2026-12-12T11:11:40.4591920Z   DEVELOPER_DIR: /Applications/Xcode_26.6.0.app/Contents/Developer
+2026-12-12T11:11:40.4592740Z ##[endgroup]
+2026-12-12T11:11:40.6858460Z (node:7980) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-12-12T11:11:40.6860020Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-12T11:11:40.6915950Z No files were found with the provided path: out-debug/. No artifacts will be uploaded.
+2026-12-12T11:11:40.7071360Z ##[group]Run ls -la out || true
+2026-12-12T11:11:40.7072180Z [36;1mls -la out || true[0m
+2026-12-12T11:11:40.7072750Z [36;1mif ls out/kernel.* >/dev/null 2>&1; then[0m
+2026-12-12T11:11:40.7073530Z [36;1m  TAG="xnu-${GITHUB_RUN_NUMBER}"[0m
+2026-12-12T11:11:40.7074250Z [36;1m  gh release create "$TAG" out/kernel.* \[0m
+2026-12-12T11:11:40.7074980Z [36;1m    --repo "${GITHUB_REPOSITORY}" \[0m
+2026-12-12T11:11:40.7075660Z [36;1m    --title "xnu build ${GITHUB_RUN_NUMBER}" \[0m
+2026-12-12T11:11:40.7076420Z [36;1m    --notes "automated build ${GITHUB_SHA}" || true[0m
+2026-12-12T11:11:40.7077080Z [36;1mfi[0m
+2026-12-12T11:11:40.7152370Z shell: /bin/bash -e {0}
+2026-12-12T11:11:40.7152880Z env:
+2026-12-12T11:11:40.7153430Z   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+2026-12-12T11:11:40.7154390Z   DXB_SHA: bd88697145b2d8008bbed951fef99795308262f0
+2026-12-12T11:11:40.7155020Z   MACOS_VERSION: 26.5
+2026-12-12T11:11:40.7155550Z   KERNEL_CONFIG: DEVELOPMENT
+2026-12-12T11:11:40.7156170Z   MACHINE_CONFIG: SWEET
+2026-12-12T11:11:40.7156760Z   KDKROOT: /Users/runner/work/IOS-26-Hot/IOS-26-Hot/fake-kdk
+2026-12-12T11:11:40.7157680Z   DEVELOPER_DIR: /Applications/Xcode_26.6.0.app/Contents/Developer
+2026-12-12T11:11:40.7165800Z   GH_TOKEN: ***
+2026-12-12T11:11:40.7166500Z ##[endgroup]
+2026-12-12T11:11:40.7500800Z total 0
+2026-12-12T11:11:40.7501500Z drwxr-xr-x   3 runner  staff   96 Dec 12 11:11 .
+2026-12-12T11:11:40.7502260Z drwxr-xr-x  26 runner  staff  832 Dec 12 11:11 ..
+2026-12-12T11:11:40.7503010Z -rw-r--r--   1 runner  staff    0 Dec 12 11:11 SHA256SUMS
+2026-12-12T11:11:40.7754150Z Post job cleanup.
+2026-12-12T11:11:40.9292440Z [command]/usr/local/bin/git version
+2026-12-12T11:11:40.9655880Z git version 2.55.0
+2026-12-12T11:11:40.9691930Z Copying '/Users/runner/.gitconfig' to '/Users/runner/work/_temp/ea0bc070-a1ce-4866-82b7-0036ef1d5ed7/.gitconfig'
+2026-12-12T11:11:40.9709240Z Temporarily overriding HOME='/Users/runner/work/_temp/ea0bc070-a1ce-4866-82b7-0036ef1d5ed7' before making global git config changes
+2026-12-12T11:11:40.9711610Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-12T11:11:40.9715370Z [command]/usr/local/bin/git config --global --add safe.directory /Users/runner/work/IOS-26-Hot/IOS-26-Hot
+2026-12-12T11:11:40.9891880Z [command]/usr/local/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-12T11:11:41.0002900Z [command]/usr/local/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-12T11:11:41.1589990Z [command]/usr/local/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-12T11:11:41.1682330Z http.https://github.com/.extraheader
+2026-12-12T11:11:41.1697730Z [command]/usr/local/bin/git config --local --unset-all http.https://github.com/.extraheader
+2026-12-12T11:11:41.1814020Z [command]/usr/local/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-12T11:11:41.3301070Z [command]/usr/local/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-12T11:11:41.3411960Z [command]/usr/local/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-12T11:11:41.4961460Z Cleaning up orphan processes
+2026-12-12T11:11:42.2106030Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, actions/upload-artifact@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
