@@ -1,0 +1,48 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1301,3 +1301,45 @@
+ 	uint32_t mask = get32(rec, 0x104);
+ 	if (mask != 0xFFFFFFFFu) {
++		static uint32_t latehex;
++		latehex++;
++		if (latehex == 11800u || latehex == 12100u) {
++			const uint32_t *lbase = (const uint32_t *)fPixels;
++			uint32_t lstepx = fWidth / 108u;
++			uint32_t lstepy = fHeight / 234u;
++			if (lstepx == 0u) { lstepx = 1u; }
++			if (lstepy == 0u) { lstepy = 1u; }
++			IOLog("SWEET LHEX begin %ux%u step %u %u n=%u\n", fWidth, fHeight, lstepx, lstepy, latehex);
++			for (uint32_t ly = 0; ly < 234u; ly++) {
++				const uint32_t *lrow = lbase + (uint64_t)(ly * lstepy) * (fRowBytes / 4u);
++				for (uint32_t lx = 0; lx < 108u; lx += 6u) {
++					IOLog("SWEET LHEX %03u %03u %06x %06x %06x %06x %06x %06x\n",
++					    ly, lx,
++					    lrow[lx * lstepx] & 0xFFFFFFu,
++					    lrow[(lx + 1u) * lstepx] & 0xFFFFFFu,
++					    lrow[(lx + 2u) * lstepx] & 0xFFFFFFu,
++					    lrow[(lx + 3u) * lstepx] & 0xFFFFFFu,
++					    lrow[(lx + 4u) * lstepx] & 0xFFFFFFu,
++					    lrow[(lx + 5u) * lstepx] & 0xFFFFFFu);
++				}
++			}
++			IOLog("SWEET LHEX end\n");
++		}
++		static uint32_t magentan;
++		magentan++;
++		if (magentan >= 12000u && magentan < 12180u) {
++			if (magentan == 12000u) {
++				IOLog("SWEET MAGENTA on\n");
++			}
++			uint8_t *mbase = (uint8_t *)fPixels;
++			for (uint32_t my = 0; my < fHeight; my++) {
++				uint32_t *mrow = (uint32_t *)(mbase + (uint64_t)my * fRowBytes);
++				for (uint32_t mx = 0; mx < fWidth; mx++) {
++					mrow[mx] = 0xFFFF00FFu;
++				}
++			}
++			return;
++		}
++		if (magentan == 12180u) {
++			IOLog("SWEET MAGENTA off\n");
++		}
+ 		static uint32_t hexshot;
