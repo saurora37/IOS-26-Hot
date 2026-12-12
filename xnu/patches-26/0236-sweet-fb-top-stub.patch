@@ -1,0 +1,12 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -404,2 +404,10 @@
+ 		IOLog("SWEET TOP: magenta painted, va=%p\n", px);
+ 	}
++	{
++		int stub = 0;
++		if (PE_parse_boot_argn("sweetfb_topstub", &stub, sizeof(stub)) && stub != 0) {
++			IOLog("SWEET TOP: stub return, leaving ABL link untouched\n");
++			return kIOReturnSuccess;
++		}
++	}
