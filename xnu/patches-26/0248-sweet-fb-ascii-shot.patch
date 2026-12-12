@@ -1,0 +1,38 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1301,5 +1301,35 @@
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	if (mask != 0xFFFFFFFFu) {
++		static uint32_t shotn;
++		shotn++;
++		if (shotn == 900u || shotn == 3000u || shotn == 9000u) {
++			const uint32_t *sbase = (const uint32_t *)fPixels;
++			for (uint32_t gy = 0; gy < 72; gy++) {
++				char rowbuf[45];
++				const uint32_t *srow = sbase + (uint64_t)((uint32_t)(((uint64_t)fHeight * gy) / 72u)) * (fRowBytes / 4u);
++				for (uint32_t gx = 0; gx < 44; gx++) {
++					uint32_t sv = srow[(uint32_t)(((uint64_t)fWidth * gx) / 44u)];
++					uint32_t sr = (sv >> 16) & 0xFFu;
++					uint32_t sg = (sv >> 8) & 0xFFu;
++					uint32_t sb = sv & 0xFFu;
++					uint32_t sl = (sr * 77u + sg * 151u + sb * 28u) >> 8;
++					if (sl < 8u) {
++						rowbuf[gx] = ' ';
++					} else if (sl < 48u) {
++						rowbuf[gx] = '.';
++					} else if (sl < 128u) {
++						rowbuf[gx] = '+';
++					} else {
++						rowbuf[gx] = '#';
++					}
++				}
++				rowbuf[44] = 0;
++				IOLog("SWEET SHOT|%s|\n", rowbuf);
++			}
++			IOLog("SWEET SHOT end n=%u\n", shotn);
++		}
++	}
+ 	static int sweet_fb_delay = -1;
+ 	if (sweet_fb_delay < 0) {
