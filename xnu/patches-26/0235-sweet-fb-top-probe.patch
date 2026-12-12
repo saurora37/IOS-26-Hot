@@ -1,18 +1,20 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -380,3 +380,29 @@
+@@ -380,4 +380,40 @@
  bool
  AppleCLCD::start(IOService *provider)
  {
+ 
 +	/*
-+	 * 0235: first instruction of start() -- record the live MDSS/DSI state and
-+	 * paint the panel magenta.  Magenta on screen proves the ABL command-mode
-+	 * link survived this far; black proves it was already dead before start().
++	 * 0235: first statements of start(). Read the live MDSS/DSI state, re-arm
++	 * INTF1 autorefresh, then paint the panel magenta. With sweetfb_topstub=1
++	 * start() returns immediately so nothing else can touch the ABL link.
 +	 */
 +	{
 +		IOMemoryDescriptor *md;
 +		IOMemoryMap *map;
 +		uint32_t *px = NULL;
++		int stub = 0;
 +
 +		IOLog("SWEET TOP: ctl0=%08x intf1=%08x tear=%08x ar=%08x gdscr=%08x ahb=%08x mdp=%08x\n",
 +		    sweet_mmio_rd32(0x0AE02000ULL), sweet_mmio_rd32(0x0AE6B800ULL),
@@ -34,4 +36,8 @@
 +			md->release();
 +		}
 +		IOLog("SWEET TOP: magenta painted, va=%p\n", px);
++		if (PE_parse_boot_argn("sweetfb_topstub", &stub, sizeof(stub)) && stub != 0) {
++			IOLog("SWEET TOP: stub return, leaving ABL link untouched\n");
++			return kIOReturnSuccess;
++		}
 +	}
