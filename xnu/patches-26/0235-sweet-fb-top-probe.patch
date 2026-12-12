@@ -1,14 +1,10 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -380,4 +380,40 @@
- bool
- AppleCLCD::start(IOService *provider)
- {
- 
+@@ -456,2 +456,38 @@
 +	/*
-+	 * 0235: first statements of start(). Read the live MDSS/DSI state, re-arm
-+	 * INTF1 autorefresh, then paint the panel magenta. With sweetfb_topstub=1
-+	 * start() returns immediately so nothing else can touch the ABL link.
++	 * 0235: probe the live MDSS/DSI state just before the paint block, re-arm
++	 * INTF1 autorefresh, paint magenta. sweetfb_topstub=1 also returns right
++	 * here so nothing after this point can touch the ABL link.
 +	 */
 +	{
 +		IOMemoryDescriptor *md;
@@ -41,3 +37,5 @@
 +			return kIOReturnSuccess;
 +		}
 +	}
+ 	if (sweet_fb_paint != 0) {
+ 		for (uint32_t y = 0; y < fHeight; y++) {
