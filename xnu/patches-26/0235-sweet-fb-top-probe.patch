@@ -1,0 +1,37 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -380,3 +380,29 @@
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
++	/*
++	 * 0235: first instruction of start() -- record the live MDSS/DSI state and
++	 * paint the panel magenta.  Magenta on screen proves the ABL command-mode
++	 * link survived this far; black proves it was already dead before start().
++	 */
++	{
++		IOMemoryDescriptor *md;
++		IOMemoryMap *map;
++		uint32_t *px = NULL;
++
++		IOLog("SWEET TOP: ctl0=%08x intf1=%08x tear=%08x ar=%08x gdscr=%08x ahb=%08x mdp=%08x\n",
++		    sweet_mmio_rd32(0x0AE02000ULL), sweet_mmio_rd32(0x0AE6B800ULL),
++		    sweet_mmio_rd32(0x0AE6B800ULL + 0x284), sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4),
++		    sweet_mmio_rd32(0x0AF03000ULL), sweet_mmio_rd32(0x0AF02080ULL),
++		    sweet_mmio_rd32(0x0AF0200CULL));
++		sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1);
++		sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
++		md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)0x9C000000ULL, 0x00C00000ULL, kIODirectionInOut);
++		if (md != NULL) {
++			map = md->map();
++			if (map != NULL) {
++				px = (uint32_t *)map->getVirtualAddress();
++				for (uint32_t i = 0; i < 1080u * 2340u; i++) {
++					px[i] = 0x00FF00FFu;
++				}
++				map->release();
++			}
++			md->release();
++		}
++		IOLog("SWEET TOP: magenta painted, va=%p\n", px);
++	}
