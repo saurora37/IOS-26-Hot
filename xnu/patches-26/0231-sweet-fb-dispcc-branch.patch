@@ -1,0 +1,15 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -540,2 +540,13 @@
+ 	        IOLog("SWEET ON: post trig=%x fifo=%x ctrl=%x\n", sweet_mmio_rd32(0x0AE94000ULL + 0x090), sweet_mmio_rd32(0x0AE94000ULL + 0x00C), sweet_mmio_rd32(0x0AE94000ULL + 0x004));
++	{
++	    int sweet_dcc = 0;
++	    if (PE_parse_boot_argn("sweetfb_dcc", &sweet_dcc, sizeof(sweet_dcc)) && sweet_dcc) {
++	        IOLog("SWEET DCC: before byte=%x pclk=%x ahb=%x bsrc=%x psrc=%x cc=%x\n", sweet_mmio_rd32(0x0AF02028ULL), sweet_mmio_rd32(0x0AF02004ULL), sweet_mmio_rd32(0x0AF02080ULL), sweet_mmio_rd32(0x0AF02110ULL), sweet_mmio_rd32(0x0AF02098ULL), sweet_mmio_rd32(0x0AF00000ULL));
++	        sweet_mmio_wr32(0x0AF02028ULL, sweet_mmio_rd32(0x0AF02028ULL) | 1u);
++	        sweet_mmio_wr32(0x0AF02004ULL, sweet_mmio_rd32(0x0AF02004ULL) | 1u);
++	        sweet_mmio_wr32(0x0AF02080ULL, sweet_mmio_rd32(0x0AF02080ULL) | 1u);
++	        IOLog("SWEET DCC: after byte=%x pclk=%x ahb=%x bsrc=%x psrc=%x cc=%x\n", sweet_mmio_rd32(0x0AF02028ULL), sweet_mmio_rd32(0x0AF02004ULL), sweet_mmio_rd32(0x0AF02080ULL), sweet_mmio_rd32(0x0AF02110ULL), sweet_mmio_rd32(0x0AF02098ULL), sweet_mmio_rd32(0x0AF00000ULL));
++	    }
++	}
+ 	    }
