@@ -1,0 +1,35 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -689,9 +689,32 @@
+ 		IOLog("SWEET DB: top=%x cfg=%x ctl=%x flush=%x start=%x st=%x fifo=%x ack=%x\n",
+ 		    dtop, dcfg,
+ 		    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
+ 		    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
+ 		    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
+ 		    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
+ 		    sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
+ 		    sweet_mmio_rd32(0x0AE94000ULL + 0x068));
++		if (count == 60) {
++			IOMemoryDescriptor *tmd = IOMemoryDescriptor::withPhysicalAddress(
++			    (IOPhysicalAddress)0x9C000000ULL, 0x1000, kIODirectionInOut);
++			IOMemoryMap *tmap = tmd ? tmd->map() : NULL;
++			if (tmap != NULL) {
++				volatile uint32_t *tp = (volatile uint32_t *)tmap->getVirtualAddress();
++				volatile uint32_t *vp = (volatile uint32_t *)(uintptr_t)0xFFFFFE0002000000ULL;
++				uint32_t a0 = tp[0];
++				uint32_t v0 = vp[0];
++				vp[0] = 0x0000FF00U;
++				__asm__ __volatile__("dsb sy" ::: "memory");
++				uint32_t a1 = tp[0];
++				tp[1] = 0x00FF0000U;
++				__asm__ __volatile__("dsb sy" ::: "memory");
++				uint32_t v1 = vp[1];
++				IOLog("SWEET TOP9: desc=%08x va=%08x cross: va_write_visible_in_desc=%08x desc_write_visible_in_va=%08x\n",
++				    a0, v0, a1, v1);
++				tmap->release();
++			}
++			if (tmd != NULL) {
++				tmd->release();
++			}
++		}
+ 		if (count <= 300) {
