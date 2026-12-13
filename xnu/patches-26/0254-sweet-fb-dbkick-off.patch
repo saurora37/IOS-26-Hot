@@ -1,0 +1,20 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -700,17 +700,4 @@
+ 		sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
+ 		sweet_mmio_rd32(0x0AE94000ULL + 0x068));
+-		if (count <= 300) {
+-			sweet_mmio_wr32(0x0AE71030ULL, 0x80000001);
+-			sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1);
+-			if ((sweet_mmio_rd32(0x0AE71000ULL) & 0x1) == 0) {
+-				sweet_mmio_wr32(0x0AE71000ULL, 0x1);
+-			}
+-			IOLog("SWEET DB: force top=%x cfg=%x start=%x st=%x fifo=%x\n",
+-			    sweet_mmio_rd32(0x0AE71000ULL),
+-			    sweet_mmio_rd32(0x0AE71030ULL),
+-			    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
+-			    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
+-			    sweet_mmio_rd32(0x0AE94000ULL + 0x00C));
+-		}
+ 	}
+ 	if (sweet_fb_dsiwatch != 0 && (count % 60) == 0) {
