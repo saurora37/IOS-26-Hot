@@ -1,10 +1,10 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -1,2 +1,2 @@
+@@ -7080,2 +7080,2 @@
 -		if (paint2 >= 300u && paint2 < 1320u) {
 +		if (paint2 >= 300u) {
  			if (paint2 == 300u) {
-@@ -1,3 +1,6 @@
+@@ -7105,3 +7105,6 @@
 +			sweet_mmio_wr32(0x0AE05014ULL, 0x9C000000u);
 +			sweet_mmio_wr32(0x0AE02000ULL + 0x018, 0x1u);
 +			sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1u);
