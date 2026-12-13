@@ -1,0 +1,39 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index df4905b..59259ed 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -7130,13 +7130,33 @@ AppleCLCD::present(const uint8_t *rec)
+ 					sweet_mmio_wr32(0x0AE02000ULL + 0x014ULL,
+ 					    sweet_mmio_rd32(0x0AE02000ULL + 0x014ULL) | 0x01000000u);
+ 					sweet_mmio_wr32(0x0AE02000ULL + 0x018ULL, 0x00020001u);
+-					sweet_mmio_wr32(0x0AE02000ULL + 0x01CULL, 0x00000001u);
+ 					IOLog("SWEET BC top=%08x lay=%08x iact=%08x lya=%08x bc0=%08x fl=%08x st=%08x fm=%08x ln=%08x\n",
+ 					    sweet_mmio_rd32(0x0AE02000ULL + 0x014), sweet_mmio_rd32(0x0AE02000ULL + 0x000),
+ 					    sweet_mmio_rd32(0x0AE02000ULL + 0x0F4), sweet_mmio_rd32(0x0AE02000ULL + 0x130),
+ 					    sweet_mmio_rd32(0x0AE45000ULL + 0x008), sweet_mmio_rd32(0x0AE02000ULL + 0x018),
+ 					    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
+ 					    sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC), sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0));
++					/*
++					 * 0264: upstream master runs iOS 26.5.2 on RMX1931
++					 * (same SM8150) on top of ABL's INTF1 autorefresh and
++					 * records that a CTL_START while autorefresh runs
++					 * wedges the pipe (shim/disptest.c, phase D,
++					 * 2026-10-20). Vendor sde_hw_ctl.c also shows two
++					 * mistakes in 0262: CTL_MIXER_BORDER_OUT is BIT(24)
++					 * of CTL_LAYER(lm), not of CTL_TOP, and the LM_0
++					 * flush bit is bit 6 (mixer_tbl), not bit 0. So:
++					 * layer0 = border out only, border = white, flush
++					 * LM0+CTL, and no kick at all.
++					 */
++					sweet_mmio_wr32(0x0AE02000ULL + 0x000ULL, 0x01000000u);
++					sweet_mmio_wr32(0x0AE45000ULL + 0x008ULL, 0xFFFFFFFFu);
++					sweet_mmio_wr32(0x0AE45000ULL + 0x00CULL, 0xFFFFFFFFu);
++					sweet_mmio_wr32(0x0AE02000ULL + 0x018ULL, 0x00020040u);
++					IOLog("SWEET WHT lay0=%08x top=%08x fl=%08x bc0=%08x bc1=%08x lya=%08x ln=%08x tlc=%08x\n",
++					    sweet_mmio_rd32(0x0AE02000ULL + 0x000), sweet_mmio_rd32(0x0AE02000ULL + 0x014),
++					    sweet_mmio_rd32(0x0AE02000ULL + 0x018), sweet_mmio_rd32(0x0AE45000ULL + 0x008),
++					    sweet_mmio_rd32(0x0AE45000ULL + 0x00C), sweet_mmio_rd32(0x0AE02000ULL + 0x130),
++					    sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0), sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0));
+ 				}
+ 				/*
+ 				 * 0261: ABL brings its own splash up at 0x9D000000 and the
