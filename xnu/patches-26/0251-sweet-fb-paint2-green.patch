@@ -1,0 +1,34 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1301,2 +1301,31 @@
+ 	if (mask != 0xFFFFFFFFu) {
++		static uint32_t paint2;
++		paint2++;
++		if (paint2 >= 300u && paint2 < 1320u) {
++			if (paint2 == 300u) {
++				IOLog("SWEET PAINT2 start fp=%llx rb=%u %ux%u\n",
++				    (unsigned long long)fPixels, fRowBytes, fWidth, fHeight);
++			}
++			uint32_t pband = (paint2 / 8u) % 2340u;
++			uint32_t piflag = ((uint64_t)fPixels != 0x9C000000ULL) ? 1u : 0u;
++			uint32_t *pia = (uint32_t *)0xFFFFFE0002000000ULL;
++			uint8_t *pib = (uint8_t *)fPixels;
++			for (uint32_t py = 0; py < 2340u; py++) {
++				uint32_t pcol = (py >= pband && py < pband + 160u) ? 0xFFFFFFFFu : 0xFF00FF00u;
++				uint32_t *prow = pia + (uint64_t)py * 1080u;
++				for (uint32_t px = 0; px < 1080u; px++) {
++					prow[px] = pcol;
++				}
++				if (piflag != 0u) {
++					uint32_t *prowb = (uint32_t *)(pib + (uint64_t)py * fRowBytes);
++					for (uint32_t px = 0; px < fWidth; px++) {
++						prowb[px] = pcol;
++					}
++				}
++			}
++			return;
++		}
++		if (paint2 == 1320u) {
++			IOLog("SWEET PAINT2 stop\n");
++		}
+ 		static uint32_t latehex;
