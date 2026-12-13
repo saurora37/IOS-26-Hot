@@ -1,0 +1,18 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1301,2 +1301,15 @@
+ 	if (mask != 0xFFFFFFFFu) {
++		static uint32_t pan;
++		pan++;
++		if ((pan % 60u) == 0u) {
++			uint32_t pct = sweet_mmio_rd32(0x0AE6B800ULL + 0x298);
++			uint32_t plc = sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0);
++			uint32_t par = sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4);
++			uint32_t pen = sweet_mmio_rd32(0x0AE6B800ULL + 0x284);
++			IOLog("SWEET PAN n=%u ct=%u lc=%u ar=%x en=%x\n", pan, pct, plc, par, pen);
++			sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
++			sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1u);
++			sweet_mmio_wr32(0x0AE71030ULL, 0x80000001u);
++			sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1u);
++		}
+ 		static uint32_t paint2;
