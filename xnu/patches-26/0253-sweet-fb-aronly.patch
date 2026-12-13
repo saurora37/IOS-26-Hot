@@ -1,27 +1,8 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -1302,3 +1302,3 @@
- 		static uint32_t pan;
- 		pan++;
--		if ((pan % 60u) == 0u) {
-+		if (pan == 0u) {
-@@ -1312,4 +1312,19 @@
- 			sweet_mmio_wr32(0x0AE71030ULL, 0x80000001u);
- 			sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1u);
+@@ -1308,5 +1308,3 @@
+ 			sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
+ 			sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1u);
+-			sweet_mmio_wr32(0x0AE71030ULL, 0x80000001u);
+-			sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1u);
  		}
-+		static uint32_t aronly;
-+		aronly++;
-+		if ((aronly % 120u) == 0u && aronly <= 7200u) {
-+			uint32_t arct = sweet_mmio_rd32(0x0AE6B800ULL + 0x298);
-+			uint32_t arlc = sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0);
-+			uint32_t arif = sweet_mmio_rd32(0x0AE02000ULL + 0x0F4);
-+			uint32_t ards = sweet_mmio_rd32(0x0AE02000ULL + 0x0E8);
-+			uint32_t arly = sweet_mmio_rd32(0x0AE02000ULL + 0x004);
-+			uint32_t arst = sweet_mmio_rd32(0x0AE94000ULL + 0x008);
-+			uint32_t arff = sweet_mmio_rd32(0x0AE94000ULL + 0x00C);
-+			IOLog("SWEET AR n=%u ct=%u lc=%u intf=%x dsc=%x lay=%x st=%x fifo=%x\n",
-+			    aronly, arct, arlc, arif, ards, arly, arst, arff);
-+			sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1u);
-+			sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
-+		}
- 		static uint32_t paint2;

@@ -125,7 +125,20 @@ jobs:
         working-directory: dxb
         env:
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
-        run: bash build.sh
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee build.log
+
+      - name: Publish build log on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f dxb/build.log ]; then tail -c 400000 dxb/build.log > build-fail.log; else echo "no build.log" > build-fail.log; fi
+          gh release create "log-${GITHUB_RUN_NUMBER}" build-fail.log \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "build log ${GITHUB_RUN_NUMBER}" \
+            --notes "failure diagnostics ${GITHUB_SHA}" || true
 
       - name: Package build tree for local compiles
         if: failure()
