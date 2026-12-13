@@ -1,7 +1,0 @@
---- a/iokit/Kernel/arm/SweetFramebuffer.cpp
-+++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -6420,3 +6420,3 @@
- 		    sweet_mmio_rd32(0x0AE94000ULL + 0x068));
--		if (count <= 300) {
-+		if (0) {
- 			sweet_mmio_wr32(0x0AE71030ULL, 0x80000001);
