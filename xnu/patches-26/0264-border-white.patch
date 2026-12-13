@@ -18,9 +18,10 @@ index df4905b..59259ed 100644
 +					 * (same SM8150) on top of ABL's INTF1 autorefresh and
 +					 * records that a CTL_START while autorefresh runs
 +					 * wedges the pipe (shim/disptest.c, phase D,
-+					 * 2026-10-20). Vendor sde_hw_lm.c puts border colour 1
-+					 * at 0x010, not 0x00C, and sde_hw_ctl.c puts the LM_0
-+					 * flush bit at bit 6 (mixer_tbl), not bit 0. So:
++					 * 2026-10-20). Vendor sde_hw_ctl.c also shows two
++					 * mistakes in 0262: CTL_MIXER_BORDER_OUT is BIT(24)
++					 * of CTL_LAYER(lm), not of CTL_TOP, and the LM_0
++					 * flush bit is bit 6 (mixer_tbl), not bit 0. So:
 +					 * layer0 = border out only, border = white, flush
 +					 * LM0+CTL, and no kick at all.
 +					 */
