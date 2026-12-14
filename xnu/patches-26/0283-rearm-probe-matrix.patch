@@ -1,0 +1,127 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -841,11 +841,110 @@ sweet_dsi_ctrl_init(void)
+ 	}
+ }
+ 
++/* 0283: vendor dsi_ctrl_hw_cmn_soft_reset(), split out of ctrl_init() so a
++ * single packet can be retried without reprogramming the whole controller.
++ */
++static void
++sweet_dsi_ctrl_soft_reset(void)
++{
++	uint32_t ctrl = sweet_dsi_mr(SWEET_DSI0, 0x004);
++	uint32_t clk = sweet_dsi_mr(SWEET_DSI0, 0x11C);
++
++	sweet_dsi_mw(SWEET_DSI0, 0x004, ctrl & ~0x7u);
++	sweet_dsi_mw(SWEET_DSI0, 0x11C, clk | 0x200B3Fu);
++	sweet_dsi_mw(SWEET_DSI0, 0x118, 1);
++	sweet_dsi_delay(1);
++	sweet_dsi_mw(SWEET_DSI0, 0x118, 0);
++	sweet_dsi_mw(SWEET_DSI0, 0x11C, clk);
++	sweet_dsi_mw(SWEET_DSI0, 0x004, ctrl);
++}
++
++/* 0283: 0281 and 0282 both showed the first packet after a re-init going out
++ * cleanly (st=0) and every packet after it failing the same way (st=3). Retry
++ * a failed packet through two escalating repairs and report the cheapest one
++ * that worked: -1 none needed, 0 controller soft reset, 1 full ctrl_init.
++ */
++static int
++sweet_dsi_tx_retry(uint8_t dtype, const uint8_t *d, int n)
++{
++	sweet_dsi_send_mode(dtype, d, n);
++	if (sweet_dsi_mr(SWEET_DSI0, 0x008) == 0) {
++		return -1;
++	}
++	sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++	sweet_dsi_ctrl_soft_reset();
++	sweet_dsi_send_mode(dtype, d, n);
++	if (sweet_dsi_mr(SWEET_DSI0, 0x008) == 0) {
++		return 0;
++	}
++	sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++	sweet_dsi_ctrl_init();
++	sweet_dsi_send_mode(dtype, d, n);
++	return 1;
++}
++
+ struct sweet_dsi_ent { uint8_t dtype; uint8_t n; uint8_t d[14]; };
+ 
++/* 0283: three values from a live debugfs dump of the vendor driver on this
++ * panel: LANE_CTRL=0x01000000, CLKOUT_TIMING=0, EOT_PACKET_CTRL=0. We
++ * deviate on all three, and each sits on the LP->HS entry path that fails.
++ * Every probe is sent twice: the first packet after a re-init always
++ * succeeds, so only the second one tests the configuration. A probe that
++ * passes twice is adopted for the real sequence in the same boot.
++ */
++static int
++sweet_dsi_probe_matrix(void)
++{
++	static const uint32_t base_off[3] = { 0x0AC, 0x0C4, 0x0CC };
++	static const uint32_t base_val[3] = { 0x00000000, 0x00000F37, 0x00000001 };
++	static const uint32_t sel_off[4] = { 0x0AC, 0x0AC, 0x0C4, 0x0CC };
++	static const uint32_t sel_val[4] = { 0x00000000, 0x01000000, 0, 0 };
++	static const char *tag[4] = { "base", "lane24", "clkout0", "eotctl0" };
++	uint8_t p[1] = { 0x11 };
++	int adopt = -1;
++	int k, j;
++
++	for (k = 0; k < 4; k++) {
++		for (j = 0; j < 3; j++) {
++			sweet_dsi_mw(SWEET_DSI0, base_off[j], base_val[j]);
++		}
++		sweet_dsi_mw(SWEET_DSI0, sel_off[k], sel_val[k]);
++		sweet_dsi_send_mode(0x05, p, 2);
++		sweet_dsi_delay(2000);
++		sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++		sweet_dsi_send_mode(0x05, p, 2);
++		sweet_dsi_delay(2000);
++		uint32_t st = sweet_dsi_mr(SWEET_DSI0, 0x008);
++		IOLog("SWEET PMX %s st=%x fifo=%x lane=%x lc=%x clkst=%x c4=%x cc=%x\n",
++		    tag[k], st, sweet_dsi_mr(SWEET_DSI0, 0x00C),
++		    sweet_dsi_mr(SWEET_DSI0, 0x0A8), sweet_dsi_mr(SWEET_DSI0, 0x0AC),
++		    sweet_dsi_mr(SWEET_DSI0, 0x120), sweet_dsi_mr(SWEET_DSI0, 0x0C4),
++		    sweet_dsi_mr(SWEET_DSI0, 0x0CC));
++		if (k > 0 && st == 0) {
++			adopt = k;
++		}
++	}
++
++	for (j = 0; j < 3; j++) {
++		sweet_dsi_mw(SWEET_DSI0, base_off[j], base_val[j]);
++	}
++	if (adopt > 0) {
++		sweet_dsi_mw(SWEET_DSI0, sel_off[adopt], sel_val[adopt]);
++		IOLog("SWEET PMX ADOPT %s\n", tag[adopt]);
++	}
++	return adopt;
++}
++
+ static void
+ sweet_dsi_panel_init(void)
+ {
++	static int probed = 0;
++
++	if (!probed) {
++		probed = 1;
++		sweet_dsi_probe_matrix();
++	}
++
+ 	static const struct sweet_dsi_ent seq[] = {
+ 		{ 0x05, 2,  { 0x11, 0x00 } },
+ 		{ 0x39, 3,  { 0xF0, 0x5A, 0x5A } },
+@@ -871,9 +970,9 @@ sweet_dsi_panel_init(void)
+ 	};
+ 
+ 	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+-		sweet_dsi_send_mode(seq[i].dtype, seq[i].d, seq[i].n);
+-		IOLog("SWEET PSEQ %u d0=%02x trig=%x st=%x fifo=%x\n", i, seq[i].d[0],
+-		    sweet_dsi_mr(SWEET_DSI0, 0x090), sweet_dsi_mr(SWEET_DSI0, 0x008),
++		int lvl = sweet_dsi_tx_retry(seq[i].dtype, seq[i].d, seq[i].n);
++		IOLog("SWEET PSEQ %u d0=%02x lvl=%d st=%x fifo=%x\n", i, seq[i].d[0],
++		    lvl, sweet_dsi_mr(SWEET_DSI0, 0x008),
+ 		    sweet_dsi_mr(SWEET_DSI0, 0x00C));
+ 		if (seq[i].d[0] == 0x11) {
+ 			sweet_dsi_delay(150000);
