@@ -1,0 +1,33 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -483,18 +483,19 @@ static const struct { uint16_t off; uint32_t val; } sweet_dsi_pll_init[] = {
+ static void
+ sweet_dsi_phy_timings(void)
+ {
+-	/* 0271: vendor dsi_phy_hw_v4_0_update_timing_params() programs all
+-	 * fourteen lane_v4[] entries into DSIPHY_CMN_TIMING_CTRL_0..13
+-	 * (0x0B4, 0x0B8, ... 0x0E8). The old table here started at 0x0B8 and
+-	 * carried only eleven entries, so every value landed one register too
+-	 * high and 0x0B4/0x0E4/0x0E8 were never written at all.
+-	 * Values are the panel's own device-tree property
+-	 * qcom,mdss-dsi-panel-phy-timings:
+-	 *   00 24 0a 0a 26 25 09 0a 06 03 04 00 1e 1a
++	/* 0277: qcom,mdss-dsi-panel-phy-timings is a *packed encoding*, not
++	 * literal register values: dsi_phy_timing_calc decodes each byte
++	 * through phy_clk_params before anything reaches lane_v4[]. Writing
++	 * the raw bytes (00 24 0a ...) put 36/38/37 clock units into fields
++	 * that expect single-digit cycle counts, so every LP/HS transition on
++	 * the lanes landed in the wrong place.
++	 * These fourteen values are read back from DSIPHY_CMN_TIMING_CTRL_0..13
++	 * on the live handset right after a known-good panel bring-up, so they
++	 * are the real decoded numbers for this EA8076 at its 4-lane rate.
+ 	 */
+ 	static const uint8_t t[14] = {
+-		0x00, 0x24, 0x0A, 0x0A, 0x26, 0x25, 0x09,
+-		0x0A, 0x06, 0x03, 0x04, 0x00, 0x1E, 0x1A
++		0x00, 0x01, 0x01, 0x02, 0x01, 0x01, 0x01,
++		0x02, 0x01, 0x0B, 0x04, 0x00, 0x03, 0x2E
+ 	};
+ 	for (int i = 0; i < 14; i++) {
+ 		sweet_dsi_mw(SWEET_PHY0, 0x0B4 + 4 * (uint32_t)i, t[i]);
