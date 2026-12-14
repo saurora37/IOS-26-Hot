@@ -1,0 +1,24 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b19cd18..e11ec05 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1048,6 +1048,19 @@ AppleCLCD::start(IOService *provider)
+ 	        for (volatile int sweet_i = 0; sweet_i < 3000000; sweet_i++) { }
+ 	        IOLog("SWEET ON: post trig=%x fifo=%x ctrl=%x\n", sweet_mmio_rd32(0x0AE94000ULL + 0x090), sweet_mmio_rd32(0x0AE94000ULL + 0x00C), sweet_mmio_rd32(0x0AE94000ULL + 0x004));
+ 	{
++	{
++	    int sweet_pinit = 0;
++	    if (PE_parse_boot_argn("sweetfb_pinit", &sweet_pinit, sizeof(sweet_pinit)) && sweet_pinit) {
++	        IOLog("SWEET PINIT: enter st=%x fifo=%x ctrl=%x pll=%x phy=%x\n",
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x008), sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x004), sweet_mmio_rd32(0x0AE94900ULL + 0x03C),
++	            sweet_mmio_rd32(0x0AE94400ULL + 0x140));
++	        sweet_dsi_panel_init();
++	        IOLog("SWEET PINIT: done st=%x fifo=%x ctrl=%x trig=%x\n",
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x008), sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++	            sweet_mmio_rd32(0x0AE94000ULL + 0x004), sweet_mmio_rd32(0x0AE94000ULL + 0x090));
++	    }
++	}
+ 	    int sweet_dcc = 0;
+ 	    if (PE_parse_boot_argn("sweetfb_dcc", &sweet_dcc, sizeof(sweet_dcc)) && sweet_dcc) {
+ 	        IOLog("SWEET DCC: before byte=%x pclk=%x ahb=%x bsrc=%x psrc=%x cc=%x\n", sweet_mmio_rd32(0x0AF02028ULL), sweet_mmio_rd32(0x0AF02004ULL), sweet_mmio_rd32(0x0AF02080ULL), sweet_mmio_rd32(0x0AF02110ULL), sweet_mmio_rd32(0x0AF02098ULL), sweet_mmio_rd32(0x0AF00000ULL));
