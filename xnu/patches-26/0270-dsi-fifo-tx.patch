@@ -1,0 +1,90 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -633,7 +633,8 @@
+ 	} else {
+ 		pkt[1] = (uint8_t)(n & 0xFF);
+ 		pkt[2] = (uint8_t)((n >> 8) & 0xFF);
+-		pkt[3] = 0x80;
++		/* bit6 = payload present (HW appends ECC/checksum), bit7 = last cmd */
++		pkt[3] = 0xC0;
+ 		for (int i = 0; i < n; i++) {
+ 			pkt[4 + i] = d[i];
+ 		}
+@@ -655,14 +656,23 @@
+ 	if ((len / 4) & 1) {
+ 		sweet_dsi_mw(SWEET_DSI0, 0x17C, 0);
+ 	}
+-	sweet_dsi_mw(SWEET_DSI0, 0x03C, (1u << 28) | (1u << 26));
++	/* 0270: trigger map value 0x4 = SW trigger (TRIG_CTRL bits[2:0]),
++	 * bits[5:4] = 0x4 for MDP engine as well. Vendor default from DT is
++	 * TE-based; without SW selected the SW_TRIGGER write is ignored.
++	 */
++	sweet_dsi_mw(SWEET_DSI0, 0x084, 0x00000044);
++	/* 0270: DMA command length MUST be programmed for the FIFO path,
++	 * otherwise the engine never consumes the FIFO (trig stuck at 1).
++	 */
++	sweet_dsi_mw(SWEET_DSI0, 0x04C, (uint32_t)len);
++	sweet_dsi_mw(SWEET_DSI0, 0x03C, (1u << 28));
+ 	sweet_dsi_mw(SWEET_DSI0, 0x090, 1);
+ 
+-	for (int i = 0; i < 3000; i++) {
++	for (int i = 0; i < 500; i++) {
+ 		if (!(sweet_dsi_mr(SWEET_DSI0, 0x090) & 1)) {
+ 			return;
+ 		}
+-		sweet_dsi_delay(10);
++		sweet_dsi_delay(2);
+ 	}
+ }
+ 
+@@ -710,27 +720,27 @@
+ sweet_dsi_panel_init(void)
+ {
+ 	static const struct sweet_dsi_ent seq[] = {
+-		{ 0x05, 1,  { 0x11 } },
++		{ 0x05, 2,  { 0x11, 0x00 } },
+ 		{ 0x39, 3,  { 0xF0, 0x5A, 0x5A } },
+-		{ 0x15, 2,  { 0x35, 0x00 } },
++		{ 0x39, 2,  { 0x35, 0x00 } },
+ 		{ 0x39, 3,  { 0xB7, 0x01, 0x4B } },
+ 		{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
+ 		{ 0x39, 5,  { 0x2B, 0x00, 0x00, 0x09, 0x23 } },
+ 		{ 0x39, 3,  { 0xF0, 0x5A, 0x5A } },
+ 		{ 0x39, 3,  { 0xFC, 0x5A, 0x5A } },
+-		{ 0x15, 2,  { 0xB0, 0x23 } },
+-		{ 0x15, 2,  { 0xD1, 0x11 } },
++		{ 0x39, 2,  { 0xB0, 0x23 } },
++		{ 0x39, 2,  { 0xD1, 0x0F } },
+ 		{ 0x39, 12, { 0xE9, 0x11, 0x55, 0xA6, 0x75, 0xA3, 0xB9, 0xA1, 0x4A, 0x00, 0x1A, 0xB8 } },
+ 		{ 0x39, 7,  { 0xE1, 0x00, 0x00, 0x02, 0x02, 0x42, 0x02 } },
+ 		{ 0x39, 7,  { 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
+-		{ 0x15, 2,  { 0xB0, 0x0C } },
+-		{ 0x15, 2,  { 0xE1, 0x19 } },
++		{ 0x39, 2,  { 0xB0, 0x0C } },
++		{ 0x39, 2,  { 0xE1, 0x19 } },
+ 		{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
+ 		{ 0x39, 3,  { 0xFC, 0xA5, 0xA5 } },
+-		{ 0x15, 2,  { 0x53, 0x20 } },
+-		{ 0x39, 3,  { 0x51, 0x07, 0xFF } },
+-		{ 0x15, 2,  { 0x55, 0x00 } },
+-		{ 0x05, 1,  { 0x29 } },
++		{ 0x39, 2,  { 0x53, 0x20 } },
++		{ 0x39, 3,  { 0x51, 0x00, 0x00 } },
++		{ 0x39, 2,  { 0x55, 0x00 } },
++		{ 0x05, 2,  { 0x29, 0x00 } },
+ 	};
+ 
+ 	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+@@ -739,10 +749,10 @@
+ 		    sweet_dsi_mr(SWEET_DSI0, 0x090), sweet_dsi_mr(SWEET_DSI0, 0x008),
+ 		    sweet_dsi_mr(SWEET_DSI0, 0x00C));
+ 		if (seq[i].d[0] == 0x11) {
+-			sweet_dsi_delay(10000);
++			sweet_dsi_delay(150000);
+ 		}
+ 		if (seq[i].d[0] == 0x55) {
+-			sweet_dsi_delay(67000);
++			sweet_dsi_delay(80000);
+ 		}
+ 	}
+ }
