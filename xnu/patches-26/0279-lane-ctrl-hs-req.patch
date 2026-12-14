@@ -1,0 +1,42 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -723,10 +723,11 @@ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+ 	sweet_dsi_mw(SWEET_DSI0, 0x090, 1);
+ 	sweet_dsi_delay(400);
+ 
+-	IOLog("SWEET TXCHK: d0=%02x len=%d st=%x fifo=%x to=%x lane=%x\n",
++	IOLog("SWEET TXCHK: d0=%02x len=%d st=%x fifo=%x to=%x lane=%x lc=%x clkst=%x\n",
+ 	    d[0], len, sweet_dsi_mr(SWEET_DSI0, 0x008),
+ 	    sweet_dsi_mr(SWEET_DSI0, 0x00C), sweet_dsi_mr(SWEET_DSI0, 0x0C0),
+-	    sweet_dsi_mr(SWEET_DSI0, 0x0A8));
++	    sweet_dsi_mr(SWEET_DSI0, 0x0A8), sweet_dsi_mr(SWEET_DSI0, 0x0AC),
++	    sweet_dsi_mr(SWEET_DSI0, 0x120));
+ }
+ 
+ static void
+@@ -753,7 +754,14 @@ sweet_dsi_ctrl_init(void)
+ 	 */
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0B8, 0x0A0A0A0A);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0BC, 0x0000FFFF);
+-	sweet_dsi_mw(SWEET_DSI0, 0x0AC, 0x01000000);
++	/* 0279: DSI_LANE_CTRL BIT(24) decides who drives the HS request line.
++	 * The vendor only sets it when force_hs_clk_lane is enabled (clock lane
++	 * held in HS). Our clock lane sits in LP (0x0A8 reads 0x1F0F, clock lane
++	 * in stop), so BIT(24) must stay clear and let the PHY own the request.
++	 * With it set the controller raises HS_REQ itself and the PHY answers
++	 * HS_REQ_IGNORED -- exactly the BIT0 we see on every packet.
++	 */
++	sweet_dsi_mw(SWEET_DSI0, 0x0AC, 0x00000000);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0C8, 0x010F0F08);
+ 	/* 0274: DSI_EOT_PACKET_CTRL must append the TX EOT packet. Without
+ 	 * it the panel sees an unterminated burst and raises EOT_SYNC_ERR
+@@ -1218,7 +1226,7 @@ AppleCLCD::start(IOService *provider)
+ 	        sweet_mmio_wr32(0x0AE94000ULL + 0x1B8, 0x00000006);
+ 	        sweet_mmio_wr32(0x0AE94000ULL + 0x044, 0x00003C2C);
+ 	        sweet_mmio_wr32(0x0AE94000ULL + 0x0C8, 0x010F0F08);
+-	        sweet_mmio_wr32(0x0AE94000ULL + 0x0AC, 0x01000000);
++	        sweet_mmio_wr32(0x0AE94000ULL + 0x0AC, 0x00000000);
+ 	        sweet_mmio_wr32(0x0AE94000ULL + 0x0B0, 0x00000000);
+ 	        sweet_mmio_wr32(0x0AE94000ULL + 0x0B8, 0xFFFFFFFF);
+ 	        sweet_mmio_wr32(0x0AE94000ULL + 0x0BC, 0x0000FFFF);
