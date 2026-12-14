@@ -1,0 +1,65 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -731,13 +731,27 @@ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+ }
+ 
+ static void
+-sweet_dsi_ctrl_init(void)
++sweet_dsi_phy_sw_reset(void)
+ {
++	/* 0281: dsi_ctrl_hw_cmn_phy_sw_reset() -- DSI_PHY_SW_RESET (0x12C).
++	 * Vendor calls this from dsi_display_phy_sw_reset(), which sits BEFORE
++	 * dsi_display_phy_enable(). We had it at the top of ctrl_init(), i.e.
++	 * AFTER phy_enable() + pll_enable(). A PHY reset after the PLL has
++	 * started drops PLL_COMMON_STATUS_ONE (0x1B0) from 0x51 to 0x00, and
++	 * PHY_STATUS (0x140) from 0x07 to 0x01 -- the 0280 stage marks caught
++	 * exactly that between the "pll" and "ctrl" stages. With no HS clock
++	 * the PHY ignores every HS request, which is the st=5 BIT0
++	 * (HS_REQ_IGNORED) we have been chasing since 0278.
++	 */
+ 	sweet_dsi_mw(SWEET_DSI0, 0x12C, (1u << 24) | 1u);
+ 	sweet_dsi_delay(1000);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x12C, 0);
+ 	sweet_dsi_delay(100);
++}
+ 
++static void
++sweet_dsi_ctrl_init(void)
++{
+ 	uint32_t ctrl = sweet_dsi_mr(SWEET_DSI0, 0x004);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x004, ctrl & ~0x7u);
+ 	uint32_t clk = sweet_dsi_mr(SWEET_DSI0, 0x11C);
+@@ -799,6 +813,20 @@ sweet_dsi_ctrl_init(void)
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0BC, 0x3FD08);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x004,
+ 	    sweet_dsi_mr(SWEET_DSI0, 0x004) | (1u << 0) | (1u << 2));
++
++	/* 0281: safety net. Anything left in ctrl_init that still disturbs the
++	 * PHY PLL gets repaired here instead of costing a whole flash cycle:
++	 * if the lock bit of PLL_COMMON_STATUS_ONE is gone, restart the PLL and
++	 * report it, so the next log tells us which side won.
++	 */
++	if ((sweet_dsi_mr(SWEET_PLL0, 0x1B0) & 1u) == 0) {
++		IOLog("SWEET PLL RELOCK: 1b0=%x after ctrl_init, restarting pll\n",
++		    sweet_dsi_mr(SWEET_PLL0, 0x1B0));
++		sweet_dsi_pll_enable();
++		IOLog("SWEET PLL RELOCK: 1b0=%x phy140=%x\n",
++		    sweet_dsi_mr(SWEET_PLL0, 0x1B0),
++		    sweet_dsi_mr(SWEET_PHY0, 0x140));
++	}
+ }
+ 
+ struct sweet_dsi_ent { uint8_t dtype; uint8_t n; uint8_t d[14]; };
+@@ -885,6 +913,11 @@ sweet_dsi_reinit(uint32_t w, uint32_t h, uint32_t stride)
+ 	 */
+ 	sweet_dsi_dispcc_clocks();
+ 	sweet_dsi_mark("clocks");
++	/* 0281: PHY soft reset belongs here (vendor dsi_display_phy_sw_reset ->
++	 * phy_enable), not inside ctrl_init() where it killed the running PLL.
++	 */
++	sweet_dsi_phy_sw_reset();
++	sweet_dsi_mark("phyrst");
+ 	sweet_dsi_phy_enable();
+ 	sweet_dsi_mark("phy");
+ 	sweet_dsi_pll_enable();
