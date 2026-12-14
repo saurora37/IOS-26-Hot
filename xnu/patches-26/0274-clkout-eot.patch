@@ -1,0 +1,28 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -730,12 +730,20 @@ sweet_dsi_ctrl_init(void)
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0BC, 0x0000FFFF);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0AC, 0x01000000);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0C8, 0x010F0F08);
+-	sweet_dsi_mw(SWEET_DSI0, 0x0CC, 0x00000000);
+-	sweet_dsi_mw(SWEET_DSI0, 0x0C4, 0x00000000);
++	/* 0274: DSI_EOT_PACKET_CTRL must append the TX EOT packet. Without
++	 * it the panel sees an unterminated burst and raises EOT_SYNC_ERR
++	 * (observed as DSI_STATUS bit2, st=5) for every command.
++	 */
++	sweet_dsi_mw(SWEET_DSI0, 0x0CC, 0x00000001);
++	/* 0274: DSI_CLKOUT_TIMING_CTRL = (t_clk_post << 8) | t_clk_pre.
++	 * EA8076 wants post=0x0F, pre=0x37; the old 0/0x0B03 put every
++	 * command packet's clock lane edges in the wrong place.
++	 */
++	sweet_dsi_mw(SWEET_DSI0, 0x0C4, 0x00000F37);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x004, (1u << 8) | 0xF0);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x11C, 0x23F);
+-	sweet_dsi_mw(SWEET_DSI0, 0x0CC, 0x00);
+-	sweet_dsi_mw(SWEET_DSI0, 0x0C4, (0x0B << 8) | 0x03);
++	sweet_dsi_mw(SWEET_DSI0, 0x0CC, 0x01);
++	sweet_dsi_mw(SWEET_DSI0, 0x0C4, 0x00000F37);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x10C, 0xFFFFFFFF);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x110, 0xFFFFFFFF);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x040, 0x06100006);
