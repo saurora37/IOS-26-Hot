@@ -17,3 +17,4 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +	dmactl &= ~((1u << 24) | (1u << 29) | (1u << 26));
  	sweet_dsi_mw(SWEET_DSI0, 0x03C, dmactl);
      /* 0284: long-packet type bits. Vendor's FIFO path
+
