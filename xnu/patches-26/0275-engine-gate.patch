@@ -1,0 +1,58 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -669,6 +669,11 @@ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+ 	 */
+ 	sweet_dsi_mw(SWEET_DSI0, 0x050,
+ 	    sweet_dsi_mr(SWEET_DSI0, 0x050) | (1u << 20) | (1u << 16));
++	/* 0275: vendor reset_cmd_fifo() clears TPG_CTRL *before* pulsing the
++	 * FIFO reset; a stale enable turns the reset into a no-op and the FIFO
++	 * keeps whatever the previous packet left behind.
++	 */
++	sweet_dsi_mw(SWEET_DSI0, 0x15C, 0);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 1);
+ 	sweet_dsi_delay(2);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 0);
+@@ -700,12 +705,15 @@ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+ 	sweet_dsi_mw(SWEET_DSI0, 0x03C, dmactl);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x090, 1);
+ 
+-	for (int i = 0; i < 500; i++) {
++	for (int i = 0; i < 5000; i++) {
+ 		if (!(sweet_dsi_mr(SWEET_DSI0, 0x090) & 1)) {
+ 			return;
+ 		}
+ 		sweet_dsi_delay(2);
+ 	}
++	IOLog("SWEET TXSTALL: dtype=%02x len=%d trig=%x st=%x lane=%x fifo=%x\n",
++	    dtype, len, sweet_dsi_mr(SWEET_DSI0, 0x090), sweet_dsi_mr(SWEET_DSI0, 0x008),
++	    sweet_dsi_mr(SWEET_DSI0, 0x0A8), sweet_dsi_mr(SWEET_DSI0, 0x00C));
+ }
+ 
+ static void
+@@ -726,7 +734,11 @@ sweet_dsi_ctrl_init(void)
+ 	sweet_dsi_mw(SWEET_DSI0, 0x11C, clk);
+ 
+ 	sweet_dsi_mw(SWEET_DSI0, 0x054, 0x00000900);
+-	sweet_dsi_mw(SWEET_DSI0, 0x0B8, 0xFFFFFFFF);
++	/* 0275: DSI_LP_TIMER_CTRL carries four 8-bit LP phase timers. All-0xFF
++	 * makes every LP transition wait ~255 units, which stalls the command
++	 * engine long before it can hand a packet to the PHY.
++	 */
++	sweet_dsi_mw(SWEET_DSI0, 0x0B8, 0x0A0A0A0A);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0BC, 0x0000FFFF);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0AC, 0x01000000);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0C8, 0x010F0F08);
+@@ -747,7 +759,11 @@ sweet_dsi_ctrl_init(void)
+ 	sweet_dsi_mw(SWEET_DSI0, 0x10C, 0xFFFFFFFF);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x110, 0xFFFFFFFF);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x040, 0x06100006);
+-	sweet_dsi_mw(SWEET_DSI0, 0x1B8, 0x00000006);
++	/* 0275: vendor cmd_engine_setup() unconditionally ORs BIT(16) into
++	 * DSI_COMMAND_MODE_MDP_CTRL2. Without it the command engine never
++	 * leaves reset and DSI_SW_TRIGGER stays latched.
++	 */
++	sweet_dsi_mw(SWEET_DSI0, 0x1B8, 0x00010006);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x044, 0x00003C2C);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0BC, 0x3FD08);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x004,
