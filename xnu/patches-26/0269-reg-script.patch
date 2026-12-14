@@ -1,0 +1,103 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 200c3ac..9c7cf40 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -922,6 +922,27 @@ static int sweet_fb_fwflip = 1;	/* adopt ABL's live VIG0 scanout and flip at TE
+ static uint32_t sweet_fb_revote;	/* >0: re-enable DISPCC clocks every second */
+ static uint32_t sweet_fb_dsikick;	/* 0=0180 behaviour, 1..3 = cmd-mode push variants */
+ 
++static uint32_t
++sweet_hex(const char **pp)
++{
++	uint32_t v = 0;
++	const char *p = *pp;
++
++	for (;;) {
++		char c = *p;
++		if (c >= '0' && c <= '9') {
++			v = (v << 4) | (uint32_t)(c - '0');
++		} else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f') {
++			v = (v << 4) | (uint32_t)((c | 0x20) - 'a' + 10);
++		} else {
++			break;
++		}
++		p++;
++	}
++	*pp = p;
++	return v;
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -930,6 +951,70 @@ AppleCLCD::start(IOService *provider)
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	/* 0269: command-driven register script, so one experiment costs a cmdline edit instead of a
++	 * 26-minute rebuild. All numbers are hex. Grammar (';' or ',' separates entries):
++	 *   p:ADDR     set base (ORed into 0x0A000000, so "p:AE94400" is the DSI PHY)
++	 *   w:REG:VAL  write base+REG, read back
++	 *   d:REG:LEN  dump LEN bytes from base+REG
++	 * Never point it at 0x0AE05000 (VIG0): a single read there wedges the bus. */
++	{
++		char sw_script[512];
++		sw_script[0] = 0;
++		if (PE_parse_boot_argn("sweetreg", sw_script, sizeof(sw_script))) {
++			uint64_t sw_base = 0x0AE94000ULL;
++			const char *sw_p = sw_script;
++
++			IOLog("SWEET SCRIPT: %s\n", sw_script);
++			while (*sw_p) {
++				while (*sw_p == ';' || *sw_p == ',') {
++					sw_p++;
++				}
++				if (!*sw_p) {
++					break;
++				}
++				char sw_op = *sw_p++;
++				if (*sw_p != ':') {
++					IOLog("SWEET SCRIPT: bad op '%c'\n", sw_op);
++					break;
++				}
++				sw_p++;
++				if (sw_op == 'p') {
++					uint32_t sw_a = sweet_hex(&sw_p);
++					sw_base = 0x0A000000ULL | sw_a;
++					IOLog("SWEET SCRIPT: base=%08x\n", sw_a);
++				} else if (sw_op == 'w') {
++					uint32_t sw_reg = sweet_hex(&sw_p);
++					if (*sw_p == ':') {
++						sw_p++;
++					}
++					uint32_t sw_val = sweet_hex(&sw_p);
++					uint32_t sw_old = sweet_mmio_rd32(sw_base + sw_reg);
++					sweet_mmio_wr32(sw_base + sw_reg, sw_val);
++					IODelay(100);
++					IOLog("SWEET W %03x: %08x <- %08x (was %08x)\n", sw_reg, sw_val,
++					    sweet_mmio_rd32(sw_base + sw_reg), sw_old);
++				} else if (sw_op == 'd') {
++					uint32_t sw_reg = sweet_hex(&sw_p);
++					if (*sw_p == ':') {
++						sw_p++;
++					}
++					uint32_t sw_len = sweet_hex(&sw_p);
++					if (sw_len > 0x200) {
++						sw_len = 0x200;
++					}
++					for (uint32_t sw_o = 0; sw_o < sw_len; sw_o += 0x10) {
++						IOLog("SWEET D %03x: %08x %08x %08x %08x\n", sw_reg + sw_o,
++						    sweet_mmio_rd32(sw_base + sw_reg + sw_o), sweet_mmio_rd32(sw_base + sw_reg + sw_o + 4),
++						    sweet_mmio_rd32(sw_base + sw_reg + sw_o + 8), sweet_mmio_rd32(sw_base + sw_reg + sw_o + 12));
++					}
++				} else {
++					IOLog("SWEET SCRIPT: unknown op '%c'\n", sw_op);
++					break;
++				}
++			}
++			IOLog("SWEET SCRIPT: done\n");
++		}
++	}
+ 	PE_current_console(&video);
+ 	fPhys = video.v_baseAddr;
+ 	fWidth = (uint32_t)video.v_width;
