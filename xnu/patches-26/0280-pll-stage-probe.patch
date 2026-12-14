@@ -1,0 +1,40 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -856,6 +856,15 @@ sweet_dsi_mark(const char *tag)
+ 	if (l > 0) {
+ 		sweet_fb_dump_write(0, b, (uint32_t)l);
+ 	}
++	/* 0280: the per-stage probe below has always been collected, but it was
++	 * only ever written into a framebuffer dump slot -- invisible while the
++	 * panel is dark, which is exactly the case we are debugging. Mirror it
++	 * into the kernel log so one boot tells us WHICH stage kills the PLL.
++	 */
++	IOLog("SWEET MARK %s dsi004=%08x phy140=%08x pll1b0=%08x cc3000=%08x cc2028=%08x\n",
++	    tag, sweet_dsi_mr(SWEET_DSI0, 0x004), sweet_dsi_mr(SWEET_PHY0, 0x140),
++	    sweet_dsi_mr(SWEET_PLL0, 0x1B0), sweet_dsi_mr(SWEET_DISPCC, 0x3000),
++	    sweet_dsi_mr(SWEET_DISPCC, 0x2028));
+ }
+ 
+ static void
+@@ -868,12 +877,18 @@ sweet_dsi_reinit(uint32_t w, uint32_t h, uint32_t stride)
+ 	sweet_dsi_mark("enter");
+ 	sweet_dsi_mdss_power_on();
+ 	sweet_dsi_mark("power");
++	/* 0280: QCOM programs the DISPCC RCG/branch tree BEFORE starting the PHY
++	 * PLL. We did the opposite (PHY -> PLL -> DISPCC) and the PLL was alive
++	 * right after pll_enable() (0x1B0 = 0x51, lock bit set) but read 0 by the
++	 * time reinit finished. Programming the clock tree after the PLL starts
++	 * is what stops it. Move it up.
++	 */
++	sweet_dsi_dispcc_clocks();
++	sweet_dsi_mark("clocks");
+ 	sweet_dsi_phy_enable();
+ 	sweet_dsi_mark("phy");
+ 	sweet_dsi_pll_enable();
+ 	sweet_dsi_mark("pll");
+-	sweet_dsi_dispcc_clocks();
+-	sweet_dsi_mark("clocks");
+ 	sweet_dsi_ctrl_init();
+ 	sweet_dsi_mark("ctrl");
+ 	sweet_dsi_panel_init();
