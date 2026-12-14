@@ -1,0 +1,55 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -483,10 +483,21 @@ static const struct { uint16_t off; uint32_t val; } sweet_dsi_pll_init[] = {
+ static void
+ sweet_dsi_phy_timings(void)
+ {
+-	static const uint8_t t[11] = { 0x23, 0x06, 0x08, 0x0D, 0x0F, 0x06, 0x08, 0x06, 0x03, 0x04, 0x00 };
+-	sweet_dsi_mw(SWEET_PHY0, 0x0B4, 0x00);
+-	for (int i = 0; i < 11; i++) {
+-		sweet_dsi_mw(SWEET_PHY0, 0x0B4 + 4 * (uint32_t)(i + 1), t[i]);
++	/* 0271: vendor dsi_phy_hw_v4_0_update_timing_params() programs all
++	 * fourteen lane_v4[] entries into DSIPHY_CMN_TIMING_CTRL_0..13
++	 * (0x0B4, 0x0B8, ... 0x0E8). The old table here started at 0x0B8 and
++	 * carried only eleven entries, so every value landed one register too
++	 * high and 0x0B4/0x0E4/0x0E8 were never written at all.
++	 * Values are the panel's own device-tree property
++	 * qcom,mdss-dsi-panel-phy-timings:
++	 *   00 24 0a 0a 26 25 09 0a 06 03 04 00 1e 1a
++	 */
++	static const uint8_t t[14] = {
++		0x00, 0x24, 0x0A, 0x0A, 0x26, 0x25, 0x09,
++		0x0A, 0x06, 0x03, 0x04, 0x00, 0x1E, 0x1A
++	};
++	for (int i = 0; i < 14; i++) {
++		sweet_dsi_mw(SWEET_PHY0, 0x0B4 + 4 * (uint32_t)i, t[i]);
+ 	}
+ }
+ 
+@@ -1104,7 +1115,24 @@ AppleCLCD::start(IOService *provider)
+ 	            sweet_mmio_rd32(0x0AE94000ULL + 0x008), sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
+ 	            sweet_mmio_rd32(0x0AE94000ULL + 0x004), sweet_mmio_rd32(0x0AE94900ULL + 0x03C),
+ 	            sweet_mmio_rd32(0x0AE94400ULL + 0x140));
+-	        sweet_dsi_panel_init();
++	        /* 0271: every earlier probe called panel_init() directly on a dead
++	         * controller - no mdss power, no PHY, no PLL, no dispcc byte clock,
++	         * no ctrl_init. That is why all 21 DCS commands reported trig=1 and
++	         * STATUS stayed at 7 (SOT/EOT/HS_REQ). sweetfb_pinit=9 now runs the
++	         * whole vendor bring-up chain, which sends the 21 panel commands from
++	         * inside sweet_dsi_reinit() -> sweet_dsi_panel_init().
++	         */
++	        if (sweet_pinit2 == 9) {
++	            IOLog("SWEET PINIT9: full bring-up path w=%u h=%u stride=%u\n",
++	                fWidth, fHeight, mapRowBytes);
++	            sweet_dsi_reinit(fWidth, fHeight, mapRowBytes);
++	            IOLog("SWEET PINIT9: after reinit ctrl=%x st=%x trig=%x pll=%x phy=%x\n",
++	                sweet_mmio_rd32(0x0AE94000ULL + 0x004), sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++	                sweet_mmio_rd32(0x0AE94000ULL + 0x090), sweet_mmio_rd32(0x0AE94900ULL + 0x1B0),
++	                sweet_mmio_rd32(0x0AE94400ULL + 0x140));
++	        } else {
++	            sweet_dsi_panel_init();
++	        }
+ 	        IOLog("SWEET PINIT2: done st=%x fifo=%x ctrl=%x trig=%x\n",
+ 	            sweet_mmio_rd32(0x0AE94000ULL + 0x008), sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
+ 	            sweet_mmio_rd32(0x0AE94000ULL + 0x004), sweet_mmio_rd32(0x0AE94000ULL + 0x090));
