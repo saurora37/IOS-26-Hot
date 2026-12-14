@@ -1,0 +1,29 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -642,8 +642,14 @@ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+ 		pkt[3] = 0x80;
+ 		len = 4;
+ 	} else {
+-		pkt[1] = (uint8_t)(n & 0xFF);
+-		pkt[2] = (uint8_t)((n >> 8) & 0xFF);
++		/*
++		 * 0273: MIPI header[1] is WC MSB and header[2] is WC LSB.
++		 * Writing them the other way round declares a 3-byte DCS 0x39
++		 * as 768 bytes, so the controller waits forever for payload
++		 * that never comes and DSI_SW_TRIGGER stays latched at 1.
++		 */
++		pkt[1] = (uint8_t)((n >> 8) & 0xFF);
++		pkt[2] = (uint8_t)(n & 0xFF);
+ 		/* bit6 = payload present (HW appends ECC/checksum), bit7 = last cmd */
+ 		pkt[3] = 0xC0;
+ 		for (int i = 0; i < n; i++) {
+@@ -652,7 +658,7 @@ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+ 		len = 4 + n;
+ 	}
+ 	while (len & 3) {
+-		pkt[len++] = 0;
++		pkt[len++] = 0xFF;	/* vendor pads with 0xFF */
+ 	}
+ 
+ 	/*
