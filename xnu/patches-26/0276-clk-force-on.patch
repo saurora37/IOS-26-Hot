@@ -1,0 +1,22 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -753,7 +753,17 @@ sweet_dsi_ctrl_init(void)
+ 	 */
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0C4, 0x00000F37);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x004, (1u << 8) | 0xF0);
+-	sweet_dsi_mw(SWEET_DSI0, 0x11C, 0x23F);
++	/* 0276: ROOT CAUSE. Vendor dsi_ctrl_hw_cmn_ctrl_en() forces
++	 * DSI_CTRL_DYNAMIC_FORCE_ON into DSI_CLK_CTRL *before* setting DSI_EN,
++	 * and never clears it afterwards. That mask is
++	 * 0x23F | BIT(8) | BIT(9) | BIT(11) | BIT(21) = 0x200B3F.
++	 * We wrote bare 0x23F, so PCLK/BYTECLK/AHBM_HCLK were never forced on.
++	 * The DSI register bus still answers (AHB is separate) and the PHY and
++	 * PLL still lock, but the command engine has no PCLK to run on: every
++	 * SW_TRIGGER write stays latched and reads back 1 forever, which is
++	 * exactly the "trig=1, no CMD DMA activity" signature.
++	 */
++	sweet_dsi_mw(SWEET_DSI0, 0x11C, 0x200B3F);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0CC, 0x01);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0C4, 0x00000F37);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x10C, 0xFFFFFFFF);
