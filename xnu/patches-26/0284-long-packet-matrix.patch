@@ -1,0 +1,126 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -642,6 +642,18 @@ sweet_dsi_pll_enable(void)
+ 	sweet_dsi_mw(SWEET_PHY0, 0x010, 0x32);
+ }
+ 
++/* 0284: every packet that has ever failed on this panel is a LONG packet
++ * (0x39), and the only packet that ever succeeded (0x05 0x11) is a SHORT one.
++ * 0283 chased "the channel needs re-arming after the first packet", but its
++ * probe matrix only ever sent short packets, so that explanation and "long
++ * packets are malformed" were indistinguishable: 20 of the 21 real packets are
++ * long writes. Long-packet formation therefore gets its own matrix here.
++ * Value = which deviation from the 0273 header wording to try:
++ *   0 current  1 +BIT24  2 +BIT24|BIT29  3 +BIT24|BIT29|dtype in register
++ *   4 WC byte order swapped  5 ECC placeholder 0x00 instead of 0xC0
++ */
++static int sweet_dsi_lpd;
++
+ static void
+ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+ {
+@@ -665,6 +677,15 @@ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+ 		pkt[2] = (uint8_t)(n & 0xFF);
+ 		/* bit6 = payload present (HW appends ECC/checksum), bit7 = last cmd */
+ 		pkt[3] = 0xC0;
++    /* 0284: WC byte order and the ECC placeholder are two independent ways
++     * to malform a long packet; keep both reachable so one boot settles it. */
++    if (sweet_dsi_lpd == 4) {
++        pkt[1] = (uint8_t)(n & 0xFF);
++        pkt[2] = (uint8_t)((n >> 8) & 0xFF);
++    }
++    if (sweet_dsi_lpd == 5) {
++        pkt[3] = 0x00;
++    }
+ 		for (int i = 0; i < n; i++) {
+ 			pkt[4 + i] = d[i];
+ 		}
+@@ -716,6 +737,31 @@ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+ 	dmactl |= (1u << 28);
+ 	dmactl &= ~((1u << 24) | (1u << 29));
+ 	sweet_dsi_mw(SWEET_DSI0, 0x03C, dmactl);
++    /* 0284: long-packet type bits. Vendor's FIFO path
++     * (dsi_ctrl_hw_cmn_kickoff_fifo_command) only ORs BIT28 and leaves
++     * BIT24/BIT29 untouched, while its register-header path
++     * (dsi_ctrl_hw_kickoff_non_embedded_mode) sets BIT24 = long packet,
++     * BIT29 = wc_sel and puts the dtype in bits[21:16]. We were clearing all
++     * three, i.e. describing every 0x39 write as a short packet whose WC
++     * lives somewhere the header bytes do not reach -- exactly the shape of
++     * "short packet passes, long packets never do". 0272 copied that wording
++     * from kickoff_command(), which is the DMA-memory path, not this one.
++     */
++    {
++        int lpv = (dtype == 0x39) ? sweet_dsi_lpd : 0;
++        if (lpv != 0) {
++            uint32_t d2 = sweet_dsi_mr(SWEET_DSI0, 0x03C);
++            d2 |= (1u << 24);
++            if (lpv >= 2) {
++                d2 |= (1u << 29);
++            }
++            if (lpv == 3) {
++                d2 &= ~(0x3Fu << 16);
++                d2 |= ((uint32_t)(dtype & 0x3F) << 16);
++            }
++            sweet_dsi_mw(SWEET_DSI0, 0x03C, d2);
++        }
++    }
+ 	/* 0278: two of our own measurements were invalid.
+ 	 *  - 0x090 DSI_CMD_MODE_DMA_SW_TRIGGER is WRITE-ONLY. Vendor only ever
+ 	 *    does DSI_W32() on it and never reads it back. Polling it for a
+@@ -935,6 +981,47 @@ sweet_dsi_probe_matrix(void)
+ 	return adopt;
+ }
+ 
++/* 0284: same discipline as the short-packet matrix -- send twice, only a
++ * packet that passes on the SECOND try proves the formation is right (the
++ * first packet after any re-init has always gone through). The payload is the
++ * vendor unlock word 0xF0 5A 5A, which already appears twice in the real
++ * sequence, so repeating it is harmless.
++ */
++static int
++sweet_dsi_probe_long(void)
++{
++    static const uint8_t d[3] = { 0xF0, 0x5A, 0x5A };
++    static const char *tag[6] = {
++        "cur", "b24", "b2429", "dtreg", "wclsb", "ecc0"
++    };
++    int adopt = 0;
++    int k;
++
++    for (k = 0; k < 6; k++) {
++        sweet_dsi_lpd = k;
++        sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++        sweet_dsi_mw(SWEET_DSI0, 0x0C0, 0xFFFFFFFFu);
++        sweet_dsi_send_mode(0x39, d, 3);
++        sweet_dsi_delay(2000);
++        sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++        sweet_dsi_mw(SWEET_DSI0, 0x0C0, 0xFFFFFFFFu);
++        sweet_dsi_send_mode(0x39, d, 3);
++        sweet_dsi_delay(2000);
++        uint32_t st = sweet_dsi_mr(SWEET_DSI0, 0x008);
++        IOLog("SWEET PLP %s st=%x fifo=%x to=%x pe=%x lane=%x clkst=%x c3c=%x\n",
++            tag[k], st, sweet_dsi_mr(SWEET_DSI0, 0x00C),
++            sweet_dsi_mr(SWEET_DSI0, 0x0C0), sweet_dsi_mr(SWEET_DSI0, 0x0B4),
++            sweet_dsi_mr(SWEET_DSI0, 0x0A8), sweet_dsi_mr(SWEET_DSI0, 0x120),
++            sweet_dsi_mr(SWEET_DSI0, 0x03C));
++        if (k > 0 && st == 0 && adopt == 0) {
++            adopt = k;
++        }
++    }
++    sweet_dsi_lpd = adopt;
++    IOLog("SWEET PLP ADOPT %s (%d)\n", tag[adopt], adopt);
++    return adopt;
++}
++
+ static void
+ sweet_dsi_panel_init(void)
+ {
+@@ -943,6 +1030,7 @@ sweet_dsi_panel_init(void)
+ 	if (!probed) {
+ 		probed = 1;
+ 		sweet_dsi_probe_matrix();
++        sweet_dsi_probe_long();
+ 	}
+ 
+ 	static const struct sweet_dsi_ent seq[] = {
