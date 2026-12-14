@@ -1,0 +1,48 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a49d545..200c3ac 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1119,24 +1119,26 @@ AppleCLCD::start(IOService *provider)
+ 	    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
+ 	    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
+ 	    sweet_mmio_rd32(0x0AE94000ULL + 0x068));
+-	/* 0223: can DSI_CTRL be set at all? write+readback, once, at start() */
++	/* 0268: is the DSI register file writable from XNU at all?
++	 * Write 0xA5A5<off>, read back, restore the old value. No link-affecting writes left behind. */
+ 	{
+-	    uint32_t c0, c1, c2;
+-	    c0 = sweet_mmio_rd32(0x0AE94000ULL + 0x004);
+-	    IOLog("SWEET CT: before ctrl=%x st=%x fifo=%x lane=%x clk=%x phy=%x pll=%x\n",
+-	        c0, sweet_mmio_rd32(0x0AE94000ULL + 0x008), sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
+-	        sweet_mmio_rd32(0x0AE94000ULL + 0x0A8), sweet_mmio_rd32(0x0AE94000ULL + 0x120),
+-	        sweet_mmio_rd32(0x0AE94400ULL + 0x140), sweet_mmio_rd32(0x0AE94400ULL + 0x03C));
+-	    sweet_mmio_wr32(0x0AE94000ULL + 0x004, c0 | 0x1u);
+-	    IODelay(50);
+-	    c1 = sweet_mmio_rd32(0x0AE94000ULL + 0x004);
+-	    sweet_mmio_wr32(0x0AE94000ULL + 0x0A8, 0x01000000u);
+-	    IODelay(50);
+-	    c2 = sweet_mmio_rd32(0x0AE94000ULL + 0x004);
+-	    IOLog("SWEET CT: after ctrl=%x ctrl2=%x lane=%x st=%x fifo=%x clk=%x\n",
+-	        c1, c2, sweet_mmio_rd32(0x0AE94000ULL + 0x0A8),
+-	        sweet_mmio_rd32(0x0AE94000ULL + 0x008), sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
+-	        sweet_mmio_rd32(0x0AE94000ULL + 0x120));
++	    static const uint32_t sw_offs[] = {
++	        0x004, 0x00C, 0x010, 0x014, 0x018, 0x01C, 0x040, 0x04C, 0x054,
++	        0x070, 0x080, 0x0A0, 0x0A8, 0x0B0, 0x0B8, 0x0C8, 0x0E8, 0x0F0
++	    };
++	    for (unsigned sw_i = 0; sw_i < sizeof(sw_offs) / sizeof(sw_offs[0]); sw_i++) {
++	        uint32_t sw_off = sw_offs[sw_i];
++	        uint32_t sw_want = 0xA5A50000u | sw_off;
++	        uint32_t sw_old = sweet_mmio_rd32(0x0AE94000ULL + sw_off);
++	        sweet_mmio_wr32(0x0AE94000ULL + sw_off, sw_want);
++	        uint32_t sw_new = sweet_mmio_rd32(0x0AE94000ULL + sw_off);
++	        sweet_mmio_wr32(0x0AE94000ULL + sw_off, sw_old);
++	        IOLog("SWEET WW %03x: old=%08x want=%08x read=%08x %s\n", sw_off, sw_old, sw_want,
++	            sw_new, (sw_new == sw_want) ? "STICK" : "IGNORED");
++	    }
++	    IOLog("SWEET CT: after map ctrl=%x st=%x fifo=%x lane=%x\n",
++	        sweet_mmio_rd32(0x0AE94000ULL + 0x004), sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++	        sweet_mmio_rd32(0x0AE94000ULL + 0x00C), sweet_mmio_rd32(0x0AE94000ULL + 0x0A8));
+ 	}
+ 	IOLog("SWEET BS: dsi0 hv=%x ctrl=%x st=%x fifo=%x | phy0 %x %x %x | dispcc=%x\n",
+ 	    sweet_mmio_rd32(0x0AE94000ULL), sweet_mmio_rd32(0x0AE94000ULL + 0x004),
