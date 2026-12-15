@@ -1,0 +1,101 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -655,2 +655,3 @@
+ static int sweet_dsi_lpd;
++static uint8_t sweet_dsi_hdr_extra;	/* 0287: one-shot extra header byte3 flags (bit5 = BTA) */
+ 
+@@ -662,24 +663,26 @@
+ 
+-	pkt[0] = dtype;
++	/* 0287: the FIFO header word is NOT "datatype first".  Qualcomm's own
++	 * mipi_dsi_create_packet() (drivers/gpu/drm/drm_mipi_dsi.c, header[2] =
++	 * dtype, header[0..1] = word count little endian) plus
++	 * dsi_ctrl_copy_and_pad_cmd() (bit6 = payload present) and
++	 * dsi_message_tx() (bit7 = last command) put the datatype in byte 2:
++	 *     word = WC | (dtype << 16) | (flags << 24)
++	 * 0273 guessed DI-first, so every packet we ever sent carried the
++	 * datatype in the WC field.  For a long write that announces a word
++	 * count of 0x..dtype and then the engine waits for payload the DMA
++	 * never delivers (SOT_SYNC_ERR, st=3); for a short write the panel
++	 * receives a bogus DI and drops it silently (st=0, nothing happens).
++	 * That single mistake explains both halves of the log.
++	 */
+ 	if (dtype == 0x05 || dtype == 0x15 || dtype == 0x35) {
+-		pkt[1] = n > 0 ? d[0] : 0;
+-		pkt[2] = n > 1 ? d[1] : 0;
+-		pkt[3] = 0x80;
++		pkt[0] = n > 0 ? d[0] : 0;
++		pkt[1] = n > 1 ? d[1] : 0;
++		pkt[2] = dtype;
++		pkt[3] = (uint8_t)(0x80 | sweet_dsi_hdr_extra);	/* bit7 = last cmd */
+ 		len = 4;
+ 	} else {
+-		/*
+-		 * 0273: MIPI header[1] is WC MSB and header[2] is WC LSB.
+-		 * Writing them the other way round declares a 3-byte DCS 0x39
+-		 * as 768 bytes, so the controller waits forever for payload
+-		 * that never comes and DSI_SW_TRIGGER stays latched at 1.
+-		 */
+-		if (sweet_dsi_lpd == 4) {
+-			pkt[1] = (uint8_t)(n & 0xFF);
+-			pkt[2] = (uint8_t)((n >> 8) & 0xFF);
+-		} else {
+-			pkt[1] = (uint8_t)((n >> 8) & 0xFF);
+-			pkt[2] = (uint8_t)(n & 0xFF);
+-		}
+-		/* bit6 = payload present (HW appends ECC/checksum), bit7 = last cmd */
+-		pkt[3] = (sweet_dsi_lpd == 5) ? 0x00 : 0xC0;
++		pkt[0] = (uint8_t)(n & 0xFF);		/* WC low  */
++		pkt[1] = (uint8_t)((n >> 8) & 0xFF);	/* WC high */
++		pkt[2] = dtype;
++		pkt[3] = (uint8_t)(0xC0 | sweet_dsi_hdr_extra);	/* bit6 payload, bit7 last */
+ 		for (int i = 0; i < n; i++) {
+@@ -780,2 +783,31 @@
+ 
++/* 0287: objective panel-liveness probe. DCS read 0x0A (get_power_mode) is a
++ * short packet whose header byte 3 also carries bit5 = embedded BTA, i.e. the
++ * panel must answer. The reply lands in RDBK_DATA_CTRL[31:16] (byte count)
++ * and RDBK_DATA0[7:0] (first payload byte). st==0 only ever proved "the PHY
++ * left the pad"; a non-zero count proves the panel decoded our header and
++ * drove the bus back, which is what separates "still malformed" from
++ * "malformed no more".
++ */
++static uint32_t
++sweet_dsi_dcs_read(uint8_t cmd)
++{
++	uint8_t d[2];
++
++	d[0] = cmd;
++	d[1] = 0;
++	sweet_dsi_hdr_extra = 0x20;	/* bit5 = BTA after this packet */
++	sweet_dsi_send_mode(0x06, d, 1);
++	sweet_dsi_hdr_extra = 0;
++	for (int i = 0; i < 100; i++) {
++		uint32_t ctl = sweet_dsi_mr(SWEET_DSI0, 0x1D4);
++		if ((ctl >> 16) != 0) {
++			return (ctl & 0xFFFF0000u) |
++			    (sweet_dsi_mr(SWEET_DSI0, 0x06C) & 0xFF);
++		}
++		sweet_dsi_delay(1000);
++	}
++	return 0;
++}
++
+ static void
+@@ -1021,4 +1053,9 @@
+ 		probed = 1;
++		/* 0287: the dmactl wording variants are retired -- the header word
++		 * itself was the fault. Keep the probes for their log lines, then
++		 * force the vendor wording (BIT28 only) for the real sequence.
++		 */
+ 		sweet_dsi_probe_matrix();
+ 		sweet_dsi_probe_long();
++		sweet_dsi_lpd = 0;
+ 	}
+@@ -1061,2 +1098,5 @@
+ 	}
++	uint32_t rp = sweet_dsi_dcs_read(0x0A);
++	IOLog("SWEET RDPM cnt=%x data=%02x ctl=%08x\n", (rp >> 16) & 0xFFFFu,
++	    rp & 0xFFu, sweet_dsi_mr(SWEET_DSI0, 0x1D4));
+ }
