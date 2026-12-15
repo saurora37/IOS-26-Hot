@@ -1,14 +1,14 @@
 #!/bin/sh
-# 0288: pull the gran-write patch at build time so its tabs and byte layout
+# 0289: pull the gran-write patch at build time so its tabs and byte layout
 # reach the runner unchanged; it lands next to this script and is picked up
 # by the *.patch loop that runs right after the *.sh loop.
 set -e
 DIR=$(cd "$(dirname "$0")" && pwd)
 OUT="$DIR/0288-gran-write.patch"
-curl -fsSL "https://aka.doubaocdn.com/s/b1NkwnUnMS" -o "$OUT"
+curl -fsSL "https://aka.doubaocdn.com/s/eCaHHlUXUD" -o "$OUT"
 N=$(wc -c < "$OUT" | tr -d ' ')
-if [ "$N" != "8599" ]; then
-    echo "0288: fetched $N bytes, expected 8599" >&2
+if [ "$N" != "9068" ]; then
+    echo "0289: fetched $N bytes, expected 9068" >&2
     exit 1
 fi
-echo "0288: patch fetched, $N bytes"
+echo "0289: patch fetched, $N bytes"
