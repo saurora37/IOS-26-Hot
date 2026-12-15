@@ -1,59 +1,54 @@
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -654,4 +654,9 @@
-  */
- static int sweet_dsi_lpd;
-+/* 0286: extra register-side header bits for a long write, besides BIT28.
-+ * Vendor's FIFO path sets BIT28 only; dtype/WC ride in FIFO bytes 0..3.
-+ * 0284 borrowed the register-header wording instead (BIT24/BIT29/dtype).
-+ * Chosen on hardware by sweet_dsi_lp_probe(). 0 = vendor wording. */
-+static int sweet_dsi_lp_bits = 3;
- 
- static void
-@@ -750,5 +755,10 @@
- 		dmactl |= (1u << 24) | (1u << 29);
- 	} else if (lpv == 3) {
--		dmactl |= (1u << 24) | (1u << 29) | ((uint32_t)(dtype & 0x3F) << 16);
-+		if (sweet_dsi_lp_bits >= 1)
-+			dmactl |= (1u << 24);
-+		if (sweet_dsi_lp_bits >= 2)
-+			dmactl |= (1u << 29);
-+		if (sweet_dsi_lp_bits >= 3)
-+			dmactl |= ((uint32_t)(dtype & 0x3F) << 16);
- 	}
- 	sweet_dsi_mw(SWEET_DSI0, 0x03C, dmactl);
-@@ -1013,4 +1023,28 @@
+@@ -3,6 +3,43 @@
+     return adopt;
  }
  
-+/* 0286: one send per cell, sticky cleared by send_mode before each trigger. */
++/* 0286: settle the long-write header question on hardware, one send per cell.
++ * lpd 0 = vendor FIFO wording (BIT28 only; dtype/WC ride in FIFO bytes 0..3),
++ * lpd 3 = 0284's register-header wording (BIT24|BIT29|dtype in bits[21:16]).
++ * 0284's own cells sent every packet twice, so a first-try pass could be
++ * masked by its retry; here each cell goes out exactly once after a sticky
++ * clear, so st==0 really means "this wording made it onto the lanes".
++ */
 +static void
 +sweet_dsi_lp_probe(void)
 +{
-+	static const uint8_t d[3] = { 0xF0, 0x5A, 0x5A };
-+	uint32_t s0, s3;
++    static const uint8_t d[3] = { 0xF0, 0x5A, 0x5A };
++    uint32_t s0, s3;
 +
-+	sweet_dsi_lp_bits = 0;
-+	sweet_dsi_send_mode(0x39, d, 3);
-+	s0 = sweet_dsi_mr(SWEET_DSI0, 0x008);
++    sweet_dsi_lpd = 0;
++    sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++    sweet_dsi_mw(SWEET_DSI0, 0x0C0, 0xFFFFFFFFu);
++    sweet_dsi_send_mode(0x39, d, 3);
++    sweet_dsi_delay(2000);
++    s0 = sweet_dsi_mr(SWEET_DSI0, 0x008);
 +
-+	sweet_dsi_lp_bits = 3;
-+	sweet_dsi_send_mode(0x39, d, 3);
-+	s3 = sweet_dsi_mr(SWEET_DSI0, 0x008);
++    sweet_dsi_lpd = 3;
++    sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++    sweet_dsi_mw(SWEET_DSI0, 0x0C0, 0xFFFFFFFFu);
++    sweet_dsi_send_mode(0x39, d, 3);
++    sweet_dsi_delay(2000);
++    s3 = sweet_dsi_mr(SWEET_DSI0, 0x008);
 +
-+	if (s0 == 0)
-+		sweet_dsi_lp_bits = 0;
-+	else if (s3 == 0)
-+		sweet_dsi_lp_bits = 3;
++    if (s0 == 0) {
++        sweet_dsi_lpd = 0;
++    } else if (s3 != 0) {
++        sweet_dsi_lpd = 3;
++    }
 +
-+	IOLog("SWEET LMSEL st0=%x st3=%x c3c=%x pick=%d\n", s0, s3,
-+	    sweet_dsi_mr(SWEET_DSI0, 0x03C), sweet_dsi_lp_bits);
++    IOLog("SWEET LMSEL st0=%x st3=%x c3c=%x pick=%d\n", s0, s3,
++        sweet_dsi_mr(SWEET_DSI0, 0x03C), sweet_dsi_lpd);
 +}
 +
  static void
  sweet_dsi_panel_init(void)
-@@ -1020,4 +1054,5 @@
- 	if (!probed) {
+ {
+@@ -2,6 +2,7 @@
  		probed = 1;
-+		sweet_dsi_lp_probe();
  		sweet_dsi_probe_matrix();
- 		sweet_dsi_probe_long();
+         sweet_dsi_probe_long();
++        sweet_dsi_lp_probe();
+ 	}
+ 
+ 	static const struct sweet_dsi_ent seq[] = {
