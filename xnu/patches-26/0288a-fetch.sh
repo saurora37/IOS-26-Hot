@@ -5,10 +5,10 @@
 set -e
 DIR=$(cd "$(dirname "$0")" && pwd)
 OUT="$DIR/0288-gran-write.patch"
-curl -fsSL "https://aka.doubaocdn.com/s/LSxyBK6UV9" -o "$OUT"
+curl -fsSL "https://aka.doubaocdn.com/s/b1NkwnUnMS" -o "$OUT"
 N=$(wc -c < "$OUT" | tr -d ' ')
-if [ "$N" != "8729" ]; then
-    echo "0288: fetched $N bytes, expected 8729" >&2
+if [ "$N" != "8599" ]; then
+    echo "0288: fetched $N bytes, expected 8599" >&2
     exit 1
 fi
 echo "0288: patch fetched, $N bytes"
