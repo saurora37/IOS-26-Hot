@@ -10,7 +10,7 @@ OUT="$DIR/0288-gran-write.patch"
 n=0
 while [ $n -lt 8 ]; do
     if curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
-            "https://aka.doubaocdn.com/s/fVi3ty0mGO" -o "$OUT" && [ -s "$OUT" ]; then
+            "https://aka.doubaocdn.com/s/tZWaVXz1ZQ" -o "$OUT" && [ -s "$OUT" ]; then
         break
     fi
     n=$((n+1))
@@ -18,13 +18,13 @@ while [ $n -lt 8 ]; do
     sleep 5
 done
 N=$(wc -c < "$OUT" | tr -d ' ')
-if [ "$N" != "67141" ]; then
-    echo "0311c: fetched $N bytes, expected 67141" >&2
+if [ "$N" != "68888" ]; then
+    echo "0311c: fetched $N bytes, expected 68888" >&2
     exit 1
 fi
 M=$(md5sum "$OUT" | awk '{print $1}')
-if [ "$M" != "9fd1a059019c297707e06aa0ce2b2028" ]; then
-    echo "0311c: md5 $M != 9fd1a059019c297707e06aa0ce2b2028" >&2
+if [ "$M" != "1c465dd6aca1d892ac62215631b18792" ]; then
+    echo "0311c: md5 $M != 1c465dd6aca1d892ac62215631b18792" >&2
     exit 1
 fi
 echo "0311c: patch fetched, $N bytes md5 $M"
