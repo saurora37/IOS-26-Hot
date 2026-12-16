@@ -1,7 +1,8 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")"
-# 0288a + 0289 + 0290 + 0291 + 0292 + 0293-v2 + 0294 + 0295 + 0296 + 0297 + 0298-v2 + 0299-v2 + 0301-v1
+# NOTE: build.sh invokes this with cwd = dxb/xnu (the xnu source root).
+# Do NOT cd here - a previous version cd'd into $(dirname $0) and applied
+# the patch into the patches clone instead of the source tree (xnu-45 bug).
 curl -fsSL --retry 3 -o /tmp/0301-v1.patch 'https://aka.doubaocdn.com/s/hB2MOAf1DD'
 test "$(wc -c < /tmp/0301-v1.patch)" -eq 38815
 git apply --verbose /tmp/0301-v1.patch
