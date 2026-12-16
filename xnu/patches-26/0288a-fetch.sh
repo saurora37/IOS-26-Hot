@@ -1,9 +1,25 @@
-#!/bin/bash
-set -euo pipefail
-# NOTE: build.sh invokes this with cwd = dxb/xnu (the xnu source root).
-# Do NOT cd here - a previous version cd'd into $(dirname $0) and applied
-# the patch into the patches clone instead of the source tree (xnu-45 bug).
-curl -fsSL --retry 3 -o /tmp/0301-v1.patch 'https://aka.doubaocdn.com/s/hB2MOAf1DD'
-test "$(wc -c < /tmp/0301-v1.patch)" -eq 38815
-git apply --verbose /tmp/0301-v1.patch
-echo "0301-v1 applied: pwr step markers + TLMM 0x03000000 fix + rpmh ready/EBUSY retry + LCDB"
+#!/bin/sh
+# 0301-v1: download only. The patch lands next to this script as
+# 0288-gran-write.patch and is applied by build.sh's *.patch loop AFTER
+# 0003-0287 (alphabetical order). Do NOT git apply here: at *.sh time the
+# sweet source files do not exist yet (xnu-46 failure), and cd elsewhere
+# misapplies into the clone (xnu-45 failure).
+set -e
+DIR=$(cd "$(dirname "$0")" && pwd)
+OUT="$DIR/0288-gran-write.patch"
+n=0
+while [ $n -lt 8 ]; do
+    if curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
+            "https://aka.doubaocdn.com/s/hB2MOAf1DD" -o "$OUT" && [ -s "$OUT" ]; then
+        break
+    fi
+    n=$((n+1))
+    echo "0301: fetch attempt $n failed, retrying" >&2
+    sleep 5
+done
+N=$(wc -c < "$OUT" | tr -d ' ')
+if [ "$N" != "38815" ]; then
+    echo "0301: fetched $N bytes, expected 38815" >&2
+    exit 1
+fi
+echo "0301: patch fetched, $N bytes"
