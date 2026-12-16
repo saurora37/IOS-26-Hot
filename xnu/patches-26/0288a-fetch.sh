@@ -1,5 +1,5 @@
 #!/bin/sh
-# 0302-v1: download only. The patch lands next to this script as
+# 0303-v1: download only. The patch lands next to this script as
 # 0288-gran-write.patch and is applied by build.sh's *.patch loop AFTER
 # 0003-0287 (alphabetical order). Do NOT git apply here: at *.sh time the
 # sweet source files do not exist yet (xnu-46 failure), and cd elsewhere
@@ -10,16 +10,16 @@ OUT="$DIR/0288-gran-write.patch"
 n=0
 while [ $n -lt 8 ]; do
     if curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
-            "https://aka.doubaocdn.com/s/hL0V2klC12" -o "$OUT" && [ -s "$OUT" ]; then
+            "https://aka.doubaocdn.com/s/i0cds8GrQE" -o "$OUT" && [ -s "$OUT" ]; then
         break
     fi
     n=$((n+1))
-    echo "0302: fetch attempt $n failed, retrying" >&2
+    echo "0303: fetch attempt $n failed, retrying" >&2
     sleep 5
 done
 N=$(wc -c < "$OUT" | tr -d ' ')
-if [ "$N" != "42151" ]; then
-    echo "0302: fetched $N bytes, expected 42151" >&2
+if [ "$N" != "42835" ]; then
+    echo "0303: fetched $N bytes, expected 42835" >&2
     exit 1
 fi
-echo "0302: patch fetched, $N bytes"
+echo "0303: patch fetched, $N bytes"
