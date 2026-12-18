@@ -1,0 +1,68 @@
+==== failed steps ====
+build / step 5: Build
+build / step 7: Package build tree for local compiles
+===== JOB 155440522570 http=200 size=220109 ===
+2338:2026-12-18T20:46:57.7617410Z error: corrupt patch at line 246
+2339:2026-12-18T20:46:57.7632100Z ##[error]Process completed with exit code 128.
+2382:2026-12-18T20:47:05.1372460Z ##[error]Process completed with exit code 1.
+----- tail log-155440522570/raw.txt -----
+2026-12-18T20:47:10.1220380Z   name: xnu-kernel-debug
+2026-12-18T20:47:10.1221030Z   path: out-debug/
+2026-12-18T20:47:10.1221590Z   retention-days: 3
+2026-12-18T20:47:10.1222200Z   if-no-files-found: ignore
+2026-12-18T20:47:10.1223520Z   compression-level: 6
+2026-12-18T20:47:10.1224110Z   overwrite: false
+2026-12-18T20:47:10.1227190Z   include-hidden-files: false
+2026-12-18T20:47:10.1227990Z env:
+2026-12-18T20:47:10.1228930Z   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+2026-12-18T20:47:10.1229980Z   DXB_SHA: bd88697145b2d8008bbed951fef99795308262f0
+2026-12-18T20:47:10.1231170Z   MACOS_VERSION: 26.5
+2026-12-18T20:47:10.1231990Z   KERNEL_CONFIG: DEVELOPMENT
+2026-12-18T20:47:10.1232640Z   MACHINE_CONFIG: SWEET
+2026-12-18T20:47:10.1233430Z   KDKROOT: /Users/runner/work/IOS-26-Hot/IOS-26-Hot/fake-kdk
+2026-12-18T20:47:10.1234640Z   DEVELOPER_DIR: /Applications/Xcode_26.6.0.app/Contents/Developer
+2026-12-18T20:47:10.1236090Z ##[endgroup]
+2026-12-18T20:47:10.4578140Z (node:18247) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-12-18T20:47:10.4641120Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-18T20:47:10.5429590Z No files were found with the provided path: out-debug/. No artifacts will be uploaded.
+2026-12-18T20:47:10.5576330Z ##[group]Run ls -la out || true
+2026-12-18T20:47:10.5577150Z [36;1mls -la out || true[0m
+2026-12-18T20:47:10.5577910Z [36;1mif ls out/kernel.* >/dev/null 2>&1; then[0m
+2026-12-18T20:47:10.5578850Z [36;1m  TAG="xnu-${GITHUB_RUN_NUMBER}"[0m
+2026-12-18T20:47:10.5579700Z [36;1m  gh release create "$TAG" out/kernel.* \[0m
+2026-12-18T20:47:10.5580610Z [36;1m    --repo "${GITHUB_REPOSITORY}" \[0m
+2026-12-18T20:47:10.5581510Z [36;1m    --title "xnu build ${GITHUB_RUN_NUMBER}" \[0m
+2026-12-18T20:47:10.5582600Z [36;1m    --notes "automated build ${GITHUB_SHA}" || true[0m
+2026-12-18T20:47:10.5583450Z [36;1mfi[0m
+2026-12-18T20:47:10.5661480Z shell: /bin/bash -e {0}
+2026-12-18T20:47:10.5662130Z env:
+2026-12-18T20:47:10.5662810Z   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+2026-12-18T20:47:10.5663810Z   DXB_SHA: bd88697145b2d8008bbed951fef99795308262f0
+2026-12-18T20:47:10.5664610Z   MACOS_VERSION: 26.5
+2026-12-18T20:47:10.5665780Z   KERNEL_CONFIG: DEVELOPMENT
+2026-12-18T20:47:10.5666510Z   MACHINE_CONFIG: SWEET
+2026-12-18T20:47:10.5667300Z   KDKROOT: /Users/runner/work/IOS-26-Hot/IOS-26-Hot/fake-kdk
+2026-12-18T20:47:10.5668450Z   DEVELOPER_DIR: /Applications/Xcode_26.6.0.app/Contents/Developer
+2026-12-18T20:47:10.5675730Z   GH_TOKEN: ***
+2026-12-18T20:47:10.5676340Z ##[endgroup]
+2026-12-18T20:47:10.6202670Z total 0
+2026-12-18T20:47:10.6561740Z drwxr-xr-x   3 runner  staff   96 Dec 18 20:47 .
+2026-12-18T20:47:10.6587190Z drwxr-xr-x  27 runner  staff  864 Dec 18 20:47 ..
+2026-12-18T20:47:10.6603410Z -rw-r--r--   1 runner  staff    0 Dec 18 20:47 SHA256SUMS
+2026-12-18T20:47:10.6890520Z Post job cleanup.
+2026-12-18T20:47:10.9264070Z [command]/usr/local/bin/git version
+2026-12-18T20:47:10.9635780Z git version 2.55.0
+2026-12-18T20:47:11.0137900Z Copying '/Users/runner/.gitconfig' to '/Users/runner/work/_temp/f7e86aa2-ef04-4cc6-817d-e0a6bee162d2/.gitconfig'
+2026-12-18T20:47:11.0270210Z Temporarily overriding HOME='/Users/runner/work/_temp/f7e86aa2-ef04-4cc6-817d-e0a6bee162d2' before making global git config changes
+2026-12-18T20:47:11.1007420Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-18T20:47:11.1243250Z [command]/usr/local/bin/git config --global --add safe.directory /Users/runner/work/IOS-26-Hot/IOS-26-Hot
+2026-12-18T20:47:11.1500510Z [command]/usr/local/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-18T20:47:11.2603170Z [command]/usr/local/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-18T20:47:11.6847730Z [command]/usr/local/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-18T20:47:11.7853480Z http.https://github.com/.extraheader
+2026-12-18T20:47:11.9476900Z [command]/usr/local/bin/git config --local --unset-all http.https://github.com/.extraheader
+2026-12-18T20:47:11.9868630Z [command]/usr/local/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-18T20:47:12.2394790Z [command]/usr/local/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-18T20:47:12.2781120Z [command]/usr/local/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-18T20:47:12.4023440Z Cleaning up orphan processes
+2026-12-18T20:47:16.1474020Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, actions/upload-artifact@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
