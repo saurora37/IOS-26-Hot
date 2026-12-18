@@ -7,7 +7,7 @@ diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
  
 +/* 0331: diagnostic switches for the GPU present blit (boot-arg sweetfb_gpudiag).
 + * bit 0: disable the bilinear filter; bit 1: 1:1 crop instead of scaling;
-+ * bit 4: drop the corner/matte path (straight blit to the panel). */
++ * bit 4: drop the corner/matte path; bit 5: bypass the dim/staging path. */
 +static uint32_t
 +gpudiag_flags(void)
 +{
@@ -63,6 +63,16 @@ diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
  	uint32_t ext = corner_radius ? sweet_display_corner_extent(corner_radius) : 0;
  	if (ext > DISPLAY_MASK_SIDE || 2 * ext >= frame.dw || 2 * ext >= frame.dh) {
  		ext = 0;
+@@ -692,6 +730,9 @@
+ 	static uint32_t ib[16 * A6_BLIT_MAX_DW];
+ 	lck_mtx_lock(&sweet_gpu_lock);
+ 	uint32_t dim = sweet_backlight_alpha;
++	if (diag & 32u) {
++		dim = 0;	/* 0331 diag: bypass the dim/staging path */
++	}
+ 	if (dim > 255) {
+ 		dim = 255;
+ 	}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
