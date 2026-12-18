@@ -1,0 +1,223 @@
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index b87a0de..244184c 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -9,7 +9,7 @@
+  *   2       static voltage-knee sweet spot (1632 / 1805 / 2016 MHz)
+  *   3       (default) dynamic touch + frame-rate OSM governor:
+  *             - Active / Touch / Boot (<45s): 1785 / 2419 / 2841 MHz
+- *             - Screen-On Idle:               1382 / 1708 / 1900 MHz
++ *             - Screen-On Idle:               1036 / 1286 / 1497 MHz
+  *             - Screen-Off Sleep:              576 /  710 /  825 MHz
+  *   N > 3   static highest entry at or below N MHz across all clusters
+  */
+@@ -50,9 +50,9 @@ static const struct {
+ 	unsigned sweet_mhz;
+ 	unsigned tier_cap_mhz[OSM_TIERS];       /* SLEEP, IDLE, ACTIVE */
+ } osm_clusters[OSM_CLUSTERS] = {
+-	{"pwrcl (A55 x4)",     0x18323000u, 1632u, { 576u, 1383u, 1786u}},
+-	{"perfcl (A76 x3)",    0x18325800u, 1805u, { 711u, 1709u, 2420u}},
+-	{"perfpcl (A76 prime)",0x18327800u, 2016u, { 826u, 1901u, 2842u}},
++	{"pwrcl (A55 x4)",     0x18323000u, 1632u, { 576u, 1036u, 1786u}},
++	{"perfcl (A76 x3)",    0x18325800u, 1805u, { 711u, 1286u, 2420u}},
++	{"perfpcl (A76 prime)",0x18327800u, 2016u, { 826u, 1497u, 2842u}},
+ };
+ 
+ static vm_offset_t osm_base[OSM_CLUSTERS];
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index bb9f190..01cd1ef 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1038,7 +1038,7 @@ sweet_gpu_submit_user(uint64_t ib_iova, uint32_t dwords, uint32_t timeout_ms, ui
+ #define GPOOL_UNIT      0x4000ULL
+ #define GPOOL_FREE_MAX  4096
+ static const struct { uint64_t pa, size; } gpool_ranges[] = {
+-	{ 0xc4000000ULL, 0x1c000000ULL },       /* 448 MB (the first 64 MB left to ABL's ramdisk) */
++	{ 0xc0000000ULL, 0x20000000ULL },       /* 512 MB (ABL ramdisk area is dead after shim jumps) */
+ 	{ 0xe1000000ULL, 0x1f000000ULL },       /* 496 MB */
+ };
+ static struct { uint64_t pa, size; } gpool_free[GPOOL_FREE_MAX];       /* sorted by address, merged */
+@@ -1075,26 +1075,34 @@ sweet_gpu_pool_try_alloc(uint64_t bytes, uint64_t *pa)
+ 		}
+ 		gpool_ready = true;
+ 	}
++	/* Best fit: keep large contiguous holes for the compositor/texture
++	 * allocations instead of splitting the first tail on every small buffer. */
++	uint32_t best = 0;
++	bool found = false;
+ 	for (uint32_t i = 0; i < gpool_nfree; i++) {
+-		if (gpool_free[i].size >= size) {
+-			*pa = gpool_free[i].pa;
+-			gpool_free[i].pa += size;
+-			gpool_free[i].size -= size;
+-			if (gpool_free[i].size == 0) {
+-				memmove(&gpool_free[i], &gpool_free[i + 1], (gpool_nfree - i - 1) * sizeof(gpool_free[0]));
+-				gpool_nfree--;
+-			}
+-			gpool_used += size;
+-			if (gpool_used > gpool_peak) {
+-				uint64_t prev_peak = gpool_peak;
+-				gpool_peak = gpool_used;
+-				if ((gpool_peak >> 26) != (prev_peak >> 26)) {
+-					a6_log("pool: peak %llu MB in use\n", gpool_peak >> 20);
+-				}
++		if (gpool_free[i].size >= size &&
++		    (!found || gpool_free[i].size < gpool_free[best].size)) {
++			best = i;
++			found = true;
++		}
++	}
++	if (found) {
++		*pa = gpool_free[best].pa;
++		gpool_free[best].pa += size;
++		gpool_free[best].size -= size;
++		if (gpool_free[best].size == 0) {
++			memmove(&gpool_free[best], &gpool_free[best + 1], (gpool_nfree - best - 1) * sizeof(gpool_free[0]));
++			gpool_nfree--;
++		}
++		gpool_used += size;
++		if (gpool_used > gpool_peak) {
++			uint64_t prev_peak = gpool_peak;
++			gpool_peak = gpool_used;
++			if ((gpool_peak >> 26) != (prev_peak >> 26)) {
++				a6_log("pool: peak %llu MB in use\n", gpool_peak >> 20);
+ 			}
+-			rc = 0;
+-			break;
+ 		}
++		rc = 0;
+ 	}
+ 	lck_mtx_unlock(&sweet_gpool_lock);
+ 	return rc;
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index dc33caf..f2a363f 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -94,7 +94,8 @@ sp_allowed(unsigned sid, unsigned peripheral)
+ 		       peripheral == 0x60;
+ 	case 2:
+ 		return peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 ||
+-		       peripheral == 0x13 || peripheral == 0x16 || peripheral == 0x24;
++		       peripheral == 0x13 || peripheral == 0x16 || peripheral == 0x24 ||
++		       peripheral == 0x40 || peripheral == 0x41; /* PM8150B FG batt_soc / batt_info */
+ 	case 4:
+ 		return peripheral == 0x24;
+ 	case 5:
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 19d5917..fc08588 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -42,7 +42,7 @@ private:
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+ 	static IOReturn reportAction(OSObject *owner, void *arg0, void *, void *, void *);
+-	static bool readWord(unsigned address, uint16_t *value);
++	static bool readWord(unsigned sid, unsigned address, uint16_t *value);
+ 	static unsigned estimatePercent(unsigned mv);
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+@@ -278,7 +278,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	int mode = measured ? 1 : 0;
+ 	if (mode != fLastMode) {
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? "PM6150 / estimated SOC" : "static fallback",
++		    measured ? "PM8150B FG / estimated SOC" : "static fallback",
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -288,13 +288,13 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+  * words to reject most torn ADC samples without writing the QG HOLD bit.
+  * This is a bounded consistency check, not a hardware snapshot guarantee. */
+ bool
+-SweetBattery::readWord(unsigned address, uint16_t *value)
++SweetBattery::readWord(unsigned sid, unsigned address, uint16_t *value)
+ {
+ 	uint16_t previous = 0;
+ 	for (unsigned attempt = 0; attempt < 4; ++attempt) {
+ 		uint8_t lo, hi;
+-		if (sweet_spmi_read(0, address, &lo) ||
+-		    sweet_spmi_read(0, address + 1, &hi)) {
++		if (sweet_spmi_read(sid, address, &lo) ||
++		    sweet_spmi_read(sid, address + 1, &hi)) {
+ 			return false;
+ 		}
+ 		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
+@@ -333,43 +333,52 @@ SweetBattery::poll(void)
+ 	if (fHasBoardGauge) {
+ 		return;
+ 	}
+-	uint8_t type, present, usb, path, charger, error, temperature;
+-	uint16_t rawVoltage;
++	uint8_t socRaw = 0, socShadow = 0, sysbatt = 0, usb = 0, status = 0, status5 = 0, error = 0;
++	uint16_t vbat = 0, vbatCp = 0, ibat = 0, ibatCp = 0;
++	/* raphael: PM8150B SPMI SID 2. FG batt_soc base 0x4000, batt_info base 0x4100,
++	 * charger SMB5 base 0x1000, USBIN base 0x1300.  Observer reads only. */
+ 	bool valid = fReal &&
+-	    !sweet_spmi_read(0, 0x4804, &type) && type == 0x0d &&
+-	    !sweet_spmi_read(0, 0x4808, &present) && (present & 1u) &&
+-	    readWord(0x48c0, &rawVoltage) && rawVoltage != 0x8000 &&
+-	    !sweet_spmi_read(0, 0x1310, &usb) &&
+-	    !sweet_spmi_read(0, 0x110b, &path) &&
+-	    !sweet_spmi_read(0, 0x1006, &charger) &&
+-	    !sweet_spmi_read(0, 0x1007, &error) &&
+-	    !sweet_spmi_read(0, 0x100d, &temperature);
+-	unsigned mv = valid ? (unsigned)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
++	    !sweet_spmi_read(2, 0x4107, &sysbatt) && !(sysbatt & 0x04u) &&
++	    !sweet_spmi_read(2, 0x4009, &socRaw) &&
++	    !sweet_spmi_read(2, 0x400a, &socShadow) && socRaw == socShadow &&
++	    readWord(2, 0x41a0, &vbat) && readWord(2, 0x41a6, &vbatCp) && vbat == vbatCp &&
++	    !sweet_spmi_read(2, 0x1310, &usb) &&
++	    !sweet_spmi_read(2, 0x1006, &status) &&
++	    !sweet_spmi_read(2, 0x100b, &status5) &&
++	    !sweet_spmi_read(2, 0x1007, &error);
++	unsigned mv = valid ? (unsigned)(((uint64_t)vbat * 122070u + 500000u) / 1000000u) : 0;
+ 	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
+ 	valid = valid && mv >= 2800 && mv <= 4600;
+ 	if (!valid) {
+ 		publish(100, 4200, 0, true, true, false, true, false, false);
+ 		return;
+ 	}
+-	bool external = (usb & 0x10u) != 0;
+-	bool capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
+-	unsigned state = charger & 7u;
++	unsigned soc;
++	if (socRaw == 255) {
++		soc = 100;
++	} else if (socRaw == 0) {
++		soc = 0;
++	} else {
++		soc = ((unsigned)(socRaw - 1) * 98u + 126u) / 253u + 1u;
++	}
++	if (soc > 100) {
++		soc = 100;
++	}
++	bool external = (usb & 0x10u) != 0;             /* USBIN_PLUGIN_RT_STS_BIT */
++	bool capable = external && (status5 & 0x80u);  /* VALID_INPUT_POWER_SOURCE_BIT */
++	unsigned state = status & 7u;                   /* BATTERY_CHARGER_STATUS_MASK */
+ 	bool charging = capable && state >= 1 && state <= 4 &&
+-	    !(error & 2u) && !(temperature & 0x0cu);
+-	/* Inhibit (0) does not by itself establish full capacity. */
+-	bool full = external && state == 5 && !(error & 2u);
++	    !(status5 & 0x40u) && !(error & 0x02u);
++	bool full = external && state == 5 && !(error & 0x02u);
+ 	int ma = 0;
+-	uint8_t subtype;
+-	uint16_t rawCurrent;
+-	bool currentValid = !sweet_spmi_read(0, 0x4805, &subtype) &&
+-	    (subtype == 3 || subtype == 4) && readWord(0x48c2, &rawCurrent) &&
+-	    rawCurrent != 0x8000;
++	bool currentValid = readWord(2, 0x41a2, &ibat) && readWord(2, 0x41a8, &ibatCp) &&
++	    ibat == ibatCp;
+ 	if (currentValid) {
+-		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
+-		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
+-		ma = (int)(-((int64_t)signedRaw * (subtype == 3 ? 152588 : 305176)) / 1000000);
++		int signedRaw = (ibat & 0x8000u) ? (int)ibat - 65536 : (int)ibat;
++		/* Linux FG: raw * 0.488281 = mA; positive raw is charging. */
++		ma = (int)(((int64_t)signedRaw * 488281) / 1000000);
+ 	}
+-	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
++	publish(full ? 100 : soc, mv, ma, external, capable,
+ 	    charging, full, true, currentValid);
+ }
+ 
