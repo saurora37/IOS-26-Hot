@@ -1,0 +1,110 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2832,63 +2832,6 @@
+ 	if (sweet_fb_pfifoloop != 0) {
+ 		IOLog("SWEET FB: 0291 fifo UI push every %d presents\n", sweet_fb_pfifon);
+ 	}
+-	/*
+-	 * 0235: probe the live MDSS/DSI state just before the paint block, re-arm
+-	 * INTF1 autorefresh, paint magenta. sweetfb_topstub=1 also returns right
+-	 * here so nothing after this point can touch the ABL link.
+-	 */
+-	{
+-		IOMemoryDescriptor *md;
+-		IOMemoryMap *map;
+-		uint32_t *px = NULL;
+-		int stub = 0;
+-
+-		IOLog("SWEET TOP: ctl0=%08x intf1=%08x tear=%08x ar=%08x gdscr=%08x ahb=%08x mdp=%08x\n",
+-		    sweet_mmio_rd32(0x0AE02000ULL), sweet_mmio_rd32(0x0AE6B800ULL),
+-		    sweet_mmio_rd32(0x0AE6B800ULL + 0x284), sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4),
+-		    sweet_mmio_rd32(0x0AF03000ULL), sweet_mmio_rd32(0x0AF02080ULL),
+-		    sweet_mmio_rd32(0x0AF0200CULL));
+-		int topwr = 0;
+-		PE_parse_boot_argn("sweetfb_topwr", &topwr, sizeof(topwr));
+-		if (topwr) {
+-		sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1);
+-		sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
+-		md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)0x9C000000ULL, 0x00C00000ULL, kIODirectionInOut);
+-		if (md != NULL) {
+-			map = md->map();
+-			if (map != NULL) {
+-				px = (uint32_t *)map->getVirtualAddress();
+-				for (uint32_t i = 0; i < 1080u * 2340u; i++) {
+-					px[i] = 0x00FF00FFu;
+-				}
+-				map->release();
+-			}
+-			md->release();
+-		}
+-		IOLog("SWEET TOP: magenta painted, va=%p\n", px);
+-	{
+-		uint32_t npx = 1080U * 2340U;
+-		volatile uint32_t *dp =
+-		    (volatile uint32_t *)(uintptr_t)0xFFFFFE0002000000ULL;
+-		uint32_t i;
+-		for (i = 0; i < npx / 2U; i++) {
+-			dp[i] = 0x0000FF00U;
+-		}
+-		for (; i < npx; i++) {
+-			dp[i] = 0x00FF0000U;
+-		}
+-		__asm__ __volatile__("dsb sy" ::: "memory");
+-		IOLog("SWEET TOP7: earlyva fill dp=%p rd0=%08x rdmid=%08x rdend=%08x\n",
+-		    (void *)dp, dp[0], dp[npx / 2U], dp[npx - 1U]);
+-	}
+-		} else {
+-			IOLog("SWEET TOP: 0317 topwr=0, INTF writes + paint skipped\n");
+-		}
+-		if (PE_parse_boot_argn("sweetfb_topstub", &stub, sizeof(stub)) && stub != 0) {
+-			IOLog("SWEET TOP: stub return, leaving ABL link untouched\n");
+-			return kIOReturnSuccess;
+-		}
+-	}
+ 	if (sweet_fb_paint != 0) {
+ 		for (uint32_t y = 0; y < fHeight; y++) {
+ 			uint32_t *row = (uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
+@@ -8693,43 +8636,6 @@
+ 		    sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
+ 		    sweet_mmio_rd32(0x0AE94000ULL + 0x068));
+ 	}
+-		if (count == 60) {
+-			IOMemoryDescriptor *tmd = IOMemoryDescriptor::withPhysicalAddress(
+-			    (IOPhysicalAddress)0x9C000000ULL, 0x1000, kIODirectionInOut);
+-			IOMemoryMap *tmap = tmd ? tmd->map() : NULL;
+-			if (tmap != NULL) {
+-				volatile uint32_t *tp = (volatile uint32_t *)tmap->getVirtualAddress();
+-				volatile uint32_t *vp = (volatile uint32_t *)(uintptr_t)0xFFFFFE0002000000ULL;
+-				uint32_t a0 = tp[0];
+-				uint32_t v0 = vp[0];
+-				vp[0] = 0x0000FF00U;
+-				__asm__ __volatile__("dsb sy" ::: "memory");
+-				uint32_t a1 = tp[0];
+-				tp[1] = 0x00FF0000U;
+-				__asm__ __volatile__("dsb sy" ::: "memory");
+-				uint32_t v1 = vp[1];
+-				IOLog("SWEET TOP9: desc=%08x va=%08x cross: va_write_visible_in_desc=%08x desc_write_visible_in_va=%08x\n",
+-				    a0, v0, a1, v1);
+-				tmap->release();
+-			}
+-			if (tmd != NULL) {
+-				tmd->release();
+-			}
+-		}
+-		if (count == 120 || count == 240) {
+-			volatile uint32_t *fp = (volatile uint32_t *)(uintptr_t)0xFFFFFE0002000000ULL;
+-			uint32_t npix = 1080U * 2340U;
+-			if (count == 120) {
+-				for (uint32_t i = 0; i < npix; i++) {
+-					fp[i] = 0xFF00FF00U;
+-				}
+-				__asm__ __volatile__("dsb sy" ::: "memory");
+-				IOLog("SWEET TOPA: full frame filled green at count=%u\n", count);
+-			} else {
+-				IOLog("SWEET TOPB: 2s later rd0=%08x rdmid=%08x rdend=%08x\n",
+-				    fp[0], fp[npix / 2U], fp[npix - 1U]);
+-			}
+-		}
+ 	if (sweet_fb_dsiwatch != 0 && (count % 60) == 0) {
+ 		IOLog("SWEET DSI: ctrl=%08x clkst=%08x lane=%08x ack=%08x phy=%08x pll=%08x intf=%08x ctl=%08x flush=%08x start=%08x\n",
+ 		    sweet_mmio_rd32(0x0AE94000ULL + 0x004),
