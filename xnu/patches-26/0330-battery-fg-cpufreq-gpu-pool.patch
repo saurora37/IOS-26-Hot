@@ -104,7 +104,7 @@ index dc33caf..f2a363f 100644
  		return peripheral == 0x24;
  	case 5:
 diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
-index 19d5917..fc08588 100644
+index 19d5917..ad2c2cc 100644
 --- a/iokit/Kernel/arm/SweetBattery.cpp
 +++ b/iokit/Kernel/arm/SweetBattery.cpp
 @@ -42,7 +42,7 @@ private:
@@ -142,7 +142,7 @@ index 19d5917..fc08588 100644
  			return false;
  		}
  		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
-@@ -333,43 +333,52 @@ SweetBattery::poll(void)
+@@ -333,43 +333,74 @@ SweetBattery::poll(void)
  	if (fHasBoardGauge) {
  		return;
  	}
@@ -163,18 +163,37 @@ index 19d5917..fc08588 100644
 -	    !sweet_spmi_read(0, 0x100d, &temperature);
 -	unsigned mv = valid ? (unsigned)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
 +	    !sweet_spmi_read(2, 0x4107, &sysbatt) && !(sysbatt & 0x04u) &&
-+	    !sweet_spmi_read(2, 0x4009, &socRaw) &&
-+	    !sweet_spmi_read(2, 0x400a, &socShadow) && socRaw == socShadow &&
-+	    readWord(2, 0x41a0, &vbat) && readWord(2, 0x41a6, &vbatCp) && vbat == vbatCp &&
 +	    !sweet_spmi_read(2, 0x1310, &usb) &&
 +	    !sweet_spmi_read(2, 0x1006, &status) &&
 +	    !sweet_spmi_read(2, 0x100b, &status5) &&
 +	    !sweet_spmi_read(2, 0x1007, &error);
++	/* The FG publishes a value and its copy in adjacent bytes; retry a torn
++	 * update the same way the Linux driver does instead of dropping to fallback. */
++	bool socOk = false, vbatOk = false;
++	for (unsigned attempt = 0; valid && attempt < 8 && !socOk; ++attempt) {
++		if (!sweet_spmi_read(2, 0x4009, &socRaw) &&
++		    !sweet_spmi_read(2, 0x400a, &socShadow) && socRaw == socShadow) {
++			socOk = true;
++		}
++	}
++	for (unsigned attempt = 0; valid && attempt < 8 && !vbatOk; ++attempt) {
++		if (readWord(2, 0x41a0, &vbat) && readWord(2, 0x41a6, &vbatCp) &&
++		    vbat == vbatCp) {
++			vbatOk = true;
++		}
++	}
++	valid = valid && socOk && vbatOk;
 +	unsigned mv = valid ? (unsigned)(((uint64_t)vbat * 122070u + 500000u) / 1000000u) : 0;
  	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
  	valid = valid && mv >= 2800 && mv <= 4600;
  	if (!valid) {
- 		publish(100, 4200, 0, true, true, false, true, false, false);
++		static bool warned;
++		if (!warned) {
++			warned = true;
++			IOLog("SWEET BATTERY: FG read failed (sysbatt=%#x soc=%u/%u vbat=%u/%u mv=%u)\n",
++			    sysbatt, socRaw, socShadow, vbat, vbatCp, mv);
++		}
++		publish(100, 4200, 0, true, true, false, true, false, false);
  		return;
  	}
 -	bool external = (usb & 0x10u) != 0;
@@ -206,8 +225,11 @@ index 19d5917..fc08588 100644
 -	bool currentValid = !sweet_spmi_read(0, 0x4805, &subtype) &&
 -	    (subtype == 3 || subtype == 4) && readWord(0x48c2, &rawCurrent) &&
 -	    rawCurrent != 0x8000;
-+	bool currentValid = readWord(2, 0x41a2, &ibat) && readWord(2, 0x41a8, &ibatCp) &&
-+	    ibat == ibatCp;
++	bool currentValid = false;
++	for (unsigned attempt = 0; attempt < 8 && !currentValid; ++attempt) {
++		currentValid = readWord(2, 0x41a2, &ibat) && readWord(2, 0x41a8, &ibatCp) &&
++		    ibat == ibatCp;
++	}
  	if (currentValid) {
 -		int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
 -		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
