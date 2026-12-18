@@ -194,6 +194,7 @@ index 19d5917..ad2c2cc 100644
 +			    sysbatt, socRaw, socShadow, vbat, vbatCp, mv);
 +		}
 +		publish(100, 4200, 0, true, true, false, true, false, false);
+-		publish(100, 4200, 0, true, true, false, true, false, false);
  		return;
  	}
 -	bool external = (usb & 0x10u) != 0;
@@ -242,4 +243,3 @@ index 19d5917..ad2c2cc 100644
 +	publish(full ? 100 : soc, mv, ma, external, capable,
  	    charging, full, true, currentValid);
  }
- 
