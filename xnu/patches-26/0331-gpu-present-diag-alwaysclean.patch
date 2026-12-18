@@ -1,0 +1,76 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -643,6 +643,22 @@
+ 	flush_dcache64((addr64_t)(uintptr_t)atlas, DISPLAY_MASK_PITCH * DISPLAY_MASK_DIM, FALSE);
+ }
+ 
++/* 0331: diagnostic switches for the GPU present blit (boot-arg sweetfb_gpudiag).
++ * bit 0: disable the bilinear filter; bit 1: 1:1 crop instead of scaling;
++ * bit 4: drop the corner/matte path (straight blit to the panel). */
++static uint32_t
++gpudiag_flags(void)
++{
++	static uint32_t flags = 0xffffffffu;
++	if (flags == 0xffffffffu) {
++		uint32_t v = 0;
++		(void)PE_parse_boot_argn("sweetfb_gpudiag", &v, sizeof(v));
++		flags = v;
++		a6_log("GPUDIAG flags %#x\n", flags);
++	}
++	return flags;
++}
++
+ /*
+  * Blit the mapped surface's rectangle (sx, sy, sw, sh) scaled onto the
+  * destination rectangle (dx, dy, dw, dh) of the panel (rows of fb_pitch
+@@ -674,6 +690,20 @@
+ 	}
+ 	uint64_t t1 = mach_absolute_time();
+ 
++	uint32_t diag = gpudiag_flags();
++	if (diag & 2u) {
++		/* 0331 diag: 1:1 crop, no scaling (left/top aligned) */
++		if (sw > dw) {
++			sw = dw;
++		}
++		if (sh > dh) {
++			sh = dh;
++		}
++	}
++	if (diag & 16u) {
++		corner_radius = 0;
++	}
++
+ 	/*
+ 	 * 0326: blit the layer's own rectangles exactly like the CPU path: source (sx, sy, sw, sh)
+ 	 * of the surface, scaled to the destination rect (dx, dy, dw, dh) the compositor asked for.
+@@ -683,8 +713,16 @@
+ 		.src_iova = SLOT_IOVA(s) + offset, .src_w = w, .src_h = h, .src_pitch = pitch,
+ 		.sx = sx, .sy = sy, .sw = sw, .sh = sh,
+ 		.dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch,
+-		.dx = dx, .dy = dy, .dw = dw, .dh = dh, .filter = true,
++		.dx = dx, .dy = dy, .dw = dw, .dh = dh, .filter = !(diag & 1u),
+ 	};
++	{
++		static uint32_t diag_logged;
++		if (!diag_logged) {
++			diag_logged = 1;
++			a6_log("GPUDIAG eff src %u,%u %ux%u -> dst %u,%u %ux%u filter=%u r=%u\n",
++			    sx, sy, sw, sh, dx, dy, dw, dh, frame.filter ? 1u : 0u, corner_radius);
++		}
++	}
+ 	uint32_t ext = corner_radius ? sweet_display_corner_extent(corner_radius) : 0;
+ 	if (ext > DISPLAY_MASK_SIDE || 2 * ext >= frame.dw || 2 * ext >= frame.dh) {
+ 		ext = 0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -641,6 +641,6 @@ AppleCLCD::presentGPU(const uint8_t *rec)
+ 	static int always_clean = -1;
+ 	if (always_clean < 0) {
+-		uint32_t v = 0;
++		uint32_t v = 1;
+ 		PE_parse_boot_argn("sweetfb_alwaysclean", &v, sizeof(v));
+ 		always_clean = (int)(v != 0);
+ 	}
