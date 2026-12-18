@@ -142,7 +142,7 @@ index 19d5917..ad2c2cc 100644
  			return false;
  		}
  		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
-@@ -333,43 +333,74 @@ SweetBattery::poll(void)
+@@ -333,42 +333,73 @@ SweetBattery::poll(void)
  	if (fHasBoardGauge) {
  		return;
  	}
