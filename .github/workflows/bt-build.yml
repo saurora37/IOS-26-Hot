@@ -24,7 +24,7 @@ jobs:
           set -e
           mkdir -p phone/bt/out
           curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o phone/bt/btbridge.c https://aka.doubaocdn.com/s/5dIMcrAUXB
-          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/lN7bPrwDyw
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/anDAyWYQZ3
           md5 phone/bt/btbridge.c phone/bt/btvirt.c || md5sum phone/bt/btbridge.c phone/bt/btvirt.c
 
       - name: Build btbridge (arm64 iOS 16)
