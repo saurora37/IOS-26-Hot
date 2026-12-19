@@ -24,7 +24,7 @@ jobs:
           set -e
           mkdir -p phone/bt/out
           curl -fsSL --retry 3 -o phone/bt/btbridge.c https://aka.doubaocdn.com/s/crzOJLkYTJ
-          curl -fsSL --retry 3 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/1tFrWP1jss
+          curl -fsSL --retry 3 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/8GKixQ5byM
           md5 phone/bt/btbridge.c phone/bt/btvirt.c || md5sum phone/bt/btbridge.c phone/bt/btvirt.c
 
       - name: Build btbridge (arm64 iOS 16)
