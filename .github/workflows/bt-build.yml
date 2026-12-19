@@ -23,7 +23,7 @@ jobs:
         run: |
           set -e
           mkdir -p phone/bt/out
-          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o phone/bt/btbridge.c https://aka.doubaocdn.com/s/0EhpHsfIAP
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o phone/bt/btbridge.c https://aka.doubaocdn.com/s/5dIMcrAUXB
           curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/RLDK93xX07
           md5 phone/bt/btbridge.c phone/bt/btvirt.c || md5sum phone/bt/btbridge.c phone/bt/btvirt.c
 
