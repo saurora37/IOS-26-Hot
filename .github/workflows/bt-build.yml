@@ -5,7 +5,6 @@ on:
   push:
     branches: ['ci/bt']
     paths:
-      - "phone/bt/**"
       - ".github/workflows/bt-build.yml"
 
 permissions:
@@ -20,28 +19,40 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Fetch btpmem source
+      - name: Fetch BT sources
         run: |
           set -e
-          mkdir -p phone/bt
-          curl -fsSL --retry 3 -o phone/bt/btpmem.c https://aka.doubaocdn.com/s/JicvYfTH1w
-          md5 phone/bt/btpmem.c || md5sum phone/bt/btpmem.c
+          mkdir -p phone/bt/out
+          curl -fsSL --retry 3 -o phone/bt/btbridge.c https://aka.doubaocdn.com/s/YUC4RTB3wU
+          curl -fsSL --retry 3 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/4DME8dY1Ov
+          md5 phone/bt/btbridge.c phone/bt/btvirt.c || md5sum phone/bt/btbridge.c phone/bt/btvirt.c
 
-      - name: Build btpmem (arm64 iOS 16)
+      - name: Build btbridge (arm64 iOS 16)
         run: |
           set -e
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          mkdir -p phone/bt/out
-          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -o phone/bt/out/btpmem phone/bt/btpmem.c
-          codesign -f -s - phone/bt/out/btpmem
-          file phone/bt/out/btpmem
-          ls -la phone/bt/out/btpmem
-          shasum -a 256 phone/bt/out/btpmem
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -o phone/bt/out/btbridge phone/bt/btbridge.c
+          codesign -f -s - phone/bt/out/btbridge
+          file phone/bt/out/btbridge
+          ls -la phone/bt/out/btbridge
+
+      - name: Build libbtvirt (arm64e iOS 16)
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -dynamiclib -install_name /usr/local/lib/libbtvirt.dylib -o phone/bt/out/libbtvirt.dylib phone/bt/btvirt.c
+          codesign -f -s - phone/bt/out/libbtvirt.dylib
+          file phone/bt/out/libbtvirt.dylib
+          ls -la phone/bt/out/libbtvirt.dylib
+
+      - name: Checksums
+        run: |
+          shasum -a 256 phone/bt/out/btbridge phone/bt/out/libbtvirt.dylib | tee phone/bt/out/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: btpmem
-          path: phone/bt/out/btpmem
+          name: bt-bridge
+          path: phone/bt/out/
           if-no-files-found: error
 
       - name: Publish binary branch ci/bt-out
@@ -50,6 +61,6 @@ jobs:
           git config user.name "bt-build-bot"
           git config user.email "bt-build-bot@users.noreply.github.com"
           git checkout -B ci/bt-out
-          git add -f phone/bt/btpmem.c phone/bt/out/btpmem
-          git commit -m "btpmem build $(date -u +%H%M%S)"
+          git add -f phone/bt/btbridge.c phone/bt/btvirt.c phone/bt/out/btbridge phone/bt/out/libbtvirt.dylib phone/bt/out/SHA256SUMS
+          git commit -m "bt bridge build $(date -u +%H%M%S)"
           git push -f origin ci/bt-out
