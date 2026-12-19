@@ -8,7 +8,7 @@ OUT="$DIR/0335-rdar-pm8150b-haptic.patch"
 n=0
 while [ $n -lt 8 ]; do
     if curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
-            "https://aka.doubaocdn.com/s/baPk5ujWLD" -o "$OUT" && [ -s "$OUT" ]; then
+            "https://aka.doubaocdn.com/s/uFfSW5bu9a" -o "$OUT" && [ -s "$OUT" ]; then
         break
     fi
     n=$((n+1))
@@ -16,13 +16,13 @@ while [ $n -lt 8 ]; do
     sleep 5
 done
 N=$(wc -c < "$OUT" | tr -d ' ')
-if [ "$N" != "14061" ]; then
-    echo "0335: fetched $N bytes, expected 14061" >&2
+if [ "$N" != "14115" ]; then
+    echo "0335: fetched $N bytes, expected 14115" >&2
     exit 1
 fi
 M=$(md5sum "$OUT" | awk '{print $1}')
-if [ "$M" != "c640beeed69832b70c8ed885ef1f1d76" ]; then
-    echo "0335: md5 $M != c640beeed69832b70c8ed885ef1f1d76" >&2
+if [ "$M" != "0b5d710dbb3dd6eda48c1f7aa56c1867" ]; then
+    echo "0335: md5 $M != 0b5d710dbb3dd6eda48c1f7aa56c1867" >&2
     exit 1
 fi
 echo "0335: patch fetched, $N bytes md5 $M"
