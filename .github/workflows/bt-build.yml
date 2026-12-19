@@ -24,7 +24,7 @@ jobs:
         run: |
           set -e
           mkdir -p phone/bt
-          curl -fsSL --retry 3 -o phone/bt/btpmem.c https://aka.doubaocdn.com/s/Opj7Aczc7H
+          curl -fsSL --retry 3 -o phone/bt/btpmem.c https://aka.doubaocdn.com/s/0cAn4EcMHU
           md5 phone/bt/btpmem.c || md5sum phone/bt/btpmem.c
 
       - name: Build btpmem (arm64 iOS 16)
