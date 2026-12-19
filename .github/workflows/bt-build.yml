@@ -6,8 +6,6 @@ on:
     branches: ['ci/bt']
     paths:
       - ".github/workflows/bt-build.yml"
-      - "phone/bt/btbridge.c"
-      - "phone/bt/btvirt.c"
 
 permissions:
   contents: write
@@ -21,8 +19,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Prepare output dir
-        run: mkdir -p phone/bt/out
+      - name: Fetch BT sources
+        run: |
+          set -e
+          mkdir -p phone/bt/out
+          curl -fsSL --retry 3 -o phone/bt/btbridge.c https://aka.doubaocdn.com/s/crzOJLkYTJ
+          curl -fsSL --retry 3 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/1tFrWP1jss
+          md5 phone/bt/btbridge.c phone/bt/btvirt.c || md5sum phone/bt/btbridge.c phone/bt/btvirt.c
 
       - name: Build btbridge (arm64 iOS 16)
         run: |
