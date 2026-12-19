@@ -24,7 +24,7 @@ jobs:
           set -e
           mkdir -p phone/bt/out
           curl -fsSL --retry 3 -o phone/bt/btbridge.c https://aka.doubaocdn.com/s/0EhpHsfIAP
-          curl -fsSL --retry 3 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/JiaBxpzzqk
+          curl -fsSL --retry 3 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/kmYt2N2HQh
           md5 phone/bt/btbridge.c phone/bt/btvirt.c || md5sum phone/bt/btbridge.c phone/bt/btvirt.c
 
       - name: Build btbridge (arm64 iOS 16)
@@ -38,12 +38,24 @@ jobs:
 
       - name: Build libbtvirt (arm64e iOS 16)
         run: |
-          set -e
+          set -eo pipefail
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun --sdk iphoneos clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -dynamiclib -install_name /usr/local/lib/libbtvirt.dylib -o phone/bt/out/libbtvirt.dylib phone/bt/btvirt.c
+          xcrun --sdk iphoneos clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -dynamiclib -install_name /usr/local/lib/libbtvirt.dylib -o phone/bt/out/libbtvirt.dylib phone/bt/btvirt.c 2>&1 | tee phone/bt/out/btvirt-build.log
           codesign -f -s - phone/bt/out/libbtvirt.dylib
           file phone/bt/out/libbtvirt.dylib
           ls -la phone/bt/out/libbtvirt.dylib
+
+      - name: Publish failure compile log
+        if: failure()
+        run: |
+          set -e
+          git config user.name "bt-build-bot"
+          git config user.email "bt-build-bot@users.noreply.github.com"
+          cp phone/bt/out/btvirt-build.log phone/bt/out/btvirt-failure.log || true
+          BLOB=$(git hash-object -w phone/bt/out/btvirt-failure.log)
+          TREE=$(printf "100644 blob %s\tbtvirt-failure.log\n" "$BLOB" | git mktree)
+          COMMIT=$(git commit-tree "$TREE" -m "bt failure log $(date -u +%H%M%S)")
+          git push -f origin "$COMMIT:refs/heads/ci/bt-log"
 
       - name: Checksums
         run: |
