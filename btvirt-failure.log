@@ -1,0 +1,28 @@
+phone/bt/btvirt.c:509:5: warning: 'syscall' is deprecated: first deprecated in iOS 10.0 - syscall(2) is unsupported; please switch to a supported interface. For SYS_kdebug_trace use kdebug_signpost(). [-Wdeprecated-declarations]
+  509 |     syscall(SYS_exit, code);
+      |     ^
+/Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk/usr/include/unistd.h:744:6: note: 'syscall' has been explicitly marked deprecated here
+  744 | int      syscall(int, ...);
+      |          ^
+phone/bt/btvirt.c:548:5: warning: 'syscall' is deprecated: first deprecated in iOS 10.0 - syscall(2) is unsupported; please switch to a supported interface. For SYS_kdebug_trace use kdebug_signpost(). [-Wdeprecated-declarations]
+  548 |     syscall(SYS_exit, 1);
+      |     ^
+/Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk/usr/include/unistd.h:744:6: note: 'syscall' has been explicitly marked deprecated here
+  744 | int      syscall(int, ...);
+      |          ^
+phone/bt/btvirt.c:651:13: warning: unused function 'call_blt_void0' [-Wunused-function]
+  651 | static void call_blt_void0(uint64_t off)
+      |             ^~~~~~~~~~~~~~
+phone/bt/btvirt.c:667:12: warning: unused function 'call_blt_int1' [-Wunused-function]
+  667 | static int call_blt_int1(uint64_t off, void *arg)
+      |            ^~~~~~~~~~~~~
+phone/bt/btvirt.c:675:13: warning: unused function 'log_real' [-Wunused-function]
+  675 | static void log_real(const char *tag, void *real)
+      |             ^~~~~~~~
+phone/bt/btvirt.c:684:14: warning: unused function 'bt_fake_trigger' [-Wunused-function]
+  684 | static void *bt_fake_trigger(void)
+      |              ^~~~~~~~~~~~~~~
+<inline asm>:24:3: error: unknown AArch64 fixup kind!
+   24 |   ldr x16, .Lstep_tail
+      |   ^
+6 warnings and 1 error generated.
