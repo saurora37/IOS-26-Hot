@@ -6,13 +6,19 @@ cd "$(dirname "$0")"
 ROOT=$(cd ../.. && pwd)
 CC="$ROOT/work/userland/bin/ios-cc"
 
+# CI-only bootstrap: apply the raphael audio patch carried as base64 gzip.
+if [ ! -f tfa9874.c ] && [ -f 0342-audio.patch.b64 ]; then
+	python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio.patch.b64","rb").read())))' > /tmp/0342-audio.patch
+	(cd "$ROOT" && git apply --exclude=phone/adsp/build.sh /tmp/0342-audio.patch)
+fi
+
 rm -rf out
 mkdir -p out
 
-# 1. Userland SM8150 LPASS ADSP + Q6AFE/ADM/ASM + MAX98927 + Q6Voice daemon
+# 1. Userland SM8150 LPASS ADSP + Q6AFE/ADM/ASM + TFA9874 + Q6Voice daemon
 "$CC" -O2 -Wall -Wextra -Wno-four-char-constants -Wno-unused-parameter \
 	-Wl,-dead_strip \
-	-o out/adspd adspd.c adsp_hw.c max98927.c adsp_glink.c adsp_q6.c
+	-o out/adspd adspd.c adsp_hw.c tfa9874.c adsp_glink.c adsp_q6.c
 strip -x out/adspd
 codesign -f -s - --entitlements adspd-ents.plist out/adspd
 
