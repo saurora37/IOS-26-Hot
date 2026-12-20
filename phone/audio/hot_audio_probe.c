@@ -13,6 +13,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <dlfcn.h>
+#include <objc/runtime.h>
+#include <objc/message.h>
 
 #define RATE 48000
 #define CHANNELS 2
@@ -54,6 +57,33 @@ probe_cb(void *user, AudioQueueRef aq, AudioQueueBufferRef buf)
 }
 
 static void
+activate_playback_session(void)
+{
+    (void)dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_NOW | RTLD_GLOBAL);
+    (void)dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_NOW | RTLD_GLOBAL);
+    Class cls = (Class)objc_getClass("AVAudioSession");
+    if (cls == NULL) {
+        fprintf(stderr, "probe: avsession class missing\n");
+        return;
+    }
+    id sess = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("sharedInstance"));
+    if (sess == NULL) {
+        fprintf(stderr, "probe: avsession sharedInstance nil\n");
+        return;
+    }
+    id cat = (id)CFSTR("AVAudioSessionCategoryPlayback");
+    void *err = NULL;
+    BOOL ok_cat = ((BOOL (*)(id, SEL, id, unsigned long, void **))objc_msgSend)(
+        sess, sel_registerName("setCategory:withOptions:error:"), cat, 1UL, &err);
+    void *aerr = NULL;
+    BOOL ok_act = ((BOOL (*)(id, SEL, BOOL, void **))objc_msgSend)(
+        sess, sel_registerName("setActive:error:"), YES, &aerr);
+    fprintf(stderr, "probe: avsession cat=%d err=%ld active=%d err=%ld\n",
+        (int)ok_cat, err != NULL ? (long)(intptr_t)err : 0L,
+        (int)ok_act, aerr != NULL ? (long)(intptr_t)aerr : 0L);
+}
+
+static void
 dump_hal_log(const char *tag)
 {
     int fd = open("/tmp/hotaudio.log", O_RDONLY);
@@ -84,6 +114,7 @@ main(int argc, char **argv)
     setvbuf(stderr, NULL, _IONBF, 0);
     fprintf(stderr, "probe: start delay=%us beep=%ums\n", delay, ms);
     if (delay > 0) sleep(delay);
+    activate_playback_session();
     fprintf(stderr, "probe: creating AudioQueue\n");
 
     AudioStreamBasicDescription fmt;

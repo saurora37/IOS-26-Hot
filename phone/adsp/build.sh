@@ -37,7 +37,7 @@ codesign -f -s - --entitlements adspd-ents.plist out/hot-audiotest
 
 # 3. Tiny C AudioQueue probe for HAL -> shm verification
 "$CC" -O2 -Wall -Wextra -Wno-unused-parameter \
-	-framework AudioToolbox -framework CoreFoundation \
+	-framework AudioToolbox -framework CoreFoundation -lobjc \
 	-Wl,-dead_strip \
 	-o out/hot_audio_probe ../audio/hot_audio_probe.c
 strip -x out/hot_audio_probe
