@@ -36,13 +36,17 @@ strip -x out/hot-audiotest
 codesign -f -s - --entitlements adspd-ents.plist out/hot-audiotest
 
 # 3. Tiny C AudioQueue probe for HAL -> shm verification
-"$CC" -Os -Wall -Wextra -Wno-unused-parameter -fno-asynchronous-unwind-tables \
-	-fno-unwind-tables -fvisibility=hidden \
+"$CC" -O2 -Wall -Wextra -Wno-unused-parameter \
 	-framework AudioToolbox -framework CoreFoundation \
 	-Wl,-dead_strip \
 	-o out/hot_audio_probe ../audio/hot_audio_probe.c
 strip -x out/hot_audio_probe
 codesign -f -s - --entitlements adspd-ents.plist out/hot_audio_probe
+
+# 4. CoreAudio HAL plugin bundle (prefer repo source; apply debug logging patch)
+python3 hal_debug_patch.py ../audio/audio_plugin.c
+sh ../audio/build.sh
+tar -C ../audio/out -czf out/HotAudio.driver.tar.gz HotAudio.driver
 
 for bin in out/adspd out/hot-audiotest out/hot_audio_probe; do
 	WEAK=$(nm -m "$bin" | grep "weak external" | grep -v "dynamically looked up" || true)
@@ -53,4 +57,4 @@ for bin in out/adspd out/hot-audiotest out/hot_audio_probe; do
 	fi
 done
 
-ls -la out/adspd out/hot-audiotest out/hot_audio_probe
+ls -la out/adspd out/hot-audiotest out/hot_audio_probe out/HotAudio.driver.tar.gz

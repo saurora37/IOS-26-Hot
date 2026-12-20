@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
 
 #define RATE 48000
 #define CHANNELS 2
@@ -49,6 +51,25 @@ probe_cb(void *user, AudioQueueRef aq, AudioQueueBufferRef buf)
     }
     buf->mAudioDataByteSize = cap * FRAME_BYTES;
     (void)AudioQueueEnqueueBuffer(aq, buf, 0, NULL);
+}
+
+static void
+dump_hal_log(const char *tag)
+{
+    int fd = open("/tmp/hotaudio.log", O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "probe: hal log %s: open failed errno=%d\n", tag, errno);
+        return;
+    }
+    char buf[2048];
+    ssize_t n;
+    fprintf(stderr, "probe: ---- hal log %s ----\n", tag);
+    while ((n = read(fd, buf, sizeof(buf) - 1)) > 0) {
+        buf[n] = 0;
+        fprintf(stderr, "%s", buf);
+    }
+    close(fd);
+    fprintf(stderr, "probe: ---- end hal log %s ----\n", tag);
 }
 
 int
@@ -105,6 +126,8 @@ main(int argc, char **argv)
     fprintf(stderr, "probe: AudioQueueStart st=%d\n", (int)st);
     if (st != noErr) {
         fprintf(stderr, "probe: FAIL start -> AudioServicesPlaySystemSound(1007)\n");
+        usleep(200000);
+        dump_hal_log("after-fail");
         AudioQueueDispose(aq, true);
         AudioServicesPlaySystemSound(1007);
         usleep(900000);
@@ -114,6 +137,7 @@ main(int argc, char **argv)
     while (CFAbsoluteTimeGetCurrent() < deadline) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
     }
+    dump_hal_log("after-run");
     AudioQueueStop(aq, true);
     AudioQueueDispose(aq, true);
     fprintf(stderr, "probe: done frames=%llu/%llu\n",
