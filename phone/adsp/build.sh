@@ -12,13 +12,19 @@ if [ ! -f tfa9874.c ] && [ -f 0342-audio.patch.b64 ]; then
 	(cd "$ROOT" && git apply --exclude=phone/adsp/build.sh /tmp/0342-audio.patch)
 fi
 
+# CI-only follow-up: gzip firmware loading + auto boot verification chime.
+if [ -f 0342-audio-gz.patch.b64 ] && ! grep -q 'gzopen' adsp_hw.c; then
+	python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-gz.patch.b64","rb").read())))' > /tmp/0342-audio-gz.patch
+	(cd "$ROOT" && git apply /tmp/0342-audio-gz.patch)
+fi
+
 rm -rf out
 mkdir -p out
 
 # 1. Userland SM8150 LPASS ADSP + Q6AFE/ADM/ASM + TFA9874 + Q6Voice daemon
 "$CC" -O2 -Wall -Wextra -Wno-four-char-constants -Wno-unused-parameter \
 	-Wl,-dead_strip \
-	-o out/adspd adspd.c adsp_hw.c tfa9874.c adsp_glink.c adsp_q6.c
+	-o out/adspd adspd.c adsp_hw.c tfa9874.c adsp_glink.c adsp_q6.c -lz
 strip -x out/adspd
 codesign -f -s - --entitlements adspd-ents.plist out/adspd
 
