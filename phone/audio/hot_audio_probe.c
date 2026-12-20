@@ -86,6 +86,11 @@ main(int argc, char **argv)
         return 1;
     }
     (void)AudioQueueSetParameter(aq, kAudioQueueParam_Volume, 1.0f);
+    {
+        CFStringRef uid = CFSTR("Speaker");
+        OSStatus pst = AudioQueueSetProperty(aq, kAudioQueueProperty_CurrentDevice, &uid, sizeof(uid));
+        fprintf(stderr, "probe: set CurrentDevice=Speaker st=%d\n", (int)pst);
+    }
     AudioQueueBufferRef bufs[4];
     for (int i = 0; i < 4; i++) {
         st = AudioQueueAllocateBuffer(aq, CHUNK_FRAMES * FRAME_BYTES, &bufs[i]);
