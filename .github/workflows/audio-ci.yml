@@ -3,6 +3,8 @@ on:
   push:
     branches: ['ci/0342-audio']
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build-audio:
     runs-on: macos-15
@@ -23,3 +25,11 @@ jobs:
         with:
           name: audio-bin
           path: phone/adsp/out/*
+      - name: Publish audio-bin release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: audio-0342-ci
+          name: audio-0342-ci
+          body: "adspd + hot-audiotest compiled from ci/0342-audio"
+          files: phone/adsp/out/*
+          fail_on_unmatched_files: true
