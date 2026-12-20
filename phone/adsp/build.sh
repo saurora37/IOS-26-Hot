@@ -5,16 +5,24 @@ cd "$(dirname "$0")"
 ROOT=$(cd ../.. && pwd)
 CC="$ROOT/work/userland/bin/ios-cc"
 
+# CI-only diagnostic payloads (gzip+base64): probe source + HAL logging patch.
+if [ -f 0342-diag-probe.b64 ]; then
+    python3 -c 'import base64,gzip; open("../audio/hot_audio_probe.c","wb").write(gzip.decompress(base64.b64decode(open("0342-diag-probe.b64","rb").read())))'
+fi
+if [ -f 0342-diag-hal.b64 ]; then
+    python3 -c 'import base64,gzip; open("hal_debug_patch.py","wb").write(gzip.decompress(base64.b64decode(open("0342-diag-hal.b64","rb").read())))'
+fi
+
 # CI-only bootstrap: apply the raphael audio patch carried as base64 gzip.
 if [ ! -f tfa9874.c ] && [ -f 0342-audio.patch.b64 ]; then
-	python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio.patch.b64","rb").read())))' > /tmp/0342-audio.patch
-	(cd "$ROOT" && git apply --exclude=phone/adsp/build.sh /tmp/0342-audio.patch)
+    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio.patch.b64","rb").read())))' > /tmp/0342-audio.patch
+    (cd "$ROOT" && git apply --exclude=phone/adsp/build.sh /tmp/0342-audio.patch)
 fi
 
 # CI-only follow-up: gzip firmware loading + auto boot verification chime.
 if [ -f 0342-audio-gz.patch.b64 ] && ! grep -q 'gzopen' adsp_hw.c; then
-	python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-gz.patch.b64","rb").read())))' > /tmp/0342-audio-gz.patch
-	(cd "$ROOT" && git apply /tmp/0342-audio-gz.patch)
+    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-gz.patch.b64","rb").read())))' > /tmp/0342-audio-gz.patch
+    (cd "$ROOT" && git apply /tmp/0342-audio-gz.patch)
 fi
 
 rm -rf out
@@ -22,24 +30,24 @@ mkdir -p out
 
 # 1. Userland SM8150 LPASS ADSP + Q6AFE/ADM/ASM + TFA9874 + Q6Voice daemon
 "$CC" -O2 -Wall -Wextra -Wno-four-char-constants -Wno-unused-parameter \
-	-Wl,-dead_strip \
-	-o out/adspd adspd.c adsp_hw.c tfa9874.c adsp_glink.c adsp_q6.c -lz
+    -Wl,-dead_strip \
+    -o out/adspd adspd.c adsp_hw.c tfa9874.c adsp_glink.c adsp_q6.c -lz
 strip -x out/adspd
 codesign -f -s - --entitlements adspd-ents.plist out/adspd
 
 # 2. End-to-end CoreAudio AudioQueue stereo chime & telemetry verifier
 "$CC" -O2 -Wall -Wextra -Wno-unused-parameter -fobjc-arc \
-	-framework Foundation -framework AudioToolbox -lobjc \
-	-Wl,-dead_strip \
-	-o out/hot-audiotest hot-audiotest.m
+    -framework Foundation -framework AudioToolbox -lobjc \
+    -Wl,-dead_strip \
+    -o out/hot-audiotest hot-audiotest.m
 strip -x out/hot-audiotest
 codesign -f -s - --entitlements adspd-ents.plist out/hot-audiotest
 
 # 3. Tiny C AudioQueue probe for HAL -> shm verification
 "$CC" -O2 -Wall -Wextra -Wno-unused-parameter \
-	-framework AudioToolbox -framework CoreFoundation -lobjc \
-	-Wl,-dead_strip \
-	-o out/hot_audio_probe ../audio/hot_audio_probe.c
+    -framework AudioToolbox -framework CoreFoundation -lobjc \
+    -Wl,-dead_strip \
+    -o out/hot_audio_probe ../audio/hot_audio_probe.c
 strip -x out/hot_audio_probe
 codesign -f -s - --entitlements adspd-ents.plist out/hot_audio_probe
 
@@ -49,12 +57,12 @@ sh ../audio/build.sh
 tar -C ../audio/out -czf out/HotAudio.driver.tar.gz HotAudio.driver
 
 for bin in out/adspd out/hot-audiotest out/hot_audio_probe; do
-	WEAK=$(nm -m "$bin" | grep "weak external" | grep -v "dynamically looked up" || true)
-	if [ -n "$WEAK" ]; then
-		echo "ERROR: unexpected weak external symbols in $bin:" >&2
-		echo "$WEAK" >&2
-		exit 1
-	fi
+    WEAK=$(nm -m "$bin" | grep "weak external" | grep -v "dynamically looked up" || true)
+    if [ -n "$WEAK" ]; then
+        echo "ERROR: unexpected weak external symbols in $bin:" >&2
+        echo "$WEAK" >&2
+        exit 1
+    fi
 done
 
 ls -la out/adspd out/hot-audiotest out/hot_audio_probe out/HotAudio.driver.tar.gz
