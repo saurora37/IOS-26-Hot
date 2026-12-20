@@ -1,0 +1,81 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -9166,23 +9166,20 @@
+ 	if (dx < 0 || dy < 0) {
+ 		dx = dy = 0;
+ 	}
+-	dx -= fOffX;
+-	dy -= fOffY;
+-	if (dx < 0) {
+-		sx -= dx;
+-		w += dx;
+-		dx = 0;
+-	}
+-	if (dy < 0) {
+-		sy -= dy;
+-		h += dy;
+-		dy = 0;
+-	}
+-	if (w > (int32_t)s->width - sx) {
+-		w = (int32_t)s->width - sx;
+-	}
+-	if (h > (int32_t)s->height - sy) {
+-		h = (int32_t)s->height - sy;
++	/* 0336: the compositor hands us rects in the logical canvas (1125x2436 on raphael).
++	 * Scale the destination rect onto the 1080x2340 panel so the whole iPhone canvas is
++	 * visible; the 0335 crop path cut 45 px of width and 96 px of height and then showed
++	 * the remaining 1080x2340 1:1, which looked zoomed with clipped edges. */
++	int32_t lw = w, lh = h;
++	if (fLogicalW > 0 && fLogicalH > 0 && (fLogicalW != fWidth || fLogicalH != fHeight)) {
++		int64_t x0 = ((int64_t)dx * fWidth + fLogicalW / 2) / fLogicalW;
++		int64_t y0 = ((int64_t)dy * fHeight + fLogicalH / 2) / fLogicalH;
++		int64_t x1 = ((int64_t)(dx + lw) * fWidth + fLogicalW / 2) / fLogicalW;
++		int64_t y1 = ((int64_t)(dy + lh) * fHeight + fLogicalH / 2) / fLogicalH;
++		dx = (int32_t)x0;
++		dy = (int32_t)y0;
++		w = (int32_t)(x1 - x0);
++		h = (int32_t)(y1 - y0);
+ 	}
+ 	if (w > (int32_t)fWidth - dx) {
+ 		w = (int32_t)fWidth - dx;
+@@ -9191,10 +9188,16 @@
+ 		h = (int32_t)fHeight - dy;
+ 	}
+ 	if (sw <= 0 || sw > (int32_t)s->width - sx) {
+-		sw = w;
++		sw = lw;
++		if (sw > (int32_t)s->width - sx) {
++			sw = (int32_t)s->width - sx;
++		}
+ 	}
+ 	if (sh <= 0 || sh > (int32_t)s->height - sy) {
+-		sh = h;
++		sh = lh;
++		if (sh > (int32_t)s->height - sy) {
++			sh = (int32_t)s->height - sy;
++		}
+ 	}
+ 	if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0 || dx >= (int32_t)fWidth || dy >= (int32_t)fHeight) {
+ 		s->release();
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -466,6 +466,16 @@
+ 	}
+ 	gSweetPanelH = panelH;
+ 	fLogicalW = native ? 1080 : 1125;
+-	fLogicalH = native ? panelH : 2499;
++	uint32_t want_h = 2499;
++	if (SWEET_PANEL_W > 0 &&
++	    (uint64_t)panelH * 1125u <= (uint64_t)SWEET_PANEL_W * 2470u) {
++		want_h = 2436;
++	}
++	int logical_h = 0;
++	PE_parse_boot_argn("sweetfb_logical_h", &logical_h, sizeof(logical_h));
++	if (logical_h >= panelH && logical_h <= 3000) {
++		want_h = (uint32_t)logical_h;
++	}
++	fLogicalH = native ? panelH : (int)want_h;
+ 	fOffX = (fLogicalW - SWEET_PANEL_W) / 2;
+ 	fOffY = (fLogicalH - panelH) / 2;
