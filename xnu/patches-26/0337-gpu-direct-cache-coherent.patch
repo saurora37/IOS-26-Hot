@@ -1,0 +1,45 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index dd90e72..c39be3e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -42,6 +42,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+ /* bsd/dev/sweet_gpu.c: the Adreno 640's 2D engine scales each frame onto the panel (boot-arg sweetgpu=1). */
+ extern "C" {
++void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ bool sweet_gpu_ready(void);
+ int sweet_gpu_surface_slot(uint64_t key);
+ int sweet_gpu_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size);
+@@ -8900,6 +8901,10 @@ AppleCLCD::refreshBrightness(void)
+ static uint32_t sweet_fb_gpu_why_logged;
+ static uint64_t sweet_fb_gpu_fallback_count;
+ static const char *sweet_fb_last_fallback = "none";
++/* 0337: the CPU mapping of fPixels is cacheable. bzero/copyRow leave dirty lines there; if the GPU
++ * then writes the panel through its non-cacheable SMMU mapping, those lines evict later and overwrite
++ * the GPU's pixels (the direct-mode corruption staging hid). Clean+invalidate once before GPU owns it. */
++static bool sweet_fb_direct_cpu_dirty = true;
+ 
+ /* Why presentGPU fell back to the CPU copy, logged once per reason. */
+ static bool
+@@ -9159,6 +9164,13 @@ AppleCLCD::presentGPU(const uint8_t *rec)
+ 		IOLog("SWEET FB: GPU present stage=%d stride %u (arg %u, nobzero %d)\n", (int)stage,
+ 		    stage ? gpu_stride : fRowBytes, sweet_fb_gpustride, sweet_fb_nobzero);
+ 	}
++	if (!stage && sweet_fb_direct_cpu_dirty) {
++		unsigned bytes = (unsigned)((uint64_t)fRowBytes * fHeight);
++		flush_dcache64((addr64_t)(uintptr_t)fPixels, bytes, 0);
++		sweet_fb_direct_cpu_dirty = false;
++		IOLog("SWEET FB: direct GPU panel flush+inval %u bytes at 0x%llx\n", bytes,
++		    (unsigned long long)(uintptr_t)fPixels);
++	}
+ 	static int always_clean = -1;
+ 	if (always_clean < 0) {
+ 		uint32_t v = 1;
+@@ -9387,6 +9399,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 	if (sweet_gpu_stage_enabled()) {
+ 		sweet_gpu_stage_cancel();
+ 	}
++	sweet_fb_direct_cpu_dirty = true;
+ 	if (sweet_display_fit_w) {
+ 		sweet_display_fit_w = 0;        /* touch back to the crop mapping */
+ 		sweet_display_fit_x = sweet_display_fit_y = sweet_display_fit_h = 0;
