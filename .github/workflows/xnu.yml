@@ -140,7 +140,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ -f dxb/build.log ]; then tail -c 400000 dxb/build.log > build-fail.log; else echo "no build.log" > build-fail.log; fi
-          gh release create "log-${GITHUB_RUN_NUMBER}" build-fail.log \
+          if [ -f dxb/build.log ]; then
+            python3 - <<'PYERR'
+          import re
+          s=open('dxb/build.log','rb').read().decode('utf-8','replace')
+          s=re.sub(r'\x1b\[[0-9;]*m','',s)
+          lines=s.splitlines()
+          keep=[]
+          for i,l in enumerate(lines):
+              if re.search(r'error:|fatal error:|undefined symbol|\bld: |Assertion|assertion failed|No such file', l) and 'error-limit' not in l and '-W' not in l:
+                  keep.extend(lines[max(0,i-2):min(len(lines),i+6)])
+                  keep.append('-----')
+          open('build-errors.log','w').write('\n'.join(keep[-1200:]))
+          PYERR
+            gzip -c dxb/build.log > build.log.gz || true
+          fi
+          gh release create "log-${GITHUB_RUN_NUMBER}" build-fail.log build-errors.log build.log.gz \
             --repo "${GITHUB_REPOSITORY}" \
             --title "build log ${GITHUB_RUN_NUMBER}" \
             --notes "failure diagnostics ${GITHUB_SHA}" || true
