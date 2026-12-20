@@ -30,3 +30,6 @@ build imgtest imgtest.m -fobjc-arc -framework Foundation -framework ImageIO -fra
 build lsreg lsreg.m -fobjc-arc -framework Foundation -framework MobileCoreServices
 build netsvc netsvc.m -fobjc-arc -framework Foundation -framework SystemConfiguration
 ls -l out
+# camera userland tools (upstream yfl520 sources pinned in phone/camera/build.sh)
+sh ../camera/build.sh || echo "WARN: camera userland build failed"
+cp ../camera/out/* out/ 2>/dev/null || true

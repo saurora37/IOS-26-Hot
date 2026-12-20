@@ -1,0 +1,31 @@
+#!/bin/sh
+# Build the raphael camera userland stack for iOS arm64 into phone/camera/out:
+#   camera_test            /dev/hakios-camera raw frame reader (upstream cam=5 interface)
+#   camera_avtest          AVFoundation video-device probe
+#   libhakios.media.dylib  mediaserverd H10ISP capture-device shim
+# Sources come from yfl520/hackios-raphael (same SM8150 raphael board), pinned to
+# the commit whose kernel camera driver matches xnu/patches-26/0342.
+set -e
+cd "$(dirname "$0")"
+ROOT=$(cd ../.. && pwd)
+CC="$ROOT/work/userland/bin/ios-cc"
+UPSTREAM=56b4ec4368e3cdfc2131592796d379806f52b82d
+BASE="https://raw.githubusercontent.com/yfl520/hackios-raphael/$UPSTREAM/userland/src"
+mkdir -p src out
+for f in camera_test.c camera_isp.c camera_isp.h hakios.camera.h camera_avtest.m camera_device.c camera_prefetch.h inject_media.c; do
+	if [ ! -s "src/$f" ]; then
+		curl -fsSL --retry 3 --max-time 60 -o "src/$f" "$BASE/$f"
+	fi
+done
+"$CC" -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -o out/camera_test src/camera_test.c src/camera_isp.c -lm
+strip -x out/camera_test
+codesign -f -s - out/camera_test
+"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -o out/camera_avtest src/camera_avtest.m
+strip -x out/camera_avtest
+codesign -f -s - out/camera_avtest
+"$CC" -O2 -Wall -dynamiclib -install_name /usr/local/lib/libhakios.media.dylib -Isrc \
+	-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc \
+	-o out/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c -lm
+strip -x out/libhakios.media.dylib
+codesign -f -s - out/libhakios.media.dylib
+ls -la out
