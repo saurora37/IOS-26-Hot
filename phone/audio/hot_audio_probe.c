@@ -115,6 +115,8 @@ main(int argc, char **argv)
     fprintf(stderr, "probe: start delay=%us beep=%ums\n", delay, ms);
     if (delay > 0) sleep(delay);
     activate_playback_session();
+    fprintf(stderr, "probe: waiting 2s for HAL load\n");
+    usleep(2000000);
     fprintf(stderr, "probe: creating AudioQueue\n");
 
     AudioStreamBasicDescription fmt;
@@ -143,6 +145,7 @@ main(int argc, char **argv)
         OSStatus pst = AudioQueueSetProperty(aq, kAudioQueueProperty_CurrentDevice, &uid, sizeof(uid));
         fprintf(stderr, "probe: set CurrentDevice=Speaker st=%d\n", (int)pst);
     }
+    usleep(1500000);
     AudioQueueBufferRef bufs[4];
     for (int i = 0; i < 4; i++) {
         st = AudioQueueAllocateBuffer(aq, CHUNK_FRAMES * FRAME_BYTES, &bufs[i]);
@@ -157,7 +160,7 @@ main(int argc, char **argv)
     fprintf(stderr, "probe: AudioQueueStart st=%d\n", (int)st);
     if (st != noErr) {
         fprintf(stderr, "probe: FAIL start -> AudioServicesPlaySystemSound(1007)\n");
-        usleep(200000);
+        usleep(800000);
         dump_hal_log("after-fail");
         AudioQueueDispose(aq, true);
         AudioServicesPlaySystemSound(1007);
