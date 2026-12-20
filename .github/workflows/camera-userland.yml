@@ -1,0 +1,50 @@
+name: camera-userland
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master, 'ci/*']
+    paths:
+      - "phone/camera/**"
+      - ".github/workflows/camera-userland.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: camera-userland-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build camera userland
+        run: |
+          chmod +x work/userland/bin/ios-cc phone/camera/build.sh
+          if ! sh phone/camera/build.sh > camera-build.log 2>&1; then
+            cat camera-build.log
+            GH_TOKEN="${{ secrets.GITHUB_TOKEN }}" gh release create "camera-log-${GITHUB_RUN_NUMBER}" camera-build.log \
+              --title "camera-log-${GITHUB_RUN_NUMBER}" --notes "camera userland build failed log" || true
+            exit 1
+          fi
+          cat camera-build.log
+          ls -lh phone/camera/out
+      - name: Publish camera userland release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd phone/camera/out
+          tar czf ../camera-userland.tar.gz .
+          cd ..
+          gh release create "camera-userland-${GITHUB_RUN_NUMBER}" out/* camera-userland.tar.gz \
+            --title "camera-userland-${GITHUB_RUN_NUMBER}" \
+            --notes "raphael camera userland: camera_test, camera_avtest, libhakios.media.dylib (upstream 56b4ec43)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camera-userland
+          path: |
+            phone/camera/out/*
+            phone/camera/camera-userland.tar.gz
