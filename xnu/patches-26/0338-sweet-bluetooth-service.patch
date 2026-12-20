@@ -1,0 +1,73 @@
+diff --git a/iokit/Kernel/arm/SweetBluetooth.cpp b/iokit/Kernel/arm/SweetBluetooth.cpp
+new file mode 100644
+index 0000000..5964316
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetBluetooth.cpp
+@@ -0,0 +1,39 @@
++/*
++ * Built-in Bluetooth address service for SWEET.
++ *
++ * Settings > General > About asks IOKit for
++ * IOServiceMatching("bluetooth") and then reads "local-mac-address" from
++ * IODeviceTree. The raphael device tree has no bluetooth node, so
++ * bluetoothd runs normally while About shows "Not Available".
++ * Publish a minimal IOService class literally named "bluetooth" carrying
++ * the same 6-byte address as /chosen/mac-address-bluetooth0.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++
++class bluetooth : public IOService {
++	OSDeclareDefaultStructors(bluetooth);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(bluetooth, IOService);
++
++bool
++bluetooth::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	unsigned char mac[6] = { 0x02, 0x50, 0x49, 0x58, 0x45, 0x4d };
++	setProperty("local-mac-address", mac, (unsigned int)sizeof(mac));
++	registerService();
++	IOLog("SWEET BT: bluetooth IOKit service registered, local-mac-address %02x:%02x:%02x:%02x:%02x:%02x\n",
++	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
++	return true;
++}
++#endif /* SWEET */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 45c002c..063bdb2 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -97,6 +97,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AppleMobileFileIntegrity;"
+     "   },"
++    "   {"
++    "     'IOClass'         = bluetooth;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = bluetooth;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 308c159..f5972e3 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -18,6 +18,7 @@ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitc
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetAccelerator.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetAMFI.cpp                                   optional iokitcpp
++iokit/Kernel/arm/SweetBluetooth.cpp                              optional iokitcpp
+ iokit/Kernel/arm/RedwoodWLAN.cpp                                 optional iokitcpp
+ iokit/Kernel/arm/MiniIONetworkStack.cpp                          optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
