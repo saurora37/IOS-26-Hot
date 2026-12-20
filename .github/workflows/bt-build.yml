@@ -23,9 +23,9 @@ jobs:
         run: |
           set -e
           mkdir -p phone/bt/out
-          # run165: btbridge run162 source + btvirt with WCN3990 debug/noise frame filter
+          # run166: btbridge run162 source + btvirt filtering WCN3990 mis-framed debug H4 packets
           curl -fsSL --retry 3 -o phone/bt/btbridge.c https://aka.doubaocdn.com/s/GMB7wyh5ka
-          curl -fsSL --retry 3 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/v93ma1Ceth
+          curl -fsSL --retry 3 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/ZbqzVwrmVh
           md5 phone/bt/btbridge.c phone/bt/btvirt.c || md5sum phone/bt/btbridge.c phone/bt/btvirt.c
 
       - name: Build btbridge (arm64 iOS 16)
