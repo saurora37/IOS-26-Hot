@@ -23,9 +23,9 @@ jobs:
         run: |
           set -e
           mkdir -p phone/bt/out
-          # run166: btbridge run162 source + btvirt filtering WCN3990 mis-framed debug H4 packets
+          # run167: btvirt raise generic VSC CC padding to 8 bytes (0xfe2c subop 0x02 needs >=5)
           curl -fsSL --retry 8 --retry-all-errors --retry-delay 3 --connect-timeout 20 -o phone/bt/btbridge.c https://aka.doubaocdn.com/s/GMB7wyh5ka
-          curl -fsSL --retry 8 --retry-all-errors --retry-delay 3 --connect-timeout 20 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/ZbqzVwrmVh
+          curl -fsSL --retry 8 --retry-all-errors --retry-delay 3 --connect-timeout 20 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/EHnma1Kh0G
           md5 phone/bt/btbridge.c phone/bt/btvirt.c || md5sum phone/bt/btbridge.c phone/bt/btvirt.c
 
       - name: Build btbridge (arm64 iOS 16)
