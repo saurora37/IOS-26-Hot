@@ -23,9 +23,9 @@ jobs:
         run: |
           set -e
           mkdir -p phone/bt/out
-          # run172: patch NVM tag17 IBS bit7 off + tag27 deep-sleep off, matching upstream raphael_bt_ibs=0
+          # run173: btvirt echoes first two vendor-command params in padded CC (0xfe29/0xfe37/0xfe3b/fce2 expected-event s0/s1)
           curl -fsSL --retry 8 --retry-all-errors --retry-delay 3 --connect-timeout 20 -o phone/bt/btbridge.c https://aka.doubaocdn.com/s/EXIiCb0jzV
-          curl -fsSL --retry 8 --retry-all-errors --retry-delay 3 --connect-timeout 20 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/zkPRJl8PGo
+          curl -fsSL --retry 8 --retry-all-errors --retry-delay 3 --connect-timeout 20 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/FrW0LQv5Sw
           md5 phone/bt/btbridge.c phone/bt/btvirt.c || md5sum phone/bt/btbridge.c phone/bt/btvirt.c
 
       - name: Build btbridge (arm64 iOS 16)
