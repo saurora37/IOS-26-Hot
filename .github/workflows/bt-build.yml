@@ -23,7 +23,7 @@ jobs:
         run: |
           set -e
           mkdir -p phone/bt/out
-          # run171: btbridge handles WCN3990 IBS SLEEP_IND (ack 0xff, host state ASLEEP)
+          # run171 retry: btbridge handles WCN3990 IBS SLEEP_IND (ack 0xff, host state ASLEEP)
           curl -fsSL --retry 8 --retry-all-errors --retry-delay 3 --connect-timeout 20 -o phone/bt/btbridge.c https://aka.doubaocdn.com/s/nV7o5zxCGc
           curl -fsSL --retry 8 --retry-all-errors --retry-delay 3 --connect-timeout 20 -o phone/bt/btvirt.c https://aka.doubaocdn.com/s/zkPRJl8PGo
           md5 phone/bt/btbridge.c phone/bt/btvirt.c || md5sum phone/bt/btbridge.c phone/bt/btvirt.c
