@@ -98,9 +98,14 @@ jobs:
 
       - name: Deps
         run: |
-          for pkg in jq gum bash cmake ninja; do
-            command -v "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          for pkg in jq bash cmake ninja; do
+            command -v "$pkg" >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install "$pkg"
           done
+          # gum is never needed in non-interactive CI; avoid slow/failing brew fetch
+          if ! command -v gum >/dev/null 2>&1; then
+            printf '#!/bin/sh\nexit 0\n' | sudo tee "$(brew --prefix)/bin/gum" >/dev/null
+            sudo chmod +x "$(brew --prefix)/bin/gum"
+          fi
           if ! command -v xcodes >/dev/null 2>&1; then
             printf '#!/bin/sh\nexit 0\n' | sudo tee "$(brew --prefix)/bin/xcodes" >/dev/null
             sudo chmod +x "$(brew --prefix)/bin/xcodes"
