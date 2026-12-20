@@ -1,0 +1,25 @@
+name: audio-ci
+on:
+  push:
+    branches: ['ci/0342-audio']
+  workflow_dispatch:
+jobs:
+  build-audio:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+          [ -n "$XC" ] || XC=/Applications/Xcode.app
+          sudo xcode-select -s "$XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          chmod +x work/userland/bin/ios-cc phone/adsp/build.sh
+      - name: Build adspd and hot-audiotest
+        run: sh phone/adsp/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio-bin
+          path: phone/adsp/out/*
