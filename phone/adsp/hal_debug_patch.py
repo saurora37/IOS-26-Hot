@@ -61,5 +61,75 @@ if 'speaker write_mix' not in s:
 \t\tshm_write_speaker(buffer, frames);"""
     assert old in s, 'do_io anchor missing'
     s = s.replace(old, new, 1)
+
+if 'gsz obj=' not in s:
+    old = """static OSStatus
+get_property_data_size(AudioServerPlugInDriverRef drv, AudioObjectID object, pid_t client,
+    const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier, UInt32 *size)
+{
+\tif (address == NULL || size == NULL || !has_property(drv, object, client, address)) {"""
+    new = """static OSStatus
+get_property_data_size(AudioServerPlugInDriverRef drv, AudioObjectID object, pid_t client,
+    const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier, UInt32 *size)
+{
+\tstatic unsigned gsz_calls;
+\tif (address != NULL && gsz_calls++ < 200) {
+\t\tsay("hot: audio: gsz obj=%u sel=%08x sc=%08x has=%d\\n", (unsigned)object,
+\t\t    (unsigned)address->mSelector, (unsigned)address->mScope,
+\t\t    (int)has_property(drv, object, client, address));
+\t}
+\tif (address == NULL || size == NULL || !has_property(drv, object, client, address)) {"""
+    assert old in s, 'gsz anchor missing'
+    s = s.replace(old, new, 1)
+if 'get obj=' not in s:
+    old = """static OSStatus
+get_property_data(AudioServerPlugInDriverRef drv, AudioObjectID object, pid_t client,
+    const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier,
+    UInt32 room, UInt32 *size, void *data)
+{
+\tstruct value v;
+
+\tif (address == NULL || size == NULL || data == NULL || !has_property(drv, object, client, address)) {"""
+    new = """static OSStatus
+get_property_data(AudioServerPlugInDriverRef drv, AudioObjectID object, pid_t client,
+    const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier,
+    UInt32 room, UInt32 *size, void *data)
+{
+\tstruct value v;
+\tstatic unsigned get_calls;
+
+\tif (address != NULL && get_calls++ < 200) {
+\t\tsay("hot: audio: get obj=%u sel=%08x sc=%08x room=%u has=%d\\n", (unsigned)object,
+\t\t    (unsigned)address->mSelector, (unsigned)address->mScope, (unsigned)room,
+\t\t    (int)has_property(drv, object, client, address));
+\t}
+\tif (address == NULL || size == NULL || data == NULL || !has_property(drv, object, client, address)) {"""
+    assert old in s, 'get anchor missing'
+    s = s.replace(old, new, 1)
+if 'set obj=' not in s:
+    old = """static OSStatus
+set_property_data(AudioServerPlugInDriverRef drv, AudioObjectID object, pid_t client,
+    const AudioObjectPropertyAddress *address, __unused UInt32 qualifier_size, __unused const void *qualifier,
+    UInt32 size, const void *data)
+{
+\tBoolean settable = false;
+
+\tif (address == NULL || data == NULL || is_property_settable(drv, object, client, address, &settable) != 0) {"""
+    new = """static OSStatus
+set_property_data(AudioServerPlugInDriverRef drv, AudioObjectID object, pid_t client,
+    const AudioObjectPropertyAddress *address, __unused UInt32 qualifier_size, __unused const void *qualifier,
+    UInt32 size, const void *data)
+{
+\tBoolean settable = false;
+\tstatic unsigned set_calls;
+
+\tif (address != NULL && set_calls++ < 200) {
+\t\tsay("hot: audio: set obj=%u sel=%08x sc=%08x size=%u\\n", (unsigned)object,
+\t\t    (unsigned)address->mSelector, (unsigned)address->mScope, (unsigned)size);
+\t}
+\tif (address == NULL || data == NULL || is_property_settable(drv, object, client, address, &settable) != 0) {"""
+    assert old in s, 'set anchor missing'
+    s = s.replace(old, new, 1)
+
 open(p, 'w', encoding='utf-8').write(s)
 print('hal_debug_patch: patched', p)
