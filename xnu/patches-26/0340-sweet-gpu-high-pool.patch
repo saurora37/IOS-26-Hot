@@ -1,0 +1,187 @@
+--- a/iokit/Kernel/arm/SweetAccelerator.cpp
++++ b/iokit/Kernel/arm/SweetAccelerator.cpp
+@@ -115,6 +115,87 @@
+ 
+ OSDefineMetaClassAndStructors(SweetAccelerator, IOAcceleratorES);
+ 
++/* Optional high-RAM fallback for the v2 pool: when the ~1 GB unmanaged low-RAM pool runs out,
++ * backboardd/SpringBoard can take BOs from XNU-managed pages (pageable descriptors, WC aliases only).
++ * Off unless sweetgpuhigh=<MB> is on the boot command line. */
++static IOLock *gHighPoolLock;
++static uint64_t gHighPoolCap, gHighPoolUsed;
++static bool gHighPoolLogged;
++
++static void
++sweet_gpu_high_init(void)
++{
++	if (gHighPoolLock == NULL) {
++		gHighPoolLock = IOLockAlloc();
++	}
++	if (gHighPoolLock != NULL && gHighPoolCap == 0) {
++		uint32_t mb = 0;
++		if (PE_parse_boot_argn("sweetgpuhigh", &mb, sizeof(mb)) && mb != 0) {
++			gHighPoolCap = (uint64_t)mb << 20;
++			IOLog("SWEET MTL: high GPU pool fallback %u MB enabled\n", mb);
++		}
++	}
++}
++
++static bool
++sweet_gpu_high_reserve(uint64_t bytes)
++{
++	if (gHighPoolLock == NULL || gHighPoolCap < bytes) {
++		return false;
++	}
++	IOLockLock(gHighPoolLock);
++	bool ok = gHighPoolUsed <= gHighPoolCap - bytes;
++	if (ok) {
++		gHighPoolUsed += bytes;
++	}
++	IOLockUnlock(gHighPoolLock);
++	return ok;
++}
++
++static void
++sweet_gpu_high_unreserve(uint64_t bytes)
++{
++	if (gHighPoolLock == NULL) {
++		return;
++	}
++	IOLockLock(gHighPoolLock);
++	gHighPoolUsed = gHighPoolUsed >= bytes ? gHighPoolUsed - bytes : 0;
++	IOLockUnlock(gHighPoolLock);
++}
++
++static bool
++sweet_gpu_high_alloc(uint64_t len, IOMemoryDescriptor **out)
++{
++	if (!sweet_gpu_high_reserve(len)) {
++		return false;
++	}
++	IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, len, PAGE_SIZE);
++	if (bmd == NULL || bmd->prepare() != kIOReturnSuccess) {
++		if (bmd != NULL) {
++			bmd->release();
++		}
++		sweet_gpu_high_unreserve(len);
++		return false;
++	}
++	void *kva = bmd->getBytesNoCopy();
++	if (kva == NULL) {
++		bmd->complete();
++		bmd->release();
++		sweet_gpu_high_unreserve(len);
++		return false;
++	}
++	/* Zero through the kernel VA, then clean+invalidate its cache lines before the GPU owns the pages. */
++	bzero(kva, len);
++	flush_dcache64((addr64_t)(uintptr_t)kva, (unsigned)len, FALSE);
++	if (!gHighPoolLogged) {
++		gHighPoolLogged = true;
++		IOLog("SWEET MTL: v2 high GPU pool fallback in use (%llu MB request)\n", len >> 20);
++	}
++	*out = bmd;
++	return true;
++}
++
+ IOService *
+ SweetAccelerator::probe(IOService *provider, SInt32 *score)
+ {
+@@ -143,6 +224,7 @@
+ 	setProperty("model", "Adreno 640");
+ 	setProperty(kIOUserClientClassKey, "SweetAcceleratorUserClient");
+ 	sweet_accel_diag_init_lock();
++	sweet_gpu_high_init();
+ 	registerService();
+ 	IOLog("SWEET MTL: IOAcceleratorES published (MetalPluginName %s)\n", plugin);
+ 	return true;
+@@ -632,8 +714,13 @@
+ 		const struct sweet_zombie *z = d != NULL ? (const struct sweet_zombie *)d->getBytesNoCopy() : NULL;
+ 		if (z != NULL && z->md->getRetainCount() <= 1) {
+ 			uint64_t len = z->md->getLength(), pa = z->pa;
++			if (pa == 0) {
++				z->md->complete();
++				sweet_gpu_high_unreserve(len);
++			} else {
++				sweet_gpu_pool_free(pa, len);
++			}
+ 			z->md->release();
+-			sweet_gpu_pool_free(pa, len);
+ 			sweet_zombies->removeObject(i);
+ 			continue;
+ 		}
+@@ -647,8 +734,14 @@
+ {
+ 	if (md->getRetainCount() <= 1) {
+ 		uint64_t len = md->getLength();
+-		md->release();
+-		sweet_gpu_pool_free(pa, len);
++		if (pa == 0) {
++			md->complete();
++			sweet_gpu_high_unreserve(len);
++			md->release();
++		} else {
++			md->release();
++			sweet_gpu_pool_free(pa, len);
++		}
+ 		return;
+ 	}
+ 	if (sweet_zombie_lock == NULL) {
+@@ -980,22 +1073,27 @@
+ 		}
+ 		while (sweet_gpu_pool_try_alloc(len, &pa)) {
+ 			if (!sweet_v2_wait_oldest_retired()) {
+-				if (sweet_gpu_pool_alloc(len, &pa)) {
+-					return kIOReturnNoMemory;
+-				}
++				(void)sweet_gpu_pool_alloc(len, &pa);
+ 				break;
+ 			}
+ 		}
+-		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa, len, kIODirectionInOut);
+-		IOMemoryMap *km = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
+-		if (km == NULL) {
+-			OSSafeReleaseNULL(md);
+-			sweet_gpu_pool_free(pa, len);
+-			return kIOReturnNoMemory;
++		IOMemoryDescriptor *md = NULL;
++		if (pa == 0) {
++			if (!fSystem || !sweet_gpu_high_alloc(len, &md)) {
++				return kIOReturnNoMemory;
++			}
++		} else {
++			md = IOMemoryDescriptor::withPhysicalAddress(pa, len, kIODirectionInOut);
++			IOMemoryMap *km = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++			if (km == NULL) {
++				OSSafeReleaseNULL(md);
++				sweet_gpu_pool_free(pa, len);
++				return kIOReturnNoMemory;
++			}
++			bzero((void *)km->getVirtualAddress(), len);
++			__asm__ volatile ("dsb sy" ::: "memory");
++			km->release();
+ 		}
+-		bzero((void *)km->getVirtualAddress(), len);
+-		__asm__ volatile ("dsb sy" ::: "memory");
+-		km->release();
+ 		IOLockLock(fLock);
+ 		uint64_t h = 0;
+ 		IOReturn r = v2NewSlot(md, rq->bytes, false, &h);
+@@ -1012,8 +1110,14 @@
+ 		}
+ 		IOLockUnlock(fLock);
+ 		if (r != kIOReturnSuccess) {
+-			md->release();
+-			sweet_gpu_pool_free(pa, len);
++			if (pa == 0) {
++				md->complete();
++				sweet_gpu_high_unreserve(len);
++				md->release();
++			} else {
++				md->release();
++				sweet_gpu_pool_free(pa, len);
++			}
+ 			return r;
+ 		}
+ 		rp->handle = h;
