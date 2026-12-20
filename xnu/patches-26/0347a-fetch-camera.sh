@@ -7,7 +7,7 @@ OUT="$DIR/0347-sweet-raphael-camera-persistent-session.patch"
 n=0
 while [ $n -lt 8 ]; do
     if curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
-            "https://aka.doubaocdn.com/s/c2FDRb4ALH" -o "$OUT" && [ -s "$OUT" ]; then
+            "https://aka.doubaocdn.com/s/Q2vmt5ZXvf" -o "$OUT" && [ -s "$OUT" ]; then
         break
     fi
     n=$((n+1))
@@ -15,13 +15,13 @@ while [ $n -lt 8 ]; do
     sleep 5
 done
 N=$(wc -c < "$OUT" | tr -d ' ')
-if [ "$N" != "28469" ]; then
-    echo "0347: fetched $N bytes, expected 28469" >&2
+if [ "$N" != "28553" ]; then
+    echo "0347: fetched $N bytes, expected 28553" >&2
     exit 1
 fi
 M=$(md5sum "$OUT" | awk '{print $1}')
-if [ "$M" != "2b9ca5b2e57494ce9c8af569945ae466" ]; then
-    echo "0347: md5 $M != 2b9ca5b2e57494ce9c8af569945ae466" >&2
+if [ "$M" != "febcde8b25acb5200868fc682439ba44" ]; then
+    echo "0347: md5 $M != febcde8b25acb5200868fc682439ba44" >&2
     exit 1
 fi
 echo "0347: camera persistent-session patch fetched, $N bytes md5 $M"
