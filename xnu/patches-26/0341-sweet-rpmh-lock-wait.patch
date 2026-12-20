@@ -1,0 +1,63 @@
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -353,6 +353,29 @@
+ }
+ 
+ /*
++ * Serialize RPMh users.  wland and btbridge both power the shared WCN3990
++ * rails from separate processes at boot; failing the second caller with
++ * EBUSY aborts wland's bring-up even though the controller is merely busy.
++ */
++static int
++rh_lock_wait(void)
++{
++	unsigned spin;
++
++	for (spin = 0; spin < 2u * RH_TIMEOUT_US; ++spin) {
++		if (!__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++			if (spin) {
++				printf("SWEET RPMH: lock contended, waited %u us\n", spin);
++			}
++			return 0;
++		}
++		delay(1);
++	}
++	printf("SWEET RPMH: lock wait timed out\n");
++	return EBUSY;
++}
++
++/*
+  * Any VRM, ARC or BCM resource, 1-4 commands (offset from the resource address,
+  * value): for /dev/pmem's PMEM_RPMH (userland bring-up of the modem and
+  * WLAN: ARC levels of cx/mss, WLAN rails). No policy: a debugging path.
+@@ -365,10 +388,11 @@
+ 	if (!res || n == 0 || n > 4) {
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+-		return EBUSY;
++	int error = rh_lock_wait();
++	if (error) {
++		return error;
+ 	}
+-	int error = EIO;
++	error = EIO;
+ 	uint32_t address = 0;
+ 	if (!rh_poisoned) {
+ 		error = rh_map();
+@@ -395,10 +419,11 @@
+ 		printf("SWEET RPMH: %s %u mV is not an allowed touch rail\n", res ? res : "?", mv);
+ 		return EINVAL;
+ 	}
+-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+-		return EBUSY;
++	int error = rh_lock_wait();
++	if (error) {
++		return error;
+ 	}
+-	int error = EIO;
++	error = EIO;
+ 	uint32_t address = 0;
+ 	if (rh_poisoned) {
+ 		printf("SWEET RPMH: previous uncertain transaction; refusing further access\n");
