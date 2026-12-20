@@ -1,6 +1,5 @@
 #!/bin/sh
-# Build adspd (/var/local/bin/adspd) and hot-audiotest (/var/local/bin/hot-audiotest)
-# for iOS arm64 into phone/adsp/out (ad-hoc signed with platform entitlements).
+# Build adspd, hot-audiotest and hot_audio_probe for iOS arm64 into phone/adsp/out.
 set -e
 cd "$(dirname "$0")"
 ROOT=$(cd ../.. && pwd)
@@ -36,7 +35,15 @@ codesign -f -s - --entitlements adspd-ents.plist out/adspd
 strip -x out/hot-audiotest
 codesign -f -s - --entitlements adspd-ents.plist out/hot-audiotest
 
-for bin in out/adspd out/hot-audiotest; do
+# 3. Tiny C AudioQueue probe for HAL -> shm verification
+"$CC" -O2 -Wall -Wextra -Wno-unused-parameter \
+	-framework AudioToolbox -framework CoreFoundation \
+	-Wl,-dead_strip \
+	-o out/hot_audio_probe ../audio/hot_audio_probe.c
+strip -x out/hot_audio_probe
+codesign -f -s - --entitlements adspd-ents.plist out/hot_audio_probe
+
+for bin in out/adspd out/hot-audiotest out/hot_audio_probe; do
 	WEAK=$(nm -m "$bin" | grep "weak external" | grep -v "dynamically looked up" || true)
 	if [ -n "$WEAK" ]; then
 		echo "ERROR: unexpected weak external symbols in $bin:" >&2
@@ -45,4 +52,4 @@ for bin in out/adspd out/hot-audiotest; do
 	fi
 done
 
-ls -la out/adspd out/hot-audiotest
+ls -la out/adspd out/hot-audiotest out/hot_audio_probe
