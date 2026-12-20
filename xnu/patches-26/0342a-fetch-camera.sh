@@ -7,7 +7,7 @@ OUT="$DIR/0342-sweet-raphael-camera-probe.patch"
 n=0
 while [ $n -lt 8 ]; do
     if curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
-            "https://aka.doubaocdn.com/s/2kkJKBgnLK" -o "$OUT" && [ -s "$OUT" ]; then
+            "https://aka.doubaocdn.com/s/BPUEcct68U" -o "$OUT" && [ -s "$OUT" ]; then
         break
     fi
     n=$((n+1))
@@ -15,13 +15,13 @@ while [ $n -lt 8 ]; do
     sleep 5
 done
 N=$(wc -c < "$OUT" | tr -d ' ')
-if [ "$N" != "50657" ]; then
-    echo "0342: fetched $N bytes, expected 50657" >&2
+if [ "$N" != "50329" ]; then
+    echo "0342: fetched $N bytes, expected 50329" >&2
     exit 1
 fi
 M=$(md5sum "$OUT" | awk '{print $1}')
-if [ "$M" != "dc4ebb33430654ac6a5aace2ec3d5692" ]; then
-    echo "0342: md5 $M != dc4ebb33430654ac6a5aace2ec3d5692" >&2
+if [ "$M" != "2d1e3e49994061e7809839cc99e5df5d" ]; then
+    echo "0342: md5 $M != 2d1e3e49994061e7809839cc99e5df5d" >&2
     exit 1
 fi
 echo "0342: camera patch fetched, $N bytes md5 $M"
