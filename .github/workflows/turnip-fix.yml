@@ -34,16 +34,17 @@ jobs:
           echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-          brew install llvm bison flex ninja pkg-config glslang spirv-tools
-          if [ -d "$(brew --prefix llvm 2>/dev/null)/bin" ] && [ ! -x /opt/homebrew/opt/llvm/bin/llvm-as ]; then
-            sudo mkdir -p /opt/homebrew/opt/llvm/bin
-            sudo ln -sf "$(brew --prefix llvm)/bin/llvm-as" /opt/homebrew/opt/llvm/bin/llvm-as
-          fi
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          for pkg in ninja bison flex; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+          echo "TURNIP_PATH=$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix ninja)/bin" >> "$GITHUB_ENV"
           chmod +x tools/*.sh
 
       - name: Build Mesa Turnip with pinned UniXNU baseline + BO-finish fix
         run: |
           set -e
+          export PATH="$TURNIP_PATH:$PATH"
           git init -q reference-repos/UniXNU
           git -C reference-repos/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
           git -C reference-repos/UniXNU fetch --depth 1 origin cd1b9757fd5d730bf85aabb37a4bce729ede9e58
