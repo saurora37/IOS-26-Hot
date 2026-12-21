@@ -87,13 +87,6 @@ if [ -f 0342-audio-halclk.patch.b64 ] && ! grep -q 'host_timebase_hz' ../audio/a
     (cd "$ROOT" && git apply /tmp/0342-audio-halclk.patch)
 fi
 
-# CI-only follow-up: publish HAL WriteMix cadence diagnostics (cycle tpf, call gap, cycle count)
-# into shm reserved[4..6] and log 500 ms shm/IO rates + audible underruns from adspd.
-if [ -f 0342-audio-iodiag.patch.b64 ] && ! grep -q 'hal_io_cycles' ../audio/audio_plugin.c; then
-    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-iodiag.patch.b64","rb").read())))' > /tmp/0342-audio-iodiag.patch
-    (cd "$ROOT" && git apply /tmp/0342-audio-iodiag.patch)
-fi
-
 # CI-only follow-up: zero timestamp period 1024 frames (one 21.33 ms IO buffer) instead of
 # 16384 frames (341 ms) so CoreAudio's clock sync sees the 400-tick/frame slope every cycle.
 if [ -f 0342-audio-ts1024.patch.b64 ] && ! grep -q 'TIMESTAMP_PERIOD    1024' ../audio/audio_plugin.c; then
