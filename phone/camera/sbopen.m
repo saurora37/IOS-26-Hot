@@ -49,6 +49,20 @@ log_methods(const char *clsname, const char *filter)
 	free(ms);
 }
 
+static void
+log_encoding(id obj, const char *selname)
+{
+	SEL s = sel_registerName(selname);
+	if (obj == nil || ![obj respondsToSelector:s]) {
+		sblog("encoding %s: missing", selname);
+		return;
+	}
+	Method m = class_getInstanceMethod(object_getClass(obj), s);
+	if (m == NULL)
+		m = class_getClassMethod(object_getClass(obj), s);
+	sblog("encoding %s: %s", selname, m ? method_getTypeEncoding(m) : "(null)");
+}
+
 static id
 call0(id obj, const char *sel)
 {
@@ -56,15 +70,6 @@ call0(id obj, const char *sel)
 	if (obj == nil || ![obj respondsToSelector:s])
 		return nil;
 	return ((id (*)(id, SEL))objc_msgSend)(obj, s);
-}
-
-static id
-call1(id obj, const char *sel, id arg)
-{
-	SEL s = sel_registerName(sel);
-	if (obj == nil || ![obj respondsToSelector:s])
-		return nil;
-	return ((id (*)(id, SEL, id))objc_msgSend)(obj, s, arg);
 }
 
 static void
@@ -110,7 +115,7 @@ diagnose_apps(void)
 				id bid = call0(a[i], "bundleIdentifier");
 				if (![bid isKindOfClass:[NSString class]])
 					continue;
-				if (shown < 8) {
+				if (shown < 4) {
 					sblog("diag installed[%lu]=%s", i, [bid UTF8String]);
 					shown++;
 				}
@@ -123,13 +128,6 @@ diagnose_apps(void)
 		} else {
 			sblog("diag allInstalledApplications=%p", arr);
 		}
-		id installed = call1(ws, "applicationIsInstalled:", @"com.apple.camera");
-		sblog("diag applicationIsInstalled:camera -> %p", installed);
-		id installed2 = call1(ws, "applicationIsInstalled:", @"com.apple.Preferences");
-		sblog("diag applicationIsInstalled:Preferences -> %p", installed2);
-		id appObj = call1(ws, "applicationForBundleIdentifier:", @"com.apple.camera");
-		sblog("diag ws applicationForBundleIdentifier:camera=%p", appObj);
-		log_proxy("diag ws-camera", appObj);
 
 		Class proxyClass = objc_getClass("LSApplicationProxy");
 		sblog("diag LSApplicationProxy=%p", proxyClass);
@@ -145,30 +143,24 @@ diagnose_apps(void)
 				sblog("diag LSApplicationProxy class method applicationProxyForIdentifier: missing");
 			}
 		}
-
-		Class sbc = objc_getClass("SBApplicationController");
-		sblog("diag SBApplicationController=%p", sbc);
-		id ctrl = call0((id)sbc, "sharedInstance");
-		sblog("diag SBApplicationController sharedInstance=%p", ctrl);
-		id sbapp = call1(ctrl, "applicationWithBundleIdentifier:", @"com.apple.camera");
-		sblog("diag SBApp camera=%p class=%s", sbapp, sbapp ? class_getName(object_getClass(sbapp)) : "(null)");
-		id sbpref = call1(ctrl, "applicationWithBundleIdentifier:", @"com.apple.Preferences");
-		sblog("diag SBApp Preferences=%p class=%s", sbpref, sbpref ? class_getName(object_getClass(sbpref)) : "(null)");
 	}
 }
 
 static void
 try_fbs(NSString *bid, const char *tag, void (^done)(int))
 {
+	void *h = dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
 	Class svcClass = objc_getClass("FBSOpenApplicationService");
 	Class optClass = objc_getClass("FBSOpenApplicationOptions");
-	sblog("FBS %s svcClass=%p optClass=%p", tag, svcClass, optClass);
+	sblog("FBS %s handle=%p svcClass=%p optClass=%p", tag, h, svcClass, optClass);
 	if (svcClass == Nil)
 		return;
 	id svc = call0((id)svcClass, "serviceWithDefaultShellEndpoint");
 	sblog("FBS %s service=%p", tag, svc);
 	if (svc == nil)
 		return;
+	log_encoding(svc, "openApplication:withOptions:completion:");
+	log_encoding((id)optClass, "optionsWithDictionary:");
 	id opts = nil;
 	if (optClass != Nil) {
 		SEL os = sel_registerName("optionsWithDictionary:");
@@ -193,7 +185,7 @@ try_fbs(NSString *bid, const char *tag, void (^done)(int))
 			done(err == nil ? 0 : 1);
 	} copy];
 	SEL sel = sel_registerName("openApplication:withOptions:completion:");
-	sblog("FBS %s calling %s", tag, sel_getName(sel));
+	sblog("FBS %s calling", tag);
 	((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, sel, bid, opts, completion);
 }
 
@@ -218,9 +210,6 @@ sbopen_init(void)
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_methods("LSApplicationWorkspace", "open");
-			log_methods("FBSOpenApplicationService", "open");
-			log_methods("FBSOpenApplicationOptions", "option");
-			log_methods("SBApplicationController", "application");
 			diagnose_apps();
 			try_fbs(@"com.apple.Preferences", "settings", ^(int failed) {
 				sblog("FBS settings result failed=%d", failed);
