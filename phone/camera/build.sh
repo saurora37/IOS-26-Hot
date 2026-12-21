@@ -18,14 +18,22 @@ for f in camera_test.c camera_isp.c camera_isp.h hakios.camera.h camera_avtest.m
 		curl -fsSL --retry 3 --max-time 60 -o "src/$f" "$BASE/$f"
 	fi
 done
+apply_patch() {
+	if ! git apply --verbose "$1"; then
+		echo "patch failed: $1"
+		wc -c src/camera_device.c src/inject_media.c 2>/dev/null || true
+		git apply --check --verbose "$1" || true
+		return 1
+	fi
+}
 if [ -f ios26-inject-media.patch ] && ! grep -q "initWithDefaultDeviceCreateFunction" src/inject_media.c; then
-	patch -p1 < ios26-inject-media.patch
+	apply_patch ios26-inject-media.patch
 fi
 if [ -f ios26-camera-device.patch ] && ! grep -q 'say_once("stream: read"' src/camera_device.c; then
-	patch -p1 < ios26-camera-device.patch
+	apply_patch ios26-camera-device.patch
 fi
 if [ -f ios26-format-fix.patch ] && ! grep -q 'SIFRBinningFactor' src/camera_device.c; then
-	patch -p1 < ios26-format-fix.patch
+	apply_patch ios26-format-fix.patch
 fi
 "$CC" -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -o out/camera_test src/camera_test.c src/camera_isp.c -lm
 strip -x out/camera_test
