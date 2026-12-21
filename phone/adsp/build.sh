@@ -49,6 +49,12 @@ if [ -f 0342-audio-nulltopo.patch.b64 ] && ! grep -q 'postproc_topo_id   = ASM_T
     (cd "$ROOT" && git apply /tmp/0342-audio-nulltopo.patch)
 fi
 
+# CI-only follow-up: TFA9874 TDMSSIZE=23 (24-bit sample in 32-bit slot) to remove distortion.
+if [ -f 0342-audio-tdmssize.patch.b64 ] && ! grep -q 'TDMSSIZE=23' tfa9874.c; then
+    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-tdmssize.patch.b64","rb").read())))' > /tmp/0342-audio-tdmssize.patch
+    (cd "$ROOT" && git apply /tmp/0342-audio-tdmssize.patch)
+fi
+
 rm -rf out
 mkdir -p out
 
