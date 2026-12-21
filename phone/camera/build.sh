@@ -18,6 +18,10 @@ for f in camera_test.c camera_isp.c camera_isp.h hakios.camera.h camera_avtest.m
 		curl -fsSL --retry 3 --max-time 60 -o "src/$f" "$BASE/$f"
 	fi
 done
+for f in src/*.c src/*.h src/*.m; do
+	[ -f "$f" ] || continue
+	tr -d '\r' < "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+done
 apply_patch() {
 	if ! git apply --verbose "$1"; then
 		echo "patch failed: $1"
