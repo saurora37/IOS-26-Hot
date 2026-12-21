@@ -24,6 +24,8 @@ if [ -f 0342-audio-gz.patch.b64 ] && ! grep -q 'gzopen' adsp_hw.c; then
     python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-gz.patch.b64","rb").read())))' > /tmp/0342-audio-gz.patch
     (cd "$ROOT" && git apply /tmp/0342-audio-gz.patch)
 fi
+# Remove the diagnostic boot chime: boot should stay silent.
+python3 -c 'from pathlib import Path; p=Path("adspd.c"); s=p.read_text(); old="\n\tif (is_auto && !tone_only) {\n\t\t/* Verification build: short boot chime proves the Q6AFE->TFA9874 path. */\n\t\tadsp_log(\"playing 700 ms auto boot verification chime...\");\n\t\tadsp_q6_play_tone_Start(700u);\n\t}\n"; s=s.replace(old, "\n") if old in s else s; p.write_text(s)'
 
 # CI-only follow-up: 48 kHz 32-bit TDM slots (64 BCLK/frame) on Q6AFE + TFA9874.
 if [ -f 0342-audio-fmt.patch.b64 ] && ! grep -q 'tfa_format_bfs' tfa9874.c; then
