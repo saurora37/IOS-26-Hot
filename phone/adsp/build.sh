@@ -67,6 +67,13 @@ if [ -f 0342-audio-shmhold.patch.b64 ] && ! grep -q 'shm: underrun' adsp_q6.c; t
     (cd "$ROOT" && git apply /tmp/0342-audio-shmhold.patch)
 fi
 
+# CI-only follow-up: end-to-end 16-bit TDM (Q6AFE 16-bit slots @1.536 MHz + TFA 16-bit fields)
+# and idle-aware ring drain (no stale partial-period underruns).
+if [ -f 0342-audio-tdm16.patch.b64 ] && ! grep -q '1536000u' adsp_q6.c; then
+    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-tdm16.patch.b64","rb").read())))' > /tmp/0342-audio-tdm16.patch
+    (cd "$ROOT" && git apply /tmp/0342-audio-tdm16.patch)
+fi
+
 rm -rf out
 mkdir -p out
 
