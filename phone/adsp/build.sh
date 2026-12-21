@@ -74,6 +74,12 @@ if [ -f 0342-audio-tdm16.patch.b64 ] && ! grep -q '1536000u' adsp_q6.c; then
     (cd "$ROOT" && git apply /tmp/0342-audio-tdm16.patch)
 fi
 
+# CI-only follow-up: HAL Speaker start_io prefill 6 periods of silence into shm ring.
+if [ -f 0342-audio-halprime.patch.b64 ] && ! grep -q 'speaker prefill' ../audio/audio_plugin.c; then
+    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-halprime.patch.b64","rb").read())))' > /tmp/0342-audio-halprime.patch
+    (cd "$ROOT" && git apply /tmp/0342-audio-halprime.patch)
+fi
+
 rm -rf out
 mkdir -p out
 
