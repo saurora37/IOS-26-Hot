@@ -46,7 +46,7 @@
  	put(f, "ISOBase", number_f(32));
  	put(f, "DefaultAEMaxGain", number_f(64));
  
-@@ -392,18 +410,18 @@
+@@ -392,18 +410,19 @@
  	 * output dimensions (confirmed by a hook: -[FigCaptureSourceVideoFormat sensorCropDimensions] /
  	 * postGDCCropDimensions] return these). Everything spans the full sensor: no GDC crop.
  	 */
@@ -74,10 +74,11 @@
 +	put(outputs, "PrimaryScaler", output_info(crop_width, crop_height));
 +	put(outputs, "SecondaryScaler", output_info(crop_width, crop_height));
 +	put(outputs, "StillImage", output_info(crop_width, crop_height));
++	put(outputs, "IntermediateTap", output_info(crop_width, crop_height));
  	put(f, "SupportedOutputs", outputs);
  	return f;
  }
-@@ -443,12 +461,12 @@
+@@ -443,12 +462,12 @@
  	const char      *name, *unique_id;
  	bool            turned;         /* its sensor the other way up from the iPhone's: the pictures turned half round */
  	double          focal_length, f_number, pixel_size, fov;
@@ -93,7 +94,7 @@
  };
  
  struct stream {
-@@ -1974,15 +1992,15 @@
+@@ -1974,15 +1993,15 @@
  	s->zoom = 1;
  	s->af_window[0] = s->af_window[1] = 0.3f;
  	s->af_window[2] = s->af_window[3] = 0.7f;
