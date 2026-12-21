@@ -31,6 +31,12 @@ if [ -f 0342-audio-fmt.patch.b64 ] && ! grep -q 'tfa_format_bfs' tfa9874.c; then
     (cd "$ROOT" && git apply /tmp/0342-audio-fmt.patch)
 fi
 
+# CI-only follow-up: release TFA9874 DSP reset after clock init (vendor tfaRunStartDSP).
+if [ -f 0342-audio-dsp.patch.b64 ] && ! grep -q 'DSP reset released' tfa9874.c; then
+    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-dsp.patch.b64","rb").read())))' > /tmp/0342-audio-dsp.patch
+    (cd "$ROOT" && git apply /tmp/0342-audio-dsp.patch)
+fi
+
 rm -rf out
 mkdir -p out
 
