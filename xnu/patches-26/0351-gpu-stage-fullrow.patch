@@ -1,0 +1,19 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index e909aa9..f451f7f 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1198,6 +1198,14 @@ stage_copy_one(uint32_t si, const struct sweet_stage_pending *sp, uintptr_t dst,
+ 	}
+ 	uint8_t *stagep = (uint8_t *)(pool_kva + DISPLAY_STAGE_OFF + (uint64_t)si * DISPLAY_STAGE_STRIDE);
+ 	uint8_t *dstp = (uint8_t *)dst;
++	if (dx == 0 && dw == panel_w && src_stride == dst_stride) {
++		uint64_t off = (uint64_t)dy * src_stride;
++		unsigned bytes = dh * src_stride;
++		flush_dcache64((addr64_t)(uintptr_t)(stagep + off), bytes, FALSE);
++		memcpy(dstp + off, stagep + off, bytes);
++		flush_dcache64((addr64_t)(uintptr_t)(dstp + off), bytes, FALSE);
++		return;
++	}
+ 	uint64_t first = (uint64_t)dy * src_stride + (uint64_t)dx * 4;
+ 	uint64_t last = (uint64_t)(dy + dh - 1) * src_stride + (uint64_t)(dx + dw) * 4;
+ 	flush_dcache64((addr64_t)(uintptr_t)(stagep + first), (unsigned)(last - first), FALSE);
