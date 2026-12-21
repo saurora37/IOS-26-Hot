@@ -80,6 +80,13 @@ if [ -f 0342-audio-halprime.patch.b64 ] && ! grep -q 'speaker prefill' ../audio/
     (cd "$ROOT" && git apply /tmp/0342-audio-halprime.patch)
 fi
 
+# CI-only follow-up: HAL host clock from CNTFRQ_EL0 (19.2 MHz, not mach 24 MHz)
+# + publish HAL/Mach timebase diagnostics to adspd ring log.
+if [ -f 0342-audio-halclk.patch.b64 ] && ! grep -q 'host_timebase_hz' ../audio/audio_plugin.c; then
+    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-halclk.patch.b64","rb").read())))' > /tmp/0342-audio-halclk.patch
+    (cd "$ROOT" && git apply /tmp/0342-audio-halclk.patch)
+fi
+
 rm -rf out
 mkdir -p out
 
