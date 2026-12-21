@@ -1,6 +1,8 @@
+diff --git a/src/camera_device.c b/src/camera_device.c
+index 009f740..83e6cf2 100644
 --- a/src/camera_device.c
 +++ b/src/camera_device.c
-@@ -360,9 +360,18 @@
+@@ -360,9 +360,19 @@ output_info(int width, int height)
  	return o;
  }
  
@@ -9,19 +11,19 @@
 +	int             crop_w, crop_h;
 +	int             hq_w, hq_h;
 +	int             auto_focus;
++	int             default_active;
 +};
 +
  static CFDictionaryRef
 -format(int sensor_width, int sensor_height, int max_fps, bool binned, double fov)
--{
 +format(const struct format_spec *fs, bool binned, double fov)
-+{
+ {
 +	int sensor_width = fs->sensor_w, sensor_height = fs->sensor_h;
 +	int crop_width = fs->crop_w, crop_height = fs->crop_h;
  	CFMutableDictionaryRef f = (CFMutableDictionaryRef)new_dict(), outputs = (CFMutableDictionaryRef)new_dict();
  	CMVideoFormatDescriptionRef fd = NULL;
  
-@@ -371,7 +380,7 @@
+@@ -371,7 +381,7 @@ format(int sensor_width, int sensor_height, int max_fps, bool binned, double fov
  		put(f, "FormatDescription", fd);
  	}
  	put(f, "VideoMinFrameRate", number_f(2));
@@ -30,7 +32,7 @@
  	put(f, "VideoIsBinned", CFRetain(binned ? kCFBooleanTrue : kCFBooleanFalse));
  	put(f, "VideoBinningFactorHorizontal", number_i(binned ? 2 : 1));
  	put(f, "VideoBinningFactorVertical", number_i(binned ? 2 : 1));
-@@ -384,6 +393,15 @@
+@@ -384,26 +394,38 @@ format(int sensor_width, int sensor_height, int max_fps, bool binned, double fov
  	put(f, "Experimental", CFRetain(kCFBooleanFalse));
  	put(f, "SensorWidth", number_i(sensor_width));
  	put(f, "SensorHeight", number_i(sensor_height));
@@ -45,8 +47,10 @@
 +	}
  	put(f, "ISOBase", number_f(32));
  	put(f, "DefaultAEMaxGain", number_f(64));
++	put(f, "DefaultActiveFormat", CFRetain(fs->default_active ? kCFBooleanTrue : kCFBooleanFalse));
  
-@@ -392,18 +410,20 @@
+ 	/*
+ 	 * The sensor crop geometry the capture-graph builder reads off this format to resolve non-zero
  	 * output dimensions (confirmed by a hook: -[FigCaptureSourceVideoFormat sensorCropDimensions] /
  	 * postGDCCropDimensions] return these). Everything spans the full sensor: no GDC crop.
  	 */
@@ -79,14 +83,18 @@
  	put(f, "SupportedOutputs", outputs);
  	return f;
  }
-@@ -430,4 +450,4 @@
+@@ -427,8 +449,8 @@ struct output {
+ 
+ static void let_go(struct output *out);
+ 
 -#define OUTPUTS 3
 -static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
 +#define OUTPUTS 5
 +static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage", "IntermediateTap", "Depth" };
  
  #define MAX_ZOOM        16              /* (the most the iPhone X's wide camera zooms digitally) */
-@@ -443,12 +463,12 @@
+ 
+@@ -443,12 +465,12 @@ static const struct camera {
  	const char      *name, *unique_id;
  	bool            turned;         /* its sensor the other way up from the iPhone's: the pictures turned half round */
  	double          focal_length, f_number, pixel_size, fov;
@@ -95,14 +103,14 @@
  } cameras[2] = {
  	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 4.0, 1.8, 1.22, 65.0,
 -	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
-+	  { { 4224, 3168, 60, 4224, 3168, 4032, 3024, 2 }, { 4224, 2384, 60, 4224, 2376, 0, 0, 2 } } }, /* "Photo", "Video-60" */
++	  { { 4224, 3168, 60, 4224, 3168, 4032, 3024, 2, 0 }, { 4224, 2384, 60, 4224, 2376, 0, 0, 2, 1 } } }, /* "Photo", "Video-60" */
  	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", true, 2.87, 2.2, 1.0, 70.0,
 -	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
-+	  { { 4032, 3024, 30, 4032, 3024, 4032, 3024, 0 }, { 4032, 2272, 30, 4032, 2268, 0, 0, 0 } } }, /* "Photo", "Video-30" */
++	  { { 4032, 3024, 30, 4032, 3024, 4032, 3024, 0, 0 }, { 4032, 2272, 30, 4032, 2268, 0, 0, 0, 1 } } }, /* "Photo", "Video-30" */
  };
  
  struct stream {
-@@ -1974,15 +1994,15 @@
+@@ -1974,15 +1996,15 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
  	s->zoom = 1;
  	s->af_window[0] = s->af_window[1] = 0.3f;
  	s->af_window[2] = s->af_window[3] = 0.7f;
