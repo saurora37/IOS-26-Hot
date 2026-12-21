@@ -1,0 +1,28 @@
+--- a/src/camera_device.c
++++ b/src/camera_device.c
+@@ -528,6 +528,8 @@
+ 	struct stream *s = stream_of(o);
+ 	CFTypeRef value = NULL;
+ 
++	say_once("stream: read", key, NULL);
++
+ 	(void)allocator;
+ 	if (key_is(key, "PortType")) {
+ 		value = CFRetain(s->port);
+@@ -539,6 +541,7 @@
+ 		value = CFRetain(CFSTR("Apple Inc."));
+ 	} else if (key_is(key, "SupportedFormatsArray")) {
+ 		value = CFRetain(s->formats);
++		say("stream: asked for SupportedFormatsArray (%ld formats)", (long)CFArrayGetCount(s->formats));
+ 	} else if (key_is(key, "FormatIndex")) {
+ 		value = number_i(s->format_index);
+ 	} else if (key_is(key, "MinimumFrameRate")) {
+@@ -2001,6 +2004,8 @@
+ 	struct device *d = derived_storage(o);
+ 	CFTypeRef value = NULL;
+ 
++	say_once("device: read", key, NULL);
++
+ 	(void)allocator;
+ 	if (key_is(key, "StreamArray")) {
+ 		value = CFRetain(d->streams);

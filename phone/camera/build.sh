@@ -21,6 +21,9 @@ done
 if [ -f ios26-inject-media.patch ] && ! grep -q "initWithDefaultDeviceCreateFunction" src/inject_media.c; then
 	patch -p1 < ios26-inject-media.patch
 fi
+if [ -f ios26-camera-device.patch ] && ! grep -q "stream: read" src/camera_device.c; then
+	patch -p1 < ios26-camera-device.patch
+fi
 "$CC" -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -o out/camera_test src/camera_test.c src/camera_isp.c -lm
 strip -x out/camera_test
 codesign -f -s - out/camera_test
