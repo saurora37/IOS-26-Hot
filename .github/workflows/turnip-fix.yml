@@ -41,16 +41,19 @@ jobs:
         run: |
           set -Eeuo pipefail
           export PATH="$TURNIP_PATH:$PATH"
+          summarize_logs() {
+            msg="$1"
+            for f in work/turnip/configure-ios.log work/turnip/build-ios.log; do
+              if [ -f "$f" ]; then
+                msg="$msg || $f (last 3500 chars): $(tail -c 3500 "$f" | tr '\n' ' ')"
+              fi
+            done
+            printf '%s' "$msg" | cut -c1-14000
+          }
           dump_fail() {
             rc=$?
             if [ "$rc" -ne 0 ]; then
-              msg="rc=$rc at line ${FAIL_LINE:-?}"
-              for f in work/turnip/configure-ios.log work/turnip/build-ios.log; do
-                if [ -f "$f" ]; then
-                  msg="$msg || $f: $(tail -n 25 "$f" | tr '\n' ' ' | cut -c1-2500)"
-                fi
-              done
-              echo "::error title=turnip-build-fail::${msg}"
+              echo "::error title=turnip-build-fail::$(summarize_logs "rc=$rc at line ${FAIL_LINE:-?}")"
             fi
             exit $rc
           }
@@ -64,7 +67,9 @@ jobs:
           echo "::warning title=phase::fetch Mesa"
           mkdir -p work/turnip
           git init -q work/turnip/mesa
-          (git -C work/turnip/mesa fetch --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git 85fda3b36405bcaea8bffc64aa4f2651dc90770d || git -C work/turnip/mesa fetch --depth 1 https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d)
+          git -C work/turnip/mesa fetch --depth 1 https://github.com/mirror/mesa.git 85fda3b36405bcaea8bffc64aa4f2651dc90770d || \
+            git -C work/turnip/mesa fetch --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git 85fda3b36405bcaea8bffc64aa4f2651dc90770d || \
+            git -C work/turnip/mesa fetch --depth 1 https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d
           git -C work/turnip/mesa checkout -q FETCH_HEAD
           echo "::warning title=phase::apply patches"
           python3 - <<'PY'
@@ -93,16 +98,13 @@ jobs:
           python3 -m venv work/turnip/venv
           work/turnip/venv/bin/pip install -q meson mako pyyaml packaging
           echo "::warning title=phase::meson"
-          if ! sh tools/build-turnip-ios.sh ios; then
-            rc=$?
-            msg="build-turnip-ios rc=$rc"
-            for f in work/turnip/configure-ios.log work/turnip/build-ios.log; do
-              if [ -f "$f" ]; then
-                msg="$msg || $f: $(tail -n 40 "$f" | tr '\n' ' ' | cut -c1-3500)"
-              fi
-            done
-            echo "::error title=turnip-script-fail::${msg}"
-            exit $rc
+          set +e
+          sh tools/build-turnip-ios.sh ios
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=turnip-script-fail::$(summarize_logs "build-turnip-ios rc=$rc")"
+            exit "$rc"
           fi
           dylib=work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
           strip -x "$dylib"
@@ -114,6 +116,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -e
+          test -f work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
           gh release create "turnip-fix-${GITHUB_RUN_NUMBER}" \
             work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib \
             --title "turnip-fix-${GITHUB_RUN_NUMBER}" \
