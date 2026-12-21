@@ -1,0 +1,229 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 13ee83a..bced7bd 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -459,6 +459,129 @@ gpu_hung_locked(uint32_t hang_ms)
+ 
+ static void sweet_stage_cancel_locked(void);
+ 
++/* ---- 0350: GPU VA fault diagnostics (active ranges + recent map/unmap + PTE walk) ---- */
++#define GPU_TRACE_N 96
++#define GPU_ACTIVE_MAX 512
++struct gpu_trace_ent { uint64_t iova, len; uint32_t seq, op, fence, pt_next; };
++struct gpu_active_ent { uint64_t iova, len; };
++static struct gpu_trace_ent gpu_trace[GPU_TRACE_N];
++static uint32_t gpu_trace_seq;
++static struct gpu_active_ent gpu_active[GPU_ACTIVE_MAX];
++static unsigned gpu_active_n;
++
++static void
++gpu_trace_add(uint64_t iova, uint64_t len, uint32_t op)
++{
++	struct gpu_trace_ent *e = &gpu_trace[gpu_trace_seq % GPU_TRACE_N];
++	e->iova = iova;
++	e->len = len;
++	e->seq = ++gpu_trace_seq;
++	e->op = op;
++	e->fence = gpu.fence;
++	e->pt_next = gpu.pt_next;
++}
++
++static void
++gpu_active_remove(uint64_t iova, uint64_t len)
++{
++	for (unsigned i = 0; i < gpu_active_n; ) {
++		uint64_t a = gpu_active[i].iova, b = a + gpu_active[i].len;
++		if (a < iova + len && iova < b) {
++			gpu_active[i] = gpu_active[--gpu_active_n];
++		} else {
++			i++;
++		}
++	}
++}
++
++static void
++gpu_active_add(uint64_t iova, uint64_t len)
++{
++	gpu_active_remove(iova, len);
++	if (gpu_active_n == GPU_ACTIVE_MAX) {
++		for (unsigned i = 1; i < GPU_ACTIVE_MAX; i++) {
++			gpu_active[i - 1] = gpu_active[i];
++		}
++		gpu_active_n--;
++	}
++	gpu_active[gpu_active_n].iova = iova;
++	gpu_active[gpu_active_n].len = len;
++	gpu_active_n++;
++}
++
++static void
++gpu_fault_diag(uint64_t far)
++{
++	uint64_t l1 = a6_pool_pa(&gpu, A6_OFF_GT_L1), e1 = 0, e2 = 0, e3 = 0, l2 = 0, l3 = 0;
++	unsigned i1 = (unsigned)((far >> 30) & 0x1ff), i2 = (unsigned)((far >> 21) & 0x1ff), i3 = (unsigned)((far >> 12) & 0x1ff);
++	(void)a6_read(l1 + 8ull * i1, &e1, 8);
++	if ((e1 & 3) == 3) {
++		l2 = e1 & 0xfffffff000ull;
++		(void)a6_read(l2 + 8ull * i2, &e2, 8);
++		if ((e2 & 3) == 3) {
++			l3 = e2 & 0xfffffff000ull;
++			(void)a6_read(l3 + 8ull * i3, &e3, 8);
++		}
++	}
++	a6_log("fault-diag: far %llx l1[%x]=%llx l2[%x]=%llx l3[%x]=%llx pte=%llx pt_next %u\n",
++	    (unsigned long long)far, i1, (unsigned long long)e1, i2, (unsigned long long)e2, i3,
++	    (unsigned long long)l3, (unsigned long long)e3, gpu.pt_next);
++	if (l3) {
++		uint64_t base = far & ~0x1fffffull, v;
++		for (int i = (int)i3 - 1; i >= 0 && i >= (int)i3 - 128; i--) {
++			(void)a6_read(l3 + 8ull * (unsigned)i, &v, 8);
++			if (v & 1) {
++				a6_log("fault-diag: prev pte[%x]=%llx va %llx\n", (unsigned)i,
++				    (unsigned long long)v, (unsigned long long)(base + ((uint64_t)(unsigned)i << 12)));
++				break;
++			}
++		}
++		for (int i = (int)i3 + 1; i < 512 && i < (int)i3 + 128; i++) {
++			(void)a6_read(l3 + 8ull * (unsigned)i, &v, 8);
++			if (v & 1) {
++				a6_log("fault-diag: next pte[%x]=%llx va %llx\n", (unsigned)i,
++				    (unsigned long long)v, (unsigned long long)(base + ((uint64_t)(unsigned)i << 12)));
++				break;
++			}
++		}
++	}
++	uint64_t win = far & ~0xffffffffull, best_below = 0, best_above = 0;
++	unsigned act = 0;
++	for (unsigned i = 0; i < gpu_active_n; i++) {
++		uint64_t a = gpu_active[i].iova, b = a + gpu_active[i].len;
++		if ((a & ~0xffffffffull) != win) {
++			continue;
++		}
++		act++;
++		if (far >= a && far < b) {
++			a6_log("fault-diag: active-contains va %llx len %llx off %llx\n",
++			    (unsigned long long)a, (unsigned long long)gpu_active[i].len, (unsigned long long)(far - a));
++		}
++		if (b <= far && a > best_below) {
++			best_below = a;
++		}
++		if (a > far && (best_above == 0 || a < best_above)) {
++			best_above = a;
++		}
++	}
++	a6_log("fault-diag: window %llx active %u n %u below %llx above %llx\n",
++	    (unsigned long long)win, act, gpu_active_n, (unsigned long long)best_below, (unsigned long long)best_above);
++	unsigned recent = 0;
++	for (uint32_t n = 0; n < GPU_TRACE_N && n < gpu_trace_seq; n++) {
++		struct gpu_trace_ent *e = &gpu_trace[(gpu_trace_seq - 1 - n) % GPU_TRACE_N];
++		if ((e->iova & ~0xffffffffull) != win) {
++			continue;
++		}
++		a6_log("fault-diag: #%u %s va %llx len %llx fence %u pt %u%s\n", e->seq,
++		    e->op == 1 ? "map" : (e->op == 2 ? "unmap" : (e->op == 3 ? "mapfail" : "?")),
++		    (unsigned long long)e->iova, (unsigned long long)e->len, e->fence, e->pt_next,
++		    (e->iova <= far && far < e->iova + e->len) ? " <-- covers far" : "");
++		if (++recent >= 20) {
++			break;
++		}
++	}
++}
++
+ /* Soft reset + CP re-init; everything queued is lost, its fences complete at once (waiters return). */
+ static void
+ gpu_recover_locked(const char *why)
+@@ -467,6 +590,9 @@ gpu_recover_locked(const char *why)
+ 	uint32_t syn, fsr = a6_fault_status(&gpu, &far, &syn), done = a6_fence_read(&gpu);
+ 	a6_log("%s: GPU hang or fault (fence %u, done %u, smmu fsr %x far %llx fsynr0 %x): reset\n",
+ 	    why, gpu.fence, done, fsr, far, syn);
++	if (fsr) {
++		gpu_fault_diag(far);
++	}
+ 	/* where the CP was: ring read pointer, IB1/IB2 (base + dwords left), SQE status */
+ 	a6_log("%s: rb rptr %x wptr %x, ib1 %08x%08x rem %x, ib2 %08x%08x rem %x, rbbm status %x, sqe stat %x\n", why,
+ 	    a6_rd(A6_GREG(0x806)), gpu.wptr, a6_rd(A6_GREG(0x929)), a6_rd(A6_GREG(0x928)), a6_rd(A6_GREG(0x92a)),
+@@ -1233,6 +1359,10 @@ sweet_gpu_map_user(uint64_t *iova_out, const uint64_t *pages, uint32_t npages, u
+ 		user_va_release(iova, size);
+ 	}
+ 	a6_tlb_flush(&gpu);
++	gpu_trace_add(iova, size, rc ? 3 : 1);
++	if (!rc) {
++		gpu_active_add(iova, size);
++	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ 	if (rc) {
+ 		return -1;
+@@ -1251,6 +1381,8 @@ sweet_gpu_unmap_user(uint64_t iova, uint64_t len)
+ 	}
+ 	lck_mtx_lock(&sweet_gpu_lock);
+ 	if (gpu_ready) {
++		gpu_trace_add(iova, size, 2);
++		gpu_active_remove(iova, size);
+ 		a6_unmap(&gpu, iova, size);
+ 		a6_tlb_flush(&gpu);
+ 	}
+@@ -1499,6 +1631,13 @@ sweet_gpu_window_free(uint64_t base)
+ 	}
+ 	lck_mtx_lock(&sweet_gpu_lock);
+ 	win_used &= ~(1ULL << ((base - WIN_BASE) / WIN_SIZE));
++	for (unsigned i = 0; i < gpu_active_n; ) {
++		if ((gpu_active[i].iova & ~0xffffffffull) == base) {
++			gpu_active[i] = gpu_active[--gpu_active_n];
++		} else {
++			i++;
++		}
++	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ }
+ 
+@@ -1515,6 +1654,10 @@ sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages)
+ 		a6_unmap(&gpu, iova, (uint64_t)npages << 12);
+ 	}
+ 	a6_tlb_flush(&gpu);
++	gpu_trace_add(iova, (uint64_t)npages << 12, rc ? 3 : 1);
++	if (!rc) {
++		gpu_active_add(iova, (uint64_t)npages << 12);
++	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ 	return rc;
+ }
+@@ -1531,6 +1674,10 @@ sweet_gpu_map_at_noflush(uint64_t iova, const uint64_t *pages, uint32_t npages)
+ 	if (rc) {
+ 		a6_unmap(&gpu, iova, (uint64_t)npages << 12);
+ 	}
++	gpu_trace_add(iova, (uint64_t)npages << 12, rc ? 3 : 1);
++	if (!rc) {
++		gpu_active_add(iova, (uint64_t)npages << 12);
++	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ 	return rc;
+ }
+@@ -1569,6 +1716,10 @@ sweet_gpu_map_pa_range(uint64_t iova, uint64_t pa, uint64_t bytes)
+ 		}
+ 	}
+ 	a6_tlb_flush(&gpu);
++	gpu_trace_add(iova, bytes, rc ? 3 : 1);
++	if (!rc) {
++		gpu_active_add(iova, bytes);
++	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ 	return rc;
+ }
+@@ -1581,6 +1732,8 @@ sweet_gpu_unmap_at(uint64_t iova, uint64_t len)
+ 	}
+ 	lck_mtx_lock(&sweet_gpu_lock);
+ 	if (gpu_ready) {
++		gpu_trace_add(iova, len, 2);
++		gpu_active_remove(iova, len);
+ 		a6_unmap(&gpu, iova, len);
+ 		a6_tlb_flush(&gpu);
+ 	}
+@@ -1599,6 +1752,8 @@ sweet_gpu_unmap_at_batch(const uint64_t *iovas, const uint64_t *lens, unsigned c
+ 		bool any = false;
+ 		for (unsigned i = 0; i < count; i++) {
+ 			if (iovas[i] >= WIN_BASE && lens[i] != 0) {
++				gpu_trace_add(iovas[i], lens[i], 2);
++				gpu_active_remove(iovas[i], lens[i]);
+ 				a6_unmap(&gpu, iovas[i], lens[i]);
+ 				any = true;
+ 			}
