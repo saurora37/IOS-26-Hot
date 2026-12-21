@@ -43,6 +43,12 @@ if [ -f 0342-audio-sdl.patch.b64 ] && ! grep -q 'AFE_PORT_I2S_SD0, 1, 32' adsp_q
     (cd "$ROOT" && git apply /tmp/0342-audio-sdl.patch)
 fi
 
+# CI-only follow-up: NULL ASM POPP / ADM COPP topologies (avoid uncalibrated effect module crash).
+if [ -f 0342-audio-nulltopo.patch.b64 ] && ! grep -q 'postproc_topo_id   = ASM_TOPOLOGY_NONE' adsp_q6.c; then
+    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-nulltopo.patch.b64","rb").read())))' > /tmp/0342-audio-nulltopo.patch
+    (cd "$ROOT" && git apply /tmp/0342-audio-nulltopo.patch)
+fi
+
 rm -rf out
 mkdir -p out
 
