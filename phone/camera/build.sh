@@ -17,6 +17,9 @@ for f in camera_test.c camera_isp.c camera_isp.h hakios.camera.h camera_avtest.m
 		curl -fsSL --retry 3 --max-time 60 -o "src/$f" "$BASE/$f"
 	fi
 done
+if [ -f ios26-inject-media.patch ] && ! grep -q "initWithDefaultDeviceCreateFunction" src/inject_media.c; then
+	patch -p1 < ios26-inject-media.patch
+fi
 "$CC" -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -o out/camera_test src/camera_test.c src/camera_isp.c -lm
 strip -x out/camera_test
 codesign -f -s - out/camera_test

@@ -1,0 +1,104 @@
+--- a/src/inject_media.c
++++ b/src/inject_media.c
+@@ -66,6 +66,27 @@
+ 	write(2, line, (size_t)n);
+ }
+ 
++/* launchd gives mediaserverd /dev/null as its stderr; keep the library's log in a file instead. */
++static void
++redirect_stderr_to_log(void)
++{
++	static const char *const paths[] = {
++		"/private/var/tmp/hakios_media.log",
++		"/private/var/local/hakios_media.log",
++		"/tmp/hakios_media.log",
++	};
++	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++		int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
++		if (fd >= 0) {
++			if (fd != STDERR_FILENO) {
++				dup2(fd, STDERR_FILENO);
++				close(fd);
++			}
++			return;
++		}
++	}
++}
++
+ extern const void *_dyld_get_shared_cache_range(size_t *length);
+ 
+ #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
+@@ -105,6 +126,11 @@
+ 	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+ 	if (vendor != NULL) {
++		static bool said_existing;
++		if (!said_existing) {
++			said_existing = true;
++			say("hakios: mediaserverd: the original sharedCaptureDeviceVendor returned %p (left as is)\n", vendor);
++		}
+ 		return vendor;
+ 	}
+ 	if (!camera && access("/dev/hakios-camera", F_OK) == 0) {
+@@ -116,7 +142,7 @@
+ 		if (camera_vendor == NULL) {
+ 			id made = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("BWFigCaptureDeviceVendor"), sel_registerName("alloc"));
+ 
+-			camera_vendor = ((id (*)(id, SEL, void *))objc_msgSend)(made, sel_registerName("initWithDeviceCreateFunction:"),
++			camera_vendor = ((id (*)(id, SEL, void *))objc_msgSend)(made, sel_registerName("initWithDefaultDeviceCreateFunction:"),
+ 			    (void *)hakios_camera_device_create);
+ 			say("hakios: mediaserverd: the camera's device vendor %s\n", camera_vendor ? "made (camera_device.c)" :
+ 			    "CANNOT BE MADE");
+@@ -479,9 +505,10 @@
+ 
+ /*
+  * The class methods replaced, each as soon as its class exists. `expected` is the unslid address
+- * of the code in iOS 16.5 (20F66): a method that is not what it was is left alone. `original`, where
+- * there is one, keeps what was there (the vendor's: given as it is wherever there is one, and where
+- * there is none, ours only with the kernel's camera or flashlight).
++ * of the code in iOS 26.5.2 (CMCapture of the device's dyld shared cache): a method that is not what
++ * it was is left alone. `original`, where there is one, keeps what was there (the vendor's: given as
++ * it is wherever there is one, and where there is none, ours only with the kernel's camera or
++ * flashlight).
+  */
+ static struct replacement {
+ 	const char *class_name, *selector;
+@@ -490,19 +517,19 @@
+ 	bool instance;                  /* an instance method, not a class method */
+ 	bool done;
+ } replacements[] = {
+-	{ "BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", 0x1a2115c0cUL,
++	{ "BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", 0x1ae7ae570UL,
+ 	  (IMP)prewarm_portrait_filter, NULL, false, false },
+-	{ "BWFigCaptureDeviceVendor", "sharedCaptureDeviceVendor", 0x1a1ef0d04UL,
++	{ "BWFigCaptureDeviceVendor", "sharedCaptureDeviceVendor", 0x1ae2d0b34UL,
+ 	  (IMP)shared_vendor, &original_shared_vendor, false, false },
+-	{ "BWAudioSourceNode", "start:", 0x1a1eefa18UL, (IMP)audio_source_start, &original_audio_source_start, true, false },
+-	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", 0x1a1e99ef8UL,
++	{ "BWAudioSourceNode", "start:", 0x1ae5e822cUL, (IMP)audio_source_start, &original_audio_source_start, true, false },
++	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", 0x1ae3a58a8UL,
+ 	  (IMP)video_stabilization_method, NULL, true, false },
+-	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationType", 0x1a20d8f48UL,
++	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationType", 0x1ae3a598cUL,
+ 	  (IMP)video_stabilization_type, NULL, true, false },
+-	{ "FigCaptureStillImageSettings", "qualityPrioritization", 0x1a1f533dcUL,
++	{ "FigCaptureStillImageSettings", "qualityPrioritization", 0x1ae495ce0UL,
+ 	  (IMP)quality_prioritization, &original_quality_prioritization, true, false },
+-	{ "BWGNRNode", "renderSampleBuffer:forInput:", 0x1a1ec83b8UL, (IMP)gnr_render, NULL, true, false },
+-	{ "BWNodeOutput", "emitSampleBuffer:", 0x1a1ea37e0UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
++	{ "BWGNRNode", "renderSampleBuffer:forInput:", 0x1ae47e03cUL, (IMP)gnr_render, NULL, true, false },
++	{ "BWNodeOutput", "emitSampleBuffer:", 0x1ae3f1500UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
+ };
+ 
+ static void
+@@ -545,7 +572,10 @@
+ 	if (name == NULL || strcmp(name, "mediaserverd") != 0) {
+ 		return;
+ 	}
++	redirect_stderr_to_log();
+ 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
++	say("hakios: mediaserverd: library loaded (pid=%d, slide=%#lx, cache=%#lx)\n", getpid(), (unsigned long)slide,
++	    (unsigned long)(slide + CACHE_BASE));
+ 	torch = open("/dev/hakios-torch", O_WRONLY);
+ 	camera = access("/dev/hakios-camera", F_OK) == 0;
+ 	if (torch >= 0) {
