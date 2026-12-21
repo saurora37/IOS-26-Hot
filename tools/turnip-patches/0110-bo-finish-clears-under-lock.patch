@@ -1,0 +1,38 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index f79cf32..0ab6407 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -571,6 +571,14 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+ 
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+    pthread_mutex_lock(&retire->lock);
++   /* The BO structs live in a sparse array indexed by the handle: clear the entry while retire->lock is held,
++    * before it can be handed on. A reap below may put the handle in the BO cache, where another thread's
++    * darwin_bo_init takes it (darwin_cache_get) and fills this same entry once the lock goes, or releases it to
++    * the kernel (darwin_release_native), whose next BoAlloc on any thread may return the same handle. Zeroed
++    * after the unlock, the entry could already be that live BO, whose command stream then sent the GPU to
++    * address 0 + offset (allocations on one thread overlapping frees on another). */
++   const struct tu_bo gone = *bo;
++   memset(bo, 0, sizeof(*bo));
+    darwin_reap_locked(dev, retire);
+    if (retire->count == DARWIN_RETIRED_BOS && retire->failure == VK_SUCCESS) {
+       ++retire->pressure_waits;
+@@ -587,7 +595,7 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+       uint32_t fence = dw.last_fence;
+       pthread_mutex_unlock(&dw.lock);
+       unsigned slot = (retire->head + retire->count) % DARWIN_RETIRED_BOS;
+-      retire->entries[slot] = {bo->darwin_handle, bo->iova, bo->size, bo->map, bo->darwin_token, fence};
++      retire->entries[slot] = {gone.darwin_handle, gone.iova, gone.size, gone.map, gone.darwin_token, fence};
+       ++retire->count;
+       ++retire->enqueued;
+       darwin_reap_locked(dev, retire);
+@@ -598,9 +606,6 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+    }
+    pthread_mutex_unlock(&retire->lock);
+ 
+-   /* The BO structs live in a sparse array: zero the entry to mark it free. */
+-   memset(bo, 0, sizeof(*bo));
+-
+    u_rwlock_rdunlock(&dev->dma_bo_lock);
+ }
+ 

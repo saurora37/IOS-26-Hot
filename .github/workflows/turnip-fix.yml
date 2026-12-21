@@ -1,0 +1,86 @@
+name: turnip-fix
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ci/*']
+    paths:
+      - ".github/workflows/turnip-fix.yml"
+      - "tools/turnip-patches/**"
+
+concurrency:
+  group: turnip-fix-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode and Homebrew tools
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          brew install llvm bison flex ninja pkg-config glslang spirv-tools
+          if [ -d "$(brew --prefix llvm 2>/dev/null)/bin" ] && [ ! -x /opt/homebrew/opt/llvm/bin/llvm-as ]; then
+            sudo mkdir -p /opt/homebrew/opt/llvm/bin
+            sudo ln -sf "$(brew --prefix llvm)/bin/llvm-as" /opt/homebrew/opt/llvm/bin/llvm-as
+          fi
+          chmod +x tools/*.sh
+
+      - name: Build Mesa Turnip with pinned UniXNU baseline + BO-finish fix
+        run: |
+          set -e
+          git init -q reference-repos/UniXNU
+          git -C reference-repos/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C reference-repos/UniXNU fetch --depth 1 origin cd1b9757fd5d730bf85aabb37a4bce729ede9e58
+          git -C reference-repos/UniXNU checkout -q FETCH_HEAD
+          mkdir -p work/turnip
+          git init -q work/turnip/mesa
+          git -C work/turnip/mesa fetch --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git 85fda3b36405bcaea8bffc64aa4f2651dc90770d || \
+            git -C work/turnip/mesa fetch --depth 1 https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          git -C work/turnip/mesa checkout -q FETCH_HEAD
+          python3 - <<'PY'
+          import json, os, subprocess
+          cfg = json.load(open("reference-repos/UniXNU/scripts/data/adreno-compiler-inputs.json"))
+          for rel in cfg["patches"]:
+              p = os.path.abspath("reference-repos/UniXNU/" + rel)
+              r = subprocess.run(["git", "-C", "work/turnip/mesa", "apply", "--check", p], capture_output=True, text=True)
+              if r.returncode == 0:
+                  subprocess.run(["git", "-C", "work/turnip/mesa", "apply", p], check=True)
+                  print("Applied:", rel)
+              else:
+                  print("Skipped:", rel, r.stderr.strip())
+          assert os.path.exists("work/turnip/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"), "tu_knl_darwin.cc missing!"
+          PY
+          for p in tools/turnip-patches/*.patch; do
+            echo "Applying local patch: $p"
+            git -C work/turnip/mesa apply "$PWD/$p"
+          done
+          grep -q "const struct tu_bo gone = \*bo;" work/turnip/mesa/src/freedreno/vulkan/tu_knl_darwin.cc
+          python3 -m venv work/turnip/venv
+          work/turnip/venv/bin/pip install -q meson mako pyyaml packaging
+          sh tools/build-turnip-ios.sh ios
+          ls -lh work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
+
+      - name: Publish Turnip dylib release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "turnip-fix-${GITHUB_RUN_NUMBER}" \
+            work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib \
+            --title "turnip-fix-${GITHUB_RUN_NUMBER}" \
+            --notes "Turnip 85fda3b3 + UniXNU cd1b975 baseline + BO-finish clears-under-lock fix (turnip 0351)" || true
