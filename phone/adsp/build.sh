@@ -61,6 +61,12 @@ if [ -f 0342-audio-shmprim.patch.b64 ] && ! grep -q 'shm_primed' adsp_q6.c; then
     (cd "$ROOT" && git apply /tmp/0342-audio-shmprim.patch)
 fi
 
+# CI-only follow-up: keep deep shm cushion and resume after a 1-period underrun.
+if [ -f 0342-audio-shmhold.patch.b64 ] && ! grep -q 'shm: underrun' adsp_q6.c; then
+    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-shmhold.patch.b64","rb").read())))' > /tmp/0342-audio-shmhold.patch
+    (cd "$ROOT" && git apply /tmp/0342-audio-shmhold.patch)
+fi
+
 rm -rf out
 mkdir -p out
 
