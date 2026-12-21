@@ -37,6 +37,12 @@ if [ -f 0342-audio-dsp.patch.b64 ] && ! grep -q 'DSP reset released' tfa9874.c; 
     (cd "$ROOT" && git apply /tmp/0342-audio-dsp.patch)
 fi
 
+# CI-only follow-up: raphael DT dai_mi2s3 rx-lines=1 => TFA playback on QUAT_MI2S SD0.
+if [ -f 0342-audio-sdl.patch.b64 ] && ! grep -q 'AFE_PORT_I2S_SD0, 1, 32' adsp_q6.c; then
+    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-sdl.patch.b64","rb").read())))' > /tmp/0342-audio-sdl.patch
+    (cd "$ROOT" && git apply /tmp/0342-audio-sdl.patch)
+fi
+
 rm -rf out
 mkdir -p out
 
