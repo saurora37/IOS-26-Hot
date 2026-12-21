@@ -1,9 +1,19 @@
 --- a/src/inject_media.c
 +++ b/src/inject_media.c
-@@ -66,6 +66,27 @@ say(const char *format, ...)
+@@ -46,6 +46,7 @@
+ #include <pthread.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <unistd.h>
+@@ -64,6 +65,27 @@
+ 		n = sizeof(line) - 1;
+ 	}
  	write(2, line, (size_t)n);
- }
- 
++}
++
 +/* launchd gives mediaserverd /dev/null as its stderr; keep the library's log in a file instead. */
 +static void
 +redirect_stderr_to_log(void)
@@ -23,12 +33,10 @@
 +			return;
 +		}
 +	}
-+}
-+
- extern const void *_dyld_get_shared_cache_range(size_t *length);
+ }
  
- #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
-@@ -105,6 +126,11 @@ shared_vendor(id self, SEL selector)
+ extern const void *_dyld_get_shared_cache_range(size_t *length);
+@@ -105,6 +127,11 @@
  	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
  
  	if (vendor != NULL) {
@@ -40,7 +48,7 @@
  		return vendor;
  	}
  	if (!camera && access("/dev/hakios-camera", F_OK) == 0) {
-@@ -116,7 +142,7 @@ shared_vendor(id self, SEL selector)
+@@ -116,7 +143,7 @@
  		if (camera_vendor == NULL) {
  			id made = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("BWFigCaptureDeviceVendor"), sel_registerName("alloc"));
  
@@ -49,32 +57,147 @@
  			    (void *)hakios_camera_device_create);
  			say("hakios: mediaserverd: the camera's device vendor %s\n", camera_vendor ? "made (camera_device.c)" :
  			    "CANNOT BE MADE");
-@@ -477,11 +503,33 @@ flashlight_classes(void)
- 	stream_class = make_class("HakiosFlashlightStream", stream, sizeof(stream) / sizeof(stream[0]));
+@@ -478,10 +505,148 @@
  }
  
+ /*
++ * iOS 26 keeps probing VideoToolbox's display-pipe alignment by querying
++ * "DisplayPipePlaneBaseAlignment" on the AppleCLCD/AppleRGBOUT service and then treating the
++ * returned NSNumber as a dictionary (-[__NSCFNumber objectForKey:]).  Our display has no such
++ * dictionary, so answer nil to that selector on NSNumber instead of taking the exception.
++ */
++static id
++number_object_for_key(id self, SEL selector, id key)
++{
++	static bool said;
++
++	(void)self;
++	(void)selector;
++	if (!said) {
++		char name[80] = "?";
++		said = true;
++		if (key != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
++			CFStringGetCString((CFStringRef)key, name, sizeof(name), kCFStringEncodingUTF8);
++		}
++		say("hakios: mediaserverd: __NSCFNumber objectForKey:%s -> nil (VideoToolbox display-pipe probe)\n", name);
++	}
++	return nil;
++}
++
++static void
++install_number_object_for_key(void)
++{
++	static bool done;
++	Class cls;
++	Method method;
++
++	if (done) {
++		return;
++	}
++	cls = objc_getClass("__NSCFNumber");
++	if (cls == NULL) {
++		cls = objc_getClass("NSNumber");
++	}
++	if (cls == NULL) {
++		return;
++	}
++	done = true;
++	method = class_getInstanceMethod(cls, sel_registerName("objectForKey:"));
++	if (method == NULL) {
++		class_addMethod(cls, sel_registerName("objectForKey:"), (IMP)number_object_for_key, "@@:@");
++		say("hakios: mediaserverd: added -[%s objectForKey:] -> nil\n", object_getClassName(cls));
++	}
++}
++
++/*
++ * At graph build time CMCapture asks this node how many bytes each output buffer needs, and the
++ * bandwidth decision walks an array of pixel formats that came back from the stream metadata
++ * with an entry FigCapturePixelFormatBytesPerPixel rejects, killing cameracaptured with
++ * NSInvalidArgumentException.  We log the output configuration and return a conservative fixed
++ * estimate so the graph can continue; the format list itself is fixed in camera_device.c later.
++ */
++static uint32_t
++bytes_per_output_buffer(id self, SEL selector, id output_configuration, id output_id)
++{
++	static unsigned said;
++	char id_name[64] = "?";
++	const char *description = "";
++	char line[400];
++
++	(void)self;
++	(void)selector;
++	if (output_id != NULL && CFGetTypeID((CFTypeRef)output_id) == CFStringGetTypeID()) {
++		CFStringGetCString((CFStringRef)output_id, id_name, sizeof(id_name), kCFStringEncodingUTF8);
++	}
++	if (output_configuration != NULL && CFGetTypeID((CFTypeRef)output_configuration) == CFDictionaryGetTypeID()) {
++		CFStringRef d = CFCopyDescription((CFTypeRef)output_configuration);
++		if (d != NULL) {
++			CFStringGetCString(d, line, sizeof(line), kCFStringEncodingUTF8);
++			CFRelease(d);
++			description = line;
++		}
++	}
++	if (said < 16) {
++		said++;
++		say("hakios: mediaserverd: bytesPerOutputBuffer id=%s class=%s config=%s\n", id_name,
++		    output_configuration != NULL ? object_getClassName(output_configuration) : "nil", description);
++	}
++	return 1920u * 1080u * 4u;
++}
++
 +/*
 + * iOS 26's preview sink pipeline only creates the thumbnail fan-out output when the preview
 + * connection has depth-filter rendering enabled. Our camera's preview connection leaves it off,
 + * while captureSession still builds a FigCaptureVideoThumbnailSinkPipeline from a nil
 + * videoThumbnailSinkOutput and BWGraph throws "Output can't be nil". Treat a nil endpoint as an
 + * optional edge: skip the connection instead of aborting cameracaptured.
++ *
++ * The movie-file scaler node is also built while the graph is still inside the configuration
++ * block, but BWGraph's state flags say otherwise ("Can't connect nodes outside of a begin/commit
++ * block" / "Can't currently add connections while running").  Both checks share the bypass
++ * pointer at +0x88: a non-null value skips them.  Set it just for the call and put it back.
 + */
 +static IMP original_bwgraph_connect;
 +
 +static BOOL
 +bwgraph_connect(id self, SEL _cmd, id output, id input, unsigned int pipelineStage, BOOL deferredAttach)
 +{
++	uint8_t *graph = (uint8_t *)self;
++	uintptr_t saved_bypass = 0;
++	bool forced = false;
++	BOOL result;
++
 +	if (output == NULL || input == NULL) {
-+		say("hakios: mediaserverd: BWGraph connect skipped (output=%p input=%p stage=%u deferred=%d)\n",
-+		    output, input, pipelineStage, deferredAttach);
++		static unsigned said_nil;
++		if (said_nil < 12) {
++			said_nil++;
++			say("hakios: mediaserverd: BWGraph connect skipped (output=%p input=%p stage=%u deferred=%d)\n",
++			    output, input, pipelineStage, deferredAttach);
++		}
 +		return YES;
 +	}
-+	return ((BOOL (*)(id, SEL, id, id, unsigned int, BOOL))original_bwgraph_connect)(self, _cmd, output, input,
++	if (graph != NULL) {
++		static unsigned said_force;
++		saved_bypass = *(uintptr_t *)(graph + 0x88);
++		if (saved_bypass == 0 && (graph[0x80] == 1 || (graph[0x81] & 1) == 0)) {
++			if (said_force < 12) {
++				said_force++;
++				say("hakios: mediaserverd: BWGraph connect bypass state (running=%u block=%u) output=%p input=%p stage=%u\n",
++				    graph[0x80], graph[0x81], output, input, pipelineStage);
++			}
++			*(uintptr_t *)(graph + 0x88) = 1;
++			forced = true;
++		}
++	}
++	result = ((BOOL (*)(id, SEL, id, id, unsigned int, BOOL))original_bwgraph_connect)(self, _cmd, output, input,
 +	    pipelineStage, deferredAttach);
++	if (forced) {
++		*(uintptr_t *)(graph + 0x88) = saved_bypass;
++	}
++	return result;
 +}
 +
- /*
++/*
   * The class methods replaced, each as soon as its class exists. `expected` is the unslid address
 - * of the code in iOS 16.5 (20F66): a method that is not what it was is left alone. `original`, where
 - * there is one, keeps what was there (the vendor's: given as it is wherever there is one, and where
@@ -86,7 +209,7 @@
   */
  static struct replacement {
  	const char *class_name, *selector;
-@@ -490,19 +538,21 @@ static struct replacement {
+@@ -490,24 +655,29 @@
  	bool instance;                  /* an instance method, not a class method */
  	bool done;
  } replacements[] = {
@@ -113,10 +236,18 @@
 +	{ "BWNodeOutput", "emitSampleBuffer:", 0x1ae3f1500UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
 +	{ "BWGraph", "connectOutput:toInput:pipelineStage:deferredAttach:", 0x1ae33f004UL,
 +	  (IMP)bwgraph_connect, &original_bwgraph_connect, true, false },
++	{ "BWMultiStreamCameraSourceNode", "_bytesPerOutputBufferForOutputConfiguration:outputID:", 0x1ae7a665cUL,
++	  (IMP)bytes_per_output_buffer, NULL, true, false },
  };
  
  static void
-@@ -542,10 +592,13 @@ hakios_media_init(void)
+ image_added(__unused const struct mach_header *header, __unused intptr_t image_slide)
+ {
++	install_number_object_for_key();
+ 	for (size_t i = 0; i < sizeof(replacements) / sizeof(replacements[0]); i++) {
+ 		struct replacement *r = &replacements[i];
+ 		Class cls;
+@@ -542,10 +712,14 @@
  	const char *name = getprogname();
  	size_t length = 0;
  
@@ -125,6 +256,7 @@
  		return;
  	}
 +	redirect_stderr_to_log();
++	install_number_object_for_key();
  	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
 +	say("hakios: %s: library loaded (pid=%d, slide=%#lx, cache=%#lx)\n", name, getpid(), (unsigned long)slide,
 +	    (unsigned long)(slide + CACHE_BASE));
