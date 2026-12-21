@@ -110,7 +110,7 @@ try_fbs_raw(NSString *bid, const char *tag)
 	id svc = ((id (*)(id, SEL))objc_msgSend)((id)svcClass, sel_registerName("serviceWithDefaultShellEndpoint"));
 	id opts = nil;
 	if (optClass != Nil && class_respondsToSelector(object_getClass((id)optClass), sel_registerName("optionsWithDictionary:")))
-		opts = ((id (*)(id, SEL))objc_msgSend)((id)optClass, sel_registerName("optionsWithDictionary:"), @{});
+		opts = ((id (*)(id, SEL, id))objc_msgSend)((id)optClass, sel_registerName("optionsWithDictionary:"), @{});
 	void (^completion)(id, id) = [^(id a, id b) {
 		sblog("FBSRAW %s completion raw0=%p raw1=%p", tag, a, b);
 	} copy];
