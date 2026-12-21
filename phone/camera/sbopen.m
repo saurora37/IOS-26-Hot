@@ -31,25 +31,6 @@ sblog(const char *fmt, ...)
 }
 
 static void
-log_methods(const char *clsname, const char *filter)
-{
-	Class cls = objc_getClass(clsname);
-	if (cls == Nil) {
-		sblog("class %s missing", clsname);
-		return;
-	}
-	unsigned int count = 0;
-	Method *ms = class_copyMethodList(cls, &count);
-	sblog("methods %s count=%u filter=%s", clsname, count, filter ? filter : "*");
-	for (unsigned int i = 0; i < count; i++) {
-		const char *n = sel_getName(method_getName(ms[i]));
-		if (filter == NULL || strstr(n, filter) != NULL)
-			sblog("  %s %s", class_isMetaClass(cls) ? "+" : "-", n);
-	}
-	free(ms);
-}
-
-static void
 log_encoding(id obj, const char *selname)
 {
 	SEL s = sel_registerName(selname);
@@ -63,91 +44,38 @@ log_encoding(id obj, const char *selname)
 	sblog("encoding %s: %s", selname, m ? method_getTypeEncoding(m) : "(null)");
 }
 
-static id
-call0(id obj, const char *sel)
-{
-	SEL s = sel_registerName(sel);
-	if (obj == nil || ![obj respondsToSelector:s])
-		return nil;
-	return ((id (*)(id, SEL))objc_msgSend)(obj, s);
-}
-
 static void
-log_proxy(const char *tag, id p)
+describe_error(const char *tag, id err)
 {
-	if (p == nil) {
-		sblog("%s proxy=nil", tag);
+	if (err == nil) {
+		sblog("%s err=nil", tag);
 		return;
 	}
-	sblog("%s proxy=%p class=%s", tag, p, class_getName(object_getClass(p)));
-	id v = call0(p, "bundleIdentifier");
-	sblog("%s bundleIdentifier=%s", tag, v ? [[v description] UTF8String] : "(nil)");
-	v = call0(p, "applicationType");
-	sblog("%s applicationType=%s", tag, v ? [[v description] UTF8String] : "(nil)");
-	v = call0(p, "bundleURL");
-	sblog("%s bundleURL=%s", tag, v ? [[v description] UTF8String] : "(nil)");
-	v = call0(p, "bundleVersion");
-	sblog("%s bundleVersion=%s", tag, v ? [[v description] UTF8String] : "(nil)");
-	for (const char *m = "isPlaceholder"; m != NULL; m = strcmp(m, "isPlaceholder") == 0 ? "isAdHocCodeSigned" :
-	    strcmp(m, "isAdHocCodeSigned") == 0 ? "isLaunchProhibited" :
-	    strcmp(m, "isLaunchProhibited") == 0 ? "isDeletable" :
-	    strcmp(m, "isDeletable") == 0 ? "isInstalled" : NULL) {
-		SEL s = sel_registerName(m);
-		if ([p respondsToSelector:s])
-			sblog("%s %s=%d", tag, m, ((BOOL (*)(id, SEL))objc_msgSend)(p, s));
+	@try {
+		sblog("%s err=%s", tag, [[err description] UTF8String]);
+		sblog("%s domain=%s code=%ld", tag,
+		    [[err domain] UTF8String], (long)[err code]);
+		sblog("%s userInfo=%s", tag,
+		    [[[err userInfo] description] UTF8String]);
+	} @catch (id e) {
+		sblog("%s error introspection failed", tag);
 	}
 }
 
-static void
-diagnose_apps(void)
+static id
+get_ws(void)
 {
-	@autoreleasepool {
-		Class wsClass = objc_getClass("LSApplicationWorkspace");
-		sblog("diag LSApplicationWorkspace=%p", wsClass);
-		id ws = call0((id)wsClass, "defaultWorkspace");
-		sblog("diag workspace=%p", ws);
-		id arr = call0(ws, "allInstalledApplications");
-		if ([arr isKindOfClass:[NSArray class]]) {
-			NSArray *a = arr;
-			sblog("diag allInstalledApplications count=%lu", (unsigned long)a.count);
-			unsigned long cam = NSNotFound, pref = NSNotFound, shown = 0;
-			for (unsigned long i = 0; i < a.count; i++) {
-				id bid = call0(a[i], "bundleIdentifier");
-				if (![bid isKindOfClass:[NSString class]])
-					continue;
-				if (shown < 4) {
-					sblog("diag installed[%lu]=%s", i, [bid UTF8String]);
-					shown++;
-				}
-				if ([bid isEqualToString:@"com.apple.camera"])
-					cam = i;
-				if ([bid isEqualToString:@"com.apple.Preferences"])
-					pref = i;
-			}
-			sblog("diag installed camera_idx=%ld pref_idx=%ld", (long)cam, (long)pref);
-		} else {
-			sblog("diag allInstalledApplications=%p", arr);
-		}
-
-		Class proxyClass = objc_getClass("LSApplicationProxy");
-		sblog("diag LSApplicationProxy=%p", proxyClass);
-		if (proxyClass != Nil) {
-			SEL s = sel_registerName("applicationProxyForIdentifier:");
-			Class meta = object_getClass((id)proxyClass);
-			if (class_respondsToSelector(meta, s)) {
-				id p = ((id (*)(id, SEL, id))objc_msgSend)((id)proxyClass, s, @"com.apple.camera");
-				log_proxy("diag proxy-camera", p);
-				id p2 = ((id (*)(id, SEL, id))objc_msgSend)((id)proxyClass, s, @"com.apple.Preferences");
-				log_proxy("diag proxy-preferences", p2);
-			} else {
-				sblog("diag LSApplicationProxy class method applicationProxyForIdentifier: missing");
-			}
-		}
-	}
+	Class wsClass = objc_getClass("LSApplicationWorkspace");
+	if (wsClass == Nil)
+		return nil;
+	SEL s = sel_registerName("defaultWorkspace");
+	if (!class_respondsToSelector(object_getClass((id)wsClass), s))
+		return nil;
+	return ((id (*)(id, SEL))objc_msgSend)((id)wsClass, s);
 }
 
 static void
-try_fbs(NSString *bid, const char *tag, void (^done)(int))
+try_fbs_1arg(NSString *bid, const char *tag)
 {
 	void *h = dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
 	Class svcClass = objc_getClass("FBSOpenApplicationService");
@@ -155,50 +83,85 @@ try_fbs(NSString *bid, const char *tag, void (^done)(int))
 	sblog("FBS %s handle=%p svcClass=%p optClass=%p", tag, h, svcClass, optClass);
 	if (svcClass == Nil)
 		return;
-	id svc = call0((id)svcClass, "serviceWithDefaultShellEndpoint");
-	sblog("FBS %s service=%p", tag, svc);
+	id svc = ((id (*)(id, SEL))objc_msgSend)((id)svcClass, sel_registerName("serviceWithDefaultShellEndpoint"));
+	id opts = nil;
+	if (optClass != Nil && class_respondsToSelector(object_getClass((id)optClass), sel_registerName("optionsWithDictionary:")))
+		opts = ((id (*)(id, SEL, id))objc_msgSend)((id)optClass, sel_registerName("optionsWithDictionary:"), @{});
+	sblog("FBS %s service=%p options=%p bid=%s", tag, svc, opts, [bid UTF8String]);
 	if (svc == nil)
 		return;
-	log_encoding(svc, "openApplication:withOptions:completion:");
-	log_encoding((id)optClass, "optionsWithDictionary:");
-	id opts = nil;
-	if (optClass != Nil) {
-		SEL os = sel_registerName("optionsWithDictionary:");
-		if (class_respondsToSelector(object_getClass((id)optClass), os))
-			opts = ((id (*)(id, SEL, id))objc_msgSend)((id)optClass, os, @{});
-	}
-	sblog("FBS %s options=%p bid=%s", tag, opts, [bid UTF8String]);
 	void (^completion)(id) = [^(id err) {
-		NSString *d = err ? [err description] : @"(nil)";
-		sblog("FBS %s completion err=%s", tag, [d UTF8String]);
-		if (err != nil) {
-			@try {
-				sblog("FBS %s domain=%s code=%ld", tag,
-				    [[err domain] UTF8String], (long)[err code]);
-				sblog("FBS %s userInfo=%s", tag,
-				    [[[err userInfo] description] UTF8String]);
-			} @catch (id e) {
-				sblog("FBS %s error introspection failed", tag);
-			}
-		}
-		if (done)
-			done(err == nil ? 0 : 1);
+		sblog("FBS %s completion arg0=%p", tag, err);
+		if (err != nil && (uintptr_t)err > 0x1000)
+			describe_error(tag, err);
 	} copy];
-	SEL sel = sel_registerName("openApplication:withOptions:completion:");
-	sblog("FBS %s calling", tag);
-	((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, sel, bid, opts, completion);
+	((void (*)(id, SEL, id, id, id))objc_msgSend)(svc,
+	    sel_registerName("openApplication:withOptions:completion:"), bid, opts, completion);
 }
 
 static void
-try_sbs_launch(NSString *bid, const char *tag)
+try_fbs_raw(NSString *bid, const char *tag)
 {
-	void *h = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
-	typedef int (*sbs_launch_fn)(CFStringRef identifier, Boolean suspended);
-	sbs_launch_fn fn = (sbs_launch_fn)dlsym(h != NULL ? h : RTLD_DEFAULT, "SBSLaunchApplicationWithIdentifier");
-	sblog("SBS %s fn=%p", tag, fn);
-	if (fn != NULL) {
-		int rc = fn((__bridge CFStringRef)bid, false);
-		sblog("SBS %s %s rc=%d", tag, [bid UTF8String], rc);
+	void *h = dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
+	Class svcClass = objc_getClass("FBSOpenApplicationService");
+	Class optClass = objc_getClass("FBSOpenApplicationOptions");
+	if (svcClass == Nil)
+		return;
+	id svc = ((id (*)(id, SEL))objc_msgSend)((id)svcClass, sel_registerName("serviceWithDefaultShellEndpoint"));
+	id opts = nil;
+	if (optClass != Nil && class_respondsToSelector(object_getClass((id)optClass), sel_registerName("optionsWithDictionary:")))
+		opts = ((id (*)(id, SEL))objc_msgSend)((id)optClass, sel_registerName("optionsWithDictionary:"), @{});
+	void (^completion)(id, id) = [^(id a, id b) {
+		sblog("FBSRAW %s completion raw0=%p raw1=%p", tag, a, b);
+	} copy];
+	sblog("FBSRAW %s calling service=%p opts=%p", tag, svc, opts);
+	((void (*)(id, SEL, id, id, id))objc_msgSend)(svc,
+	    sel_registerName("openApplication:withOptions:completion:"), bid, opts, completion);
+}
+
+static void
+try_fbssystem(NSString *bid, const char *tag)
+{
+	Class fbClass = objc_getClass("FBSSystemService");
+	sblog("FBSSystemService %s class=%p", tag, fbClass);
+	if (fbClass == Nil)
+		return;
+	id svc = ((id (*)(id, SEL))objc_msgSend)((id)fbClass, sel_registerName("sharedService"));
+	sblog("FBSSystemService %s service=%p", tag, svc);
+	if (svc == nil)
+		return;
+	log_encoding(svc, "openApplication:options:withResult:");
+	void (^resultBlock)(id, id) = [^(id err, id result) {
+		sblog("FBSSystemService %s completion err=%p result=%p", tag, err, result);
+		if (err != nil && (uintptr_t)err > 0x1000)
+			describe_error(tag, err);
+		if (result != nil && (uintptr_t)result > 0x1000) {
+			@try {
+				sblog("FBSSystemService %s result=%s", tag, [[result description] UTF8String]);
+			} @catch (id e) {}
+		}
+	} copy];
+	((void (*)(id, SEL, id, id, id))objc_msgSend)(svc,
+	    sel_registerName("openApplication:options:withResult:"), bid, @{}, resultBlock);
+}
+
+static void
+try_ls_url(const char *tag)
+{
+	id ws = get_ws();
+	if (ws == nil)
+		return;
+	NSURL *u = [NSURL URLWithString:@"camera://"];
+	for (const char *selname = "openSensitiveURL:withOptions:error:";
+	    selname != NULL; selname = strcmp(selname, "openSensitiveURL:withOptions:error:") == 0 ? "openURL:withOptions:error:" : NULL) {
+		SEL s = sel_registerName(selname);
+		if (![ws respondsToSelector:s])
+			continue;
+		log_encoding(ws, selname);
+		NSError *err = nil;
+		BOOL ok = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(ws, s, u, @{}, &err);
+		sblog("LS %s %s -> %d", tag, selname, ok);
+		describe_error(tag, err);
 	}
 }
 
@@ -206,29 +169,26 @@ __attribute__((constructor)) static void
 sbopen_init(void)
 {
 	sblog("ctor pid=%d", getpid());
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
-			log_methods("LSApplicationWorkspace", "open");
-			diagnose_apps();
-			try_fbs(@"com.apple.Preferences", "settings", ^(int failed) {
-				sblog("FBS settings result failed=%d", failed);
-			});
+			try_fbs_1arg(@"com.apple.Preferences", "fbs1-settings");
+			try_fbs_raw(@"com.apple.Preferences", "fbsraw-settings");
+			try_fbssystem(@"com.apple.Preferences", "fbsys-settings");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
-			sblog("opening camera via FBS");
-			try_fbs(@"com.apple.camera", "camera", ^(int failed) {
-				sblog("FBS camera result failed=%d", failed);
-			});
+			try_fbs_1arg(@"com.apple.camera", "fbs1-camera");
+			try_fbs_raw(@"com.apple.camera", "fbsraw-camera");
+			try_fbssystem(@"com.apple.camera", "fbsys-camera");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
-			try_sbs_launch(@"com.apple.camera", "camera");
+			try_ls_url("ls-url-camera");
 		}
 	});
 }
