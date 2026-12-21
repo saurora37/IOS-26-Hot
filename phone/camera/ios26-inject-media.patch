@@ -92,12 +92,13 @@
  
  static void
 @@ -545,7 +572,10 @@
- 	if (name == NULL || strcmp(name, "mediaserverd") != 0) {
+-	if (name == NULL || strcmp(name, "mediaserverd") != 0) {
++	if (name == NULL || (strcmp(name, "mediaserverd") != 0 && strcmp(name, "cameracaptured") != 0)) {
  		return;
  	}
 +	redirect_stderr_to_log();
  	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
-+	say("hakios: mediaserverd: library loaded (pid=%d, slide=%#lx, cache=%#lx)\n", getpid(), (unsigned long)slide,
++	say("hakios: %s: library loaded (pid=%d, slide=%#lx, cache=%#lx)\n", name, getpid(), (unsigned long)slide,
 +	    (unsigned long)(slide + CACHE_BASE));
  	torch = open("/dev/hakios-torch", O_WRONLY);
  	camera = access("/dev/hakios-camera", F_OK) == 0;
