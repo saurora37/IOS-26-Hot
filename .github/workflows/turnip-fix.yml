@@ -8,10 +8,6 @@ on:
       - ".github/workflows/turnip-fix.yml"
       - "tools/turnip-patches/**"
 
-concurrency:
-  group: turnip-fix-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: write
 
