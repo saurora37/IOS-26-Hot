@@ -24,6 +24,9 @@ fi
 if [ -f ios26-camera-device.patch ] && ! grep -q 'say_once("stream: read"' src/camera_device.c; then
 	patch -p1 < ios26-camera-device.patch
 fi
+if [ -f ios26-format-fix.patch ] && ! grep -q 'SIFRBinningFactor' src/camera_device.c; then
+	patch -p1 < ios26-format-fix.patch
+fi
 "$CC" -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -o out/camera_test src/camera_test.c src/camera_isp.c -lm
 strip -x out/camera_test
 codesign -f -s - out/camera_test

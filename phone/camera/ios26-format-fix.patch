@@ -1,0 +1,114 @@
+--- a/src/camera_device.c
++++ b/src/camera_device.c
+@@ -360,9 +360,18 @@
+ 	return o;
+ }
+ 
++struct format_spec {
++	int             sensor_w, sensor_h, max_fps;
++	int             crop_w, crop_h;
++	int             hq_w, hq_h;
++	int             auto_focus;
++};
++
+ static CFDictionaryRef
+-format(int sensor_width, int sensor_height, int max_fps, bool binned, double fov)
+-{
++format(const struct format_spec *fs, bool binned, double fov)
++{
++	int sensor_width = fs->sensor_w, sensor_height = fs->sensor_h;
++	int crop_width = fs->crop_w, crop_height = fs->crop_h;
+ 	CFMutableDictionaryRef f = (CFMutableDictionaryRef)new_dict(), outputs = (CFMutableDictionaryRef)new_dict();
+ 	CMVideoFormatDescriptionRef fd = NULL;
+ 
+@@ -371,7 +380,7 @@
+ 		put(f, "FormatDescription", fd);
+ 	}
+ 	put(f, "VideoMinFrameRate", number_f(2));
+-	put(f, "VideoMaxFrameRate", number_f(max_fps));
++	put(f, "VideoMaxFrameRate", number_f(fs->max_fps));
+ 	put(f, "VideoIsBinned", CFRetain(binned ? kCFBooleanTrue : kCFBooleanFalse));
+ 	put(f, "VideoBinningFactorHorizontal", number_i(binned ? 2 : 1));
+ 	put(f, "VideoBinningFactorVertical", number_i(binned ? 2 : 1));
+@@ -384,6 +393,15 @@
+ 	put(f, "Experimental", CFRetain(kCFBooleanFalse));
+ 	put(f, "SensorWidth", number_i(sensor_width));
+ 	put(f, "SensorHeight", number_i(sensor_height));
++	if (fs->hq_w > 0 && fs->hq_h > 0) {
++		put(f, "HighQualitySensorWidth", number_i(fs->hq_w));
++		put(f, "HighQualitySensorHeight", number_i(fs->hq_h));
++	}
++	put(f, "SIFREnabled", CFRetain(kCFBooleanTrue));
++	put(f, "SIFRBinningFactor", number_i(1));
++	if (fs->auto_focus > 0) {
++		put(f, "AutoFocusSystem", number_i(fs->auto_focus));
++	}
+ 	put(f, "ISOBase", number_f(32));
+ 	put(f, "DefaultAEMaxGain", number_f(64));
+ 
+@@ -392,18 +410,18 @@
+ 	 * output dimensions (confirmed by a hook: -[FigCaptureSourceVideoFormat sensorCropDimensions] /
+ 	 * postGDCCropDimensions] return these). Everything spans the full sensor: no GDC crop.
+ 	 */
+-	put(f, "SensorCropWidth", number_i(sensor_width));
+-	put(f, "SensorCropHeight", number_i(sensor_height));
+-	put(f, "PreGDCSensorCropWidth", number_i(sensor_width));
+-	put(f, "PreGDCSensorCropHeight", number_i(sensor_height));
+-	put(f, "PostGDCCropWidth", number_i(sensor_width));
+-	put(f, "PostGDCCropHeight", number_i(sensor_height));
+-	put(f, "GeometricDistortionCorrectedNativeWidth", number_i(sensor_width));
+-	put(f, "GeometricDistortionCorrectedNativeHeight", number_i(sensor_height));
+-
+-	put(outputs, "PrimaryScaler", output_info(sensor_width, sensor_height));
+-	put(outputs, "SecondaryScaler", output_info(sensor_width, sensor_height));
+-	put(outputs, "StillImage", output_info(sensor_width, sensor_height));
++	put(f, "SensorCropWidth", number_i(crop_width));
++	put(f, "SensorCropHeight", number_i(crop_height));
++	put(f, "PreGDCSensorCropWidth", number_i(crop_width));
++	put(f, "PreGDCSensorCropHeight", number_i(crop_height));
++	put(f, "PostGDCCropWidth", number_i(crop_width));
++	put(f, "PostGDCCropHeight", number_i(crop_height));
++	put(f, "GeometricDistortionCorrectedNativeWidth", number_i(crop_width));
++	put(f, "GeometricDistortionCorrectedNativeHeight", number_i(crop_height));
++
++	put(outputs, "PrimaryScaler", output_info(crop_width, crop_height));
++	put(outputs, "SecondaryScaler", output_info(crop_width, crop_height));
++	put(outputs, "StillImage", output_info(crop_width, crop_height));
+ 	put(f, "SupportedOutputs", outputs);
+ 	return f;
+ }
+@@ -443,12 +461,12 @@
+ 	const char      *name, *unique_id;
+ 	bool            turned;         /* its sensor the other way up from the iPhone's: the pictures turned half round */
+ 	double          focal_length, f_number, pixel_size, fov;
+-	int             formats[2][3];  /* sensor width, height, frames a second of "Photo" and of a video format */
++	struct format_spec formats[2];  /* "Photo" and a video format, matched against iOS 26 D421/D431 plist */
+ } cameras[2] = {
+ 	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 4.0, 1.8, 1.22, 65.0,
+-	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
++	  { { 4224, 3168, 60, 4224, 3168, 4032, 3024, 2 }, { 4224, 2384, 60, 4224, 2376, 0, 0, 2 } } }, /* "Photo", "Video-60" */
+ 	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", true, 2.87, 2.2, 1.0, 70.0,
+-	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
++	  { { 4032, 3024, 30, 4032, 3024, 4032, 3024, 0 }, { 4032, 2272, 30, 4032, 2268, 0, 0, 0 } } }, /* "Photo", "Video-30" */
+ };
+ 
+ struct stream {
+@@ -1974,15 +1992,15 @@
+ 	s->zoom = 1;
+ 	s->af_window[0] = s->af_window[1] = 0.3f;
+ 	s->af_window[2] = s->af_window[3] = 0.7f;
+-	s->max_fps = 30;
++	s->max_fps = camera->formats[1].max_fps;
+ 	s->camera = camera;
+ 	s->port = port;
+ 	for (int i = 0; i < OUTPUTS; i++) {
+ 		s->out[i].name = output_names[i];
+ 	}
+ 
+-	CFDictionaryRef f[2] = { format(camera->formats[0][0], camera->formats[0][1], camera->formats[0][2], false, camera->fov),
+-		format(camera->formats[1][0], camera->formats[1][1], camera->formats[1][2], false, camera->fov) };
++	CFDictionaryRef f[2] = { format(&camera->formats[0], false, camera->fov),
++		format(&camera->formats[1], false, camera->fov) };
+ 
+ 	s->formats = CFArrayCreate(NULL, (const void **)f, 2, &kCFTypeArrayCallBacks);
+ 	s->supported = supported(stream_props, sizeof(stream_props) / sizeof(stream_props[0]));
