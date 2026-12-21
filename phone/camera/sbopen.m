@@ -60,7 +60,7 @@ try_fbs_open(NSString *bid, const char *tag)
 	id svc = ((id (*)(id, SEL))objc_msgSend)((id)svcClass, sel_registerName("serviceWithDefaultShellEndpoint"));
 	id opts = nil;
 	if (optClass != Nil && class_respondsToSelector(object_getClass((id)optClass), sel_registerName("optionsWithDictionary:")))
-		opts = ((id (*)(id, SEL, id))objc_msgSend)((id)optClass, sel_registerName("optionsWithDictionary:"), @{});
+		opts = ((id (*)(id, SEL, id))objc_msgSend)((id)optClass, sel_registerName("optionsWithDictionary:"), @{ @"__UnlockDevice": @YES });
 	sblog("FBS %s service=%p options=%p bid=%s", tag, svc, opts, [bid UTF8String]);
 	if (svc == nil)
 		return;
@@ -90,7 +90,7 @@ try_fbssystem(NSString *bid, const char *tag)
 			describe_error(tag, err);
 	} copy];
 	((void (*)(id, SEL, id, id, id))objc_msgSend)(svc,
-	    sel_registerName("openApplication:options:withResult:"), bid, @{}, resultBlock);
+	    sel_registerName("openApplication:options:withResult:"), bid, @{ @"__UnlockDevice": @YES }, resultBlock);
 }
 
 static void
