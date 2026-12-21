@@ -35,16 +35,19 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-          for pkg in ninja bison flex; do
+          for pkg in ninja bison flex glslang spirv-tools; do
             brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
           done
-          echo "TURNIP_PATH=$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix ninja)/bin" >> "$GITHUB_ENV"
+          GP=$(brew --prefix glslang)
+          echo "TURNIP_PATH=$GP/bin:$(brew --prefix spirv-tools)/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix ninja)/bin" >> "$GITHUB_ENV"
+          echo "PATH=$GP/bin:$(brew --prefix spirv-tools)/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix ninja)/bin:$PATH" >> "$GITHUB_ENV"
           chmod +x tools/*.sh
 
       - name: Build Mesa Turnip with pinned UniXNU baseline + BO-finish fix
         run: |
           set -Eeuo pipefail
           export PATH="$TURNIP_PATH:$PATH"
+          which glslangValidator && glslangValidator --version | head -3 || true
           summarize_logs() {
             msg="$1"
             for f in work/turnip/configure-ios.log work/turnip/build-ios.log; do
