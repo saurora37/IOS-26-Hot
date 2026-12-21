@@ -1,6 +1,8 @@
+diff --git a/src/inject_media.c b/src/inject_media.c
+index 43092f0..023339d 100644
 --- a/src/inject_media.c
 +++ b/src/inject_media.c
-@@ -66,6 +66,27 @@
+@@ -66,6 +66,27 @@ say(const char *format, ...)
  	write(2, line, (size_t)n);
  }
  
@@ -28,7 +30,7 @@
  extern const void *_dyld_get_shared_cache_range(size_t *length);
  
  #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
-@@ -105,6 +126,11 @@
+@@ -105,6 +126,11 @@ shared_vendor(id self, SEL selector)
  	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
  
  	if (vendor != NULL) {
@@ -40,7 +42,7 @@
  		return vendor;
  	}
  	if (!camera && access("/dev/hakios-camera", F_OK) == 0) {
-@@ -116,7 +142,7 @@
+@@ -116,7 +142,7 @@ shared_vendor(id self, SEL selector)
  		if (camera_vendor == NULL) {
  			id made = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("BWFigCaptureDeviceVendor"), sel_registerName("alloc"));
  
@@ -49,8 +51,31 @@
  			    (void *)hakios_camera_device_create);
  			say("hakios: mediaserverd: the camera's device vendor %s\n", camera_vendor ? "made (camera_device.c)" :
  			    "CANNOT BE MADE");
-@@ -479,9 +505,10 @@
+@@ -477,11 +503,33 @@ flashlight_classes(void)
+ 	stream_class = make_class("HakiosFlashlightStream", stream, sizeof(stream) / sizeof(stream[0]));
+ }
  
++/*
++ * iOS 26's preview sink pipeline only creates the thumbnail fan-out output when the preview
++ * connection has depth-filter rendering enabled. Our camera's preview connection leaves it off,
++ * while captureSession still builds a FigCaptureVideoThumbnailSinkPipeline from a nil
++ * videoThumbnailSinkOutput and BWGraph throws "Output can't be nil". Treat a nil endpoint as an
++ * optional edge: skip the connection instead of aborting cameracaptured.
++ */
++static IMP original_bwgraph_connect;
++
++static BOOL
++bwgraph_connect(id self, SEL _cmd, id output, id input, unsigned int pipelineStage, BOOL deferredAttach)
++{
++	if (output == NULL || input == NULL) {
++		say("hakios: mediaserverd: BWGraph connect skipped (output=%p input=%p stage=%u deferred=%d)\n",
++		    output, input, pipelineStage, deferredAttach);
++		return YES;
++	}
++	return ((BOOL (*)(id, SEL, id, id, unsigned int, BOOL))original_bwgraph_connect)(self, _cmd, output, input,
++	    pipelineStage, deferredAttach);
++}
++
  /*
   * The class methods replaced, each as soon as its class exists. `expected` is the unslid address
 - * of the code in iOS 16.5 (20F66): a method that is not what it was is left alone. `original`, where
@@ -63,7 +88,7 @@
   */
  static struct replacement {
  	const char *class_name, *selector;
-@@ -490,19 +517,19 @@
+@@ -490,19 +538,21 @@ static struct replacement {
  	bool instance;                  /* an instance method, not a class method */
  	bool done;
  } replacements[] = {
@@ -88,10 +113,15 @@
 -	{ "BWNodeOutput", "emitSampleBuffer:", 0x1a1ea37e0UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
 +	{ "BWGNRNode", "renderSampleBuffer:forInput:", 0x1ae47e03cUL, (IMP)gnr_render, NULL, true, false },
 +	{ "BWNodeOutput", "emitSampleBuffer:", 0x1ae3f1500UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
++	{ "BWGraph", "connectOutput:toInput:pipelineStage:deferredAttach:", 0x1ae33f004UL,
++	  (IMP)bwgraph_connect, &original_bwgraph_connect, true, false },
  };
  
  static void
-@@ -545,7 +572,10 @@
+@@ -542,10 +592,13 @@ hakios_media_init(void)
+ 	const char *name = getprogname();
+ 	size_t length = 0;
+ 
 -	if (name == NULL || strcmp(name, "mediaserverd") != 0) {
 +	if (name == NULL || (strcmp(name, "mediaserverd") != 0 && strcmp(name, "cameracaptured") != 0)) {
  		return;
