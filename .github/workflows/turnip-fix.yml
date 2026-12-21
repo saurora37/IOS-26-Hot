@@ -39,17 +39,34 @@ jobs:
 
       - name: Build Mesa Turnip with pinned UniXNU baseline + BO-finish fix
         run: |
-          set -e
+          set -Eeuo pipefail
           export PATH="$TURNIP_PATH:$PATH"
+          dump_fail() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              msg="rc=$rc at line ${FAIL_LINE:-?}"
+              for f in work/turnip/configure-ios.log work/turnip/build-ios.log; do
+                if [ -f "$f" ]; then
+                  msg="$msg || $f: $(tail -n 25 "$f" | tr '\n' ' ' | cut -c1-2500)"
+                fi
+              done
+              echo "::error title=turnip-build-fail::${msg}"
+            fi
+            exit $rc
+          }
+          trap 'FAIL_LINE=$LINENO' ERR
+          trap dump_fail EXIT
+          echo "::warning title=phase::fetch UniXNU"
           git init -q reference-repos/UniXNU
           git -C reference-repos/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
           git -C reference-repos/UniXNU fetch --depth 1 origin cd1b9757fd5d730bf85aabb37a4bce729ede9e58
           git -C reference-repos/UniXNU checkout -q FETCH_HEAD
+          echo "::warning title=phase::fetch Mesa"
           mkdir -p work/turnip
           git init -q work/turnip/mesa
-          git -C work/turnip/mesa fetch --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git 85fda3b36405bcaea8bffc64aa4f2651dc90770d || \
-            git -C work/turnip/mesa fetch --depth 1 https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          (git -C work/turnip/mesa fetch --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git 85fda3b36405bcaea8bffc64aa4f2651dc90770d || git -C work/turnip/mesa fetch --depth 1 https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d)
           git -C work/turnip/mesa checkout -q FETCH_HEAD
+          echo "::warning title=phase::apply patches"
           python3 - <<'PY'
           import json, os, subprocess
           cfg = json.load(open("reference-repos/UniXNU/scripts/data/adreno-compiler-inputs.json"))
@@ -63,18 +80,35 @@ jobs:
                   print("Skipped:", rel, r.stderr.strip())
           assert os.path.exists("work/turnip/mesa/src/freedreno/vulkan/tu_knl_darwin.cc"), "tu_knl_darwin.cc missing!"
           PY
+          for p in phone/turnip/patches/*.patch; do
+            echo "Applying phone patch: $p"
+            git -C work/turnip/mesa apply "$PWD/$p"
+          done
           for p in tools/turnip-patches/*.patch; do
             echo "Applying local patch: $p"
             git -C work/turnip/mesa apply "$PWD/$p"
           done
           grep -q "const struct tu_bo gone = \*bo;" work/turnip/mesa/src/freedreno/vulkan/tu_knl_darwin.cc
+          echo "::warning title=phase::venv"
           python3 -m venv work/turnip/venv
           work/turnip/venv/bin/pip install -q meson mako pyyaml packaging
-          sh tools/build-turnip-ios.sh ios
+          echo "::warning title=phase::meson"
+          if ! sh tools/build-turnip-ios.sh ios; then
+            rc=$?
+            msg="build-turnip-ios rc=$rc"
+            for f in work/turnip/configure-ios.log work/turnip/build-ios.log; do
+              if [ -f "$f" ]; then
+                msg="$msg || $f: $(tail -n 40 "$f" | tr '\n' ' ' | cut -c1-3500)"
+              fi
+            done
+            echo "::error title=turnip-script-fail::${msg}"
+            exit $rc
+          fi
           dylib=work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
           strip -x "$dylib"
           codesign -f -s - "$dylib"
           ls -lh "$dylib"
+          echo "::warning title=phase::build done"
 
       - name: Publish Turnip dylib release
         env:
