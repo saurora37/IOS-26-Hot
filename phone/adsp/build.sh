@@ -55,6 +55,12 @@ if [ -f 0342-audio-tdmssize.patch.b64 ] && ! grep -q 'TDMSSIZE=23' tfa9874.c; th
     (cd "$ROOT" && git apply /tmp/0342-audio-tdmssize.patch)
 fi
 
+# CI-only follow-up: shm ring priming/trim (avoid partial-period underrun crackle).
+if [ -f 0342-audio-shmprim.patch.b64 ] && ! grep -q 'shm_primed' adsp_q6.c; then
+    python3 -c 'import base64,gzip,sys; sys.stdout.buffer.write(gzip.decompress(base64.b64decode(open("0342-audio-shmprim.patch.b64","rb").read())))' > /tmp/0342-audio-shmprim.patch
+    (cd "$ROOT" && git apply /tmp/0342-audio-shmprim.patch)
+fi
+
 rm -rf out
 mkdir -p out
 
