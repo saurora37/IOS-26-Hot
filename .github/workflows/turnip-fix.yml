@@ -43,9 +43,10 @@ jobs:
           curl -fL --retry 3 --connect-timeout 20 -o "$RUNNER_TEMP/glslang.zip" \
             "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.zip"
           unzip -q -o "$RUNNER_TEMP/glslang.zip" -d "$GLSLANG_DIR"
-          GLSLANG_BIN=$(dirname "$(find "$GLSLANG_DIR" -type f -name glslangValidator | head -1)")
+          GLSLANG_BIN=$(dirname "$(find "$GLSLANG_DIR" \( -type f -o -type l \) -name glslangValidator | head -1)")
           test -n "$GLSLANG_BIN" || { echo "glslangValidator not found in release zip"; find "$GLSLANG_DIR" -maxdepth 4 | head -50; exit 1; }
-          chmod +x "$GLSLANG_BIN/glslangValidator"
+          ls -l "$GLSLANG_BIN"
+          chmod +x "$GLSLANG_BIN/glslang" "$GLSLANG_BIN/glslangValidator"
           "$GLSLANG_BIN/glslangValidator" --version | head -3
           echo "TURNIP_PATH=$GLSLANG_BIN:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix ninja)/bin" >> "$GITHUB_ENV"
           echo "PATH=$GLSLANG_BIN:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$(brew --prefix ninja)/bin:$PATH" >> "$GITHUB_ENV"
@@ -136,4 +137,4 @@ jobs:
           gh release create "turnip-fix-${GITHUB_RUN_NUMBER}" \
             work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib \
             --title "turnip-fix-${GITHUB_RUN_NUMBER}" \
-            --notes "Turnip 85fda3b3 + UniXNU cd1b975 baseline + BO-finish clears-under-lock fix (turnip 0351)" || true
+            --notes "Turnip 85fda3b3 + UniXNU cd1b9757 baseline + BO-finish clears-under-lock fix (turnip 0351)" || true
