@@ -2,6 +2,7 @@
 # Build the raphael camera userland stack for iOS arm64 into phone/camera/out:
 #   camera_test            /dev/hakios-camera raw frame reader (upstream cam=5 interface)
 #   camera_avtest          AVFoundation video-device probe
+#   heic_probe             ImageIO HEIC decode / wallpaper probe
 #   libhakios.media.dylib  mediaserverd H10ISP capture-device shim
 # Sources come from yfl520/hackios-raphael (same SM8150 raphael board), pinned to
 # the commit whose kernel camera driver matches xnu/patches-26/0342.
@@ -26,6 +27,9 @@ codesign -f -s - out/camera_test
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -o out/camera_avtest src/camera_avtest.m
 strip -x out/camera_avtest
 codesign -f -s - out/camera_avtest
+"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework ImageIO -framework CoreGraphics -o out/heic_probe src/camera_heictest.m
+strip -x out/heic_probe
+codesign -f -s - out/heic_probe
 "$CC" -O2 -Wall -dynamiclib -install_name /usr/local/lib/libhakios.media.dylib -Isrc \
 	-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc \
 	-o out/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c -lm
