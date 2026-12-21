@@ -20,12 +20,23 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           chmod +x work/userland/bin/ios-cc phone/adsp/build.sh
       - name: Build adspd and hot-audiotest
-        run: sh phone/adsp/build.sh
+        run: |
+          set -o pipefail
+          sh phone/adsp/build.sh 2>&1 | tee build.log
+      - name: Publish failure log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view ci-debug >/dev/null 2>&1 || gh release create ci-debug --title ci-debug --notes "CI failure logs" || true
+          gh release upload ci-debug build.log --clobber
       - uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: audio-bin
           path: phone/adsp/out/*
       - name: Publish audio-bin release
+        if: success()
         uses: softprops/action-gh-release@v2
         with:
           tag_name: audio-0342-ci
