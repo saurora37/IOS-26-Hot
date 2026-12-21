@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -74,7 +74,10 @@ jobs:
           python3 -m venv work/turnip/venv
           work/turnip/venv/bin/pip install -q meson mako pyyaml packaging
           sh tools/build-turnip-ios.sh ios
-          ls -lh work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
+          dylib=work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib
+          strip -x "$dylib"
+          codesign -f -s - "$dylib"
+          ls -lh "$dylib"
 
       - name: Publish Turnip dylib release
         env:
