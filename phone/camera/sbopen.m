@@ -1,14 +1,15 @@
 /*
- * libsbopen.dylib v7: exact replay of 339g's manual touch timeline relative
- * to SpringBoard ctor (~35s; kernel ~107s at +72s):
- *   +72.0s swipe up   451,2339 -> 532,698  300ms
+ * libsbopen.dylib v8 (compact):
+ *   +72.0s swipe up   451,2339 -> 532,698  300ms (unlock)
  *   +74.5s swipe down 820,105  -> 876,648  300ms
- *   +77.7s longpress  895,1417 held 630ms (via zero-length 630ms swipe)
+ *   +77.7s longpress  895,1417 held 630ms
  *   +81.7s tap        649,1278 (Camera icon)
- *   +88.0s tap        649,1278 retry
- *   +102/114/126s FBS/FBSSystem/LS fallbacks.
- * Also dumps SpringBoard app/icon-launch selectors once at ctor for the next
- * fallback if the tap still does not foreground Camera.
+ *   +83s   dump UIViewController tree
+ *   +86s   call SBHomeScreenController dismissSearchView if present
+ *   +88s   try SBApplicationController.cameraApplication -> launchFromIcon
+ *   +91s   dump UI tree again
+ *   +102s  FBS openApplication fallback
+ * Runtime introspection only; no unlock API.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -52,126 +53,27 @@ describe_error(const char *tag, id err)
 	}
 	@try {
 		sblog("%s err=%s", tag, [[err description] UTF8String]);
-		sblog("%s domain=%s code=%ld", tag,
-		    [[err domain] UTF8String], (long)[err code]);
 	} @catch (id e) {
 		sblog("%s error introspection failed", tag);
 	}
-}
-
-static void
-dump_methods(const char *clsname)
-{
-	Class cls = objc_getClass(clsname);
-	if (cls == Nil) {
-		sblog("CLASS %s=nil", clsname);
-		return;
-	}
-	unsigned int n = 0;
-	Method *ms = class_copyMethodList(object_getClass((id)cls), &n);
-	sblog("CLASS %s=%p class_methods=%u", clsname, cls, n);
-	for (unsigned int i = 0; i < n; i++) {
-		const char *nm = sel_getName(method_getName(ms[i]));
-		if (strstr(nm, "shared") || strstr(nm, "lock") || strstr(nm, "unlock") ||
-		    strstr(nm, "show") || strstr(nm, "screen") || strstr(nm, "passcode") ||
-		    strstr(nm, "instance") || strstr(nm, "Manager") || strstr(nm, "UI"))
-			sblog("CM %s", nm);
-	}
-	free(ms);
-
-	n = 0;
-	ms = class_copyMethodList(cls, &n);
-	sblog("CLASS %s instance_methods=%u", clsname, n);
-	int shown = 0;
-	for (unsigned int i = 0; i < n && shown < 200; i++) {
-		const char *nm = sel_getName(method_getName(ms[i]));
-		if (strstr(nm, "lock") || strstr(nm, "unlock") || strstr(nm, "show") ||
-		    strstr(nm, "passcode") || strstr(nm, "screen") || strstr(nm, "UI") ||
-		    strstr(nm, "dismiss") || strstr(nm, "present") || strstr(nm, "finish") ||
-		    strstr(nm, "start")) {
-			sblog("IM %s", nm);
-			shown++;
-		}
-	}
-	free(ms);
-}
-
-static void
-dump_class_sel(const char *clsname)
-{
-	Class cls = objc_getClass(clsname);
-	if (cls == Nil) {
-		sblog("SELCLASS %s=nil", clsname);
-		return;
-	}
-	const char *keys[] = { "launch", "open", "activate", "front", "icon", "home",
-	    "dismiss", "search", "bundle", "workspace", "Application", "application", "scene", "Scene", NULL };
-	unsigned int n = 0;
-	Method *ms = class_copyMethodList(object_getClass((id)cls), &n);
-	sblog("SELCLASS %s=%p class_methods=%u", clsname, cls, n);
-	int shown = 0;
-	for (unsigned int i = 0; i < n && shown < 150; i++) {
-		const char *nm = sel_getName(method_getName(ms[i]));
-		for (int k = 0; keys[k]; k++) {
-			if (strstr(nm, keys[k])) {
-				sblog("SELCM %s %s", clsname, nm);
-				shown++;
-				break;
-			}
-		}
-	}
-	free(ms);
-	n = 0;
-	ms = class_copyMethodList(cls, &n);
-	sblog("SELCLASS %s instance_methods=%u", clsname, n);
-	shown = 0;
-	for (unsigned int i = 0; i < n && shown < 300; i++) {
-		const char *nm = sel_getName(method_getName(ms[i]));
-		for (int k = 0; keys[k]; k++) {
-			if (strstr(nm, keys[k])) {
-				sblog("SELIM %s %s", clsname, nm);
-				shown++;
-				break;
-			}
-		}
-	}
-	free(ms);
 }
 
 static id
 lock_manager(void)
 {
 	Class cls = objc_getClass("SBLockScreenManager");
-	if (cls == Nil) {
-		sblog("LM SBLockScreenManager=nil");
+	if (cls == Nil)
 		return nil;
-	}
 	const char *names[] = { "sharedInstance", "sharedInstanceIfExists", "sharedManager", NULL };
 	for (int i = 0; names[i]; i++) {
 		SEL sel = sel_registerName(names[i]);
-		Method cm = class_getClassMethod(cls, sel);
-		sblog("LM class_method %s -> %p", names[i], cm);
-		if (cm != NULL) {
+		if (class_getClassMethod(cls, sel) != NULL) {
 			id mgr = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel);
-			sblog("LM %s -> %p", names[i], mgr);
 			if (mgr != nil)
 				return mgr;
 		}
 	}
 	return nil;
-}
-
-static BOOL
-read_bool(id obj, const char *selname, int *out)
-{
-	SEL sel = sel_registerName(selname);
-	if (obj == nil || ![obj respondsToSelector:sel]) {
-		*out = -2;
-		return NO;
-	}
-	BOOL v = ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
-	*out = v ? 1 : 0;
-	return YES;
 }
 
 static void
@@ -182,9 +84,12 @@ log_lock_state(const char *tag)
 		sblog("LOCK %s mgr=nil", tag);
 		return;
 	}
-	int showing = -9, uilocked = -9;
-	read_bool(mgr, "isLockScreenShowing", &showing);
-	read_bool(mgr, "isUILocked", &uilocked);
+	int showing = -2, uilocked = -2;
+	SEL s1 = sel_registerName("isLockScreenShowing"), s2 = sel_registerName("isUILocked");
+	if ([mgr respondsToSelector:s1])
+		showing = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, s1) ? 1 : 0;
+	if ([mgr respondsToSelector:s2])
+		uilocked = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, s2) ? 1 : 0;
 	sblog("LOCK %s mgr=%p isLockScreenShowing=%d isUILocked=%d", tag, mgr, showing, uilocked);
 }
 
@@ -234,38 +139,178 @@ try_fbs_open(NSString *bid, const char *tag)
 	    sel_registerName("openApplication:withOptions:completion:"), bid, opts, completion);
 }
 
-static void
-try_fbssystem(NSString *bid, const char *tag)
+static id
+sb_msg0(id obj, const char *selname)
 {
-	Class fbClass = objc_getClass("FBSSystemService");
-	sblog("FBSSystemService %s class=%p", tag, fbClass);
-	if (fbClass == Nil)
-		return;
-	id svc = ((id (*)(id, SEL))objc_msgSend)((id)fbClass, sel_registerName("sharedService"));
-	sblog("FBSSystemService %s service=%p", tag, svc);
-	if (svc == nil)
-		return;
-	void (^resultBlock)(id, id) = [^(id err, id result) {
-		sblog("FBSSystemService %s completion err=%p result=%p", tag, err, result);
-		if (err != nil)
-			describe_error(tag, err);
-	} copy];
-	((void (*)(id, SEL, id, id, id))objc_msgSend)(svc,
-	    sel_registerName("openApplication:options:withResult:"), bid, @{ @"__UnlockDevice": @YES }, resultBlock);
+	if (obj == nil)
+		return nil;
+	SEL s = sel_registerName(selname);
+	if (![obj respondsToSelector:s])
+		return nil;
+	return ((id (*)(id, SEL))objc_msgSend)(obj, s);
+}
+
+static id
+sb_shared_from(const char *clsname, const char *n1, const char *n2)
+{
+	Class c = objc_getClass(clsname);
+	if (c == Nil)
+		return nil;
+	const char *names[] = { n1, n2, NULL };
+	for (int i = 0; names[i]; i++) {
+		SEL s = sel_registerName(names[i]);
+		if (class_getClassMethod(c, s) != NULL) {
+			id r = ((id (*)(id, SEL))objc_msgSend)((id)c, s);
+			sblog("SB %s %s -> %p", clsname, names[i], r);
+			if (r != nil)
+				return r;
+		} else {
+			sblog("SB %s no class method %s", clsname, names[i]);
+		}
+	}
+	return nil;
 }
 
 static void
-try_ls_open(NSString *bid, const char *tag)
+walk_vc(id vc, int depth, int *count, int do_dismiss)
 {
-	Class wsClass = objc_getClass("LSApplicationWorkspace");
-	if (wsClass == Nil)
+	if (vc == nil || depth > 6 || *count > 80)
 		return;
-	id ws = ((id (*)(id, SEL))objc_msgSend)((id)wsClass, sel_registerName("defaultWorkspace"));
-	if (ws == nil)
-		return;
-	SEL s = sel_registerName("openApplicationWithBundleID:");
-	BOOL ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, s, bid);
-	sblog("LS %s openApplicationWithBundleID:%s -> %d", tag, [bid UTF8String], ok);
+	(*count)++;
+	const char *cn = class_getName(object_getClass(vc));
+	sblog("VC d=%d %s ptr=%p", depth, cn, vc);
+	SEL ds = sel_registerName("dismissSearchView");
+	if ([vc respondsToSelector:ds]) {
+		sblog("VC %s responds dismissSearchView do=%d", cn, do_dismiss);
+		if (do_dismiss) {
+			@try {
+				((void (*)(id, SEL))objc_msgSend)(vc, ds);
+				sblog("VC dismissSearchView called on %s", cn);
+			} @catch (id e) {
+				sblog("VC dismissSearchView EXC %s", [[e description] UTF8String]);
+			}
+		}
+	}
+	id p = sb_msg0(vc, "presentedViewController");
+	if (p != nil)
+		walk_vc(p, depth + 1, count, do_dismiss);
+	id kids = sb_msg0(vc, "childViewControllers");
+	if ([kids isKindOfClass:[NSArray class]]) {
+		for (id k in kids)
+			walk_vc(k, depth + 1, count, do_dismiss);
+	}
+}
+
+static void
+log_ui_tree(const char *tag, int do_dismiss)
+{
+	@try {
+		Class uiCls = objc_getClass("UIApplication");
+		id app = uiCls ? ((id (*)(id, SEL))objc_msgSend)((id)uiCls, sel_registerName("sharedApplication")) : nil;
+		id key = sb_msg0(app, "keyWindow");
+		sblog("UITREE %s app=%p key=%p keyClass=%s keyRoot=%p", tag, app, key,
+		    key ? class_getName(object_getClass(key)) : "nil", sb_msg0(key, "rootViewController"));
+		id wins = sb_msg0(app, "windows");
+		if ([wins isKindOfClass:[NSArray class]]) {
+			int idx = 0;
+			for (id w in wins) {
+				id root = sb_msg0(w, "rootViewController");
+				sblog("UITREE %s win[%d] class=%s root=%p rootClass=%s", tag, idx,
+				    class_getName(object_getClass(w)), root,
+				    root ? class_getName(object_getClass(root)) : "nil");
+				int count = 0;
+				walk_vc(root, 0, &count, do_dismiss);
+				idx++;
+				if (idx >= 10)
+					break;
+			}
+		} else {
+			int count = 0;
+			walk_vc(sb_msg0(key, "rootViewController"), 0, &count, do_dismiss);
+		}
+	} @catch (id e) {
+		sblog("UITREE %s EXC %s", tag, [[e description] UTF8String]);
+	}
+}
+
+static void
+try_sb_launch_camera(const char *tag)
+{
+	@try {
+		id iconCtrl = sb_shared_from("SBIconController", "sharedInstance", "sharedInstanceIfExists");
+		id ctrl = sb_shared_from("SBApplicationController", "sharedInstance", "sharedInstanceIfExists");
+		if (ctrl == nil && iconCtrl != nil)
+			ctrl = sb_msg0(iconCtrl, "applicationController");
+		id cam = ctrl ? sb_msg0(ctrl, "cameraApplication") : nil;
+		sblog("SBLAUNCH %s ctrl=%p iconCtrl=%p cam=%p camClass=%s", tag, ctrl, iconCtrl, cam,
+		    cam ? class_getName(object_getClass(cam)) : "nil");
+		if (cam == nil)
+			return;
+		int front = -2, running = -2;
+		SEL sf = sel_registerName("isFrontmost"), sr = sel_registerName("isRunning");
+		if ([cam respondsToSelector:sf])
+			front = ((BOOL (*)(id, SEL))objc_msgSend)(cam, sf) ? 1 : 0;
+		if ([cam respondsToSelector:sr])
+			running = ((BOOL (*)(id, SEL))objc_msgSend)(cam, sr) ? 1 : 0;
+		sblog("SBLAUNCH %s cam isFrontmost=%d isRunning=%d", tag, front, running);
+		id icon = nil;
+		if (iconCtrl != nil) {
+			id model = sb_msg0(iconCtrl, "iconModel");
+			sblog("SBLAUNCH %s iconModel=%p class=%s", tag, model,
+			    model ? class_getName(object_getClass(model)) : "nil");
+			if (model != nil) {
+				const char *sels[] = { "applicationIconForBundleIdentifier:createIfNeeded:",
+				    "applicationIconForBundleIdentifier:", "leafIconForIdentifier:",
+				    "iconWithIdentifier:", NULL };
+				for (int k = 0; sels[k]; k++) {
+					SEL s = sel_registerName(sels[k]);
+					if (![model respondsToSelector:s]) {
+						sblog("SBLAUNCH %s model no %s", tag, sels[k]);
+						continue;
+					}
+					if (strstr(sels[k], "createIfNeeded"))
+						icon = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(model, s,
+						    @"com.apple.camera", NO);
+					else
+						icon = ((id (*)(id, SEL, id))objc_msgSend)(model, s,
+						    @"com.apple.camera");
+					sblog("SBLAUNCH %s icon lookup %s -> %p class=%s", tag, sels[k], icon,
+					    icon ? class_getName(object_getClass(icon)) : "nil");
+					if (icon != nil)
+						break;
+				}
+			}
+		}
+		SEL lf = sel_registerName("launchFromIcon:location:context:");
+		Method m = class_getInstanceMethod(object_getClass(cam), lf);
+		sblog("SBLAUNCH %s method launchFromIcon=%p types=%s", tag, m,
+		    m ? method_getTypeEncoding(m) : "none");
+		BOOL ok = NO;
+		if (m != NULL) {
+			@try {
+				ok = ((BOOL (*)(id, SEL, id, long, id))objc_msgSend)(cam, lf, icon, (long)0, nil);
+			} @catch (id e) {
+				sblog("SBLAUNCH launchFromIcon EXC %s", [[e description] UTF8String]);
+			}
+		}
+		sblog("SBLAUNCH %s launchFromIcon ok=%d", tag, ok);
+		if (!ok) {
+			SEL lf2 = sel_registerName("icon:launchFromLocation:context:");
+			Method m2 = class_getInstanceMethod(object_getClass(cam), lf2);
+			sblog("SBLAUNCH %s method icon:launchFromLocation=%p types=%s", tag, m2,
+			    m2 ? method_getTypeEncoding(m2) : "none");
+			if (m2 != NULL) {
+				@try {
+					ok = ((BOOL (*)(id, SEL, id, long, id))objc_msgSend)(cam, lf2, icon, (long)0, nil);
+				} @catch (id e) {
+					sblog("SBLAUNCH icon:launchFromLocation EXC %s", [[e description] UTF8String]);
+				}
+			}
+			sblog("SBLAUNCH %s icon:launchFromLocation ok=%d", tag, ok);
+		}
+	} @catch (id e) {
+		sblog("SBLAUNCH %s EXC %s", tag, [[e description] UTF8String]);
+	}
 }
 
 __attribute__((constructor)) static void
@@ -273,15 +318,6 @@ sbopen_init(void)
 {
 	const char *prog = getprogname() ? getprogname() : "?";
 	sblog("ctor pid=%d uid=%d euid=%d prog=%s", getpid(), getuid(), geteuid(), prog);
-	sblog("mainBundle id=%s", [[[NSBundle mainBundle] bundleIdentifier] UTF8String]);
-	dump_methods("SBLockScreenManager");
-	dump_methods("SBLockScreenViewController");
-	dump_class_sel("SBApplicationController");
-	dump_class_sel("SBIconController");
-	dump_class_sel("SBHomeScreenController");
-	dump_class_sel("SBWorkspace");
-	dump_class_sel("SBMainWorkspace");
-	dump_class_sel("SBApplication");
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(72 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
@@ -310,11 +346,29 @@ sbopen_init(void)
 			udp_send_cmd("tap 649 1278");
 		}
 	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(83 * NSEC_PER_SEC)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		@autoreleasepool {
+			log_ui_tree("after-tap", 0);
+		}
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(86 * NSEC_PER_SEC)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		@autoreleasepool {
+			log_lock_state("before-sblaunch");
+			log_ui_tree("dismiss-search", 1);
+		}
+	});
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(88 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
-			log_lock_state("before-tap-retry");
-			udp_send_cmd("tap 649 1278");
+			try_sb_launch_camera("after-gestures");
+		}
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(91 * NSEC_PER_SEC)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		@autoreleasepool {
+			log_ui_tree("after-sblaunch", 0);
 		}
 	});
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(102 * NSEC_PER_SEC)),
@@ -323,19 +377,6 @@ sbopen_init(void)
 			log_lock_state("before-camera");
 			sblog("attempt-camera");
 			try_fbs_open(@"com.apple.camera", "fbs-camera");
-		}
-	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(114 * NSEC_PER_SEC)),
-	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-		@autoreleasepool {
-			log_lock_state("before-fbsys");
-			try_fbssystem(@"com.apple.camera", "fbsys-camera");
-		}
-	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(126 * NSEC_PER_SEC)),
-	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-		@autoreleasepool {
-			try_ls_open(@"com.apple.camera", "ls-camera");
 		}
 	});
 }
