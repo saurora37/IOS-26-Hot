@@ -71,6 +71,9 @@ fi
 if [ -f ios26-front-as-back.patch ] && ! grep -q 'raphael_front_as_back' src/camera_device.c; then
 	apply_patch ios26-front-as-back.patch
 fi
+if [ -f ios26-block-handler.patch ] && ! grep -q '_Block_copy' src/camera_device.c; then
+	apply_patch ios26-block-handler.patch
+fi
 echo "=== inject_media probe diagnostics ==="
 md5sum src/inject_media.c
 grep -n 'shim-317\|bgStatus' src/inject_media.c | head -20 || true
@@ -102,3 +105,4 @@ codesign -f -s - out/heic_probe
 strip -x out/libhakios.media.dylib
 codesign -f -s - out/libhakios.media.dylib
 ls -la out
+

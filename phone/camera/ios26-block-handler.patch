@@ -1,0 +1,36 @@
+--- a/src/camera_device.c
++++ b/src/camera_device.c
+@@ -51,6 +51,10 @@
+ 
+ void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
+ 
++/* PixelBufferHandler blocks handed over by the graph may be stack blocks: copy/release them properly */
++extern void *_Block_copy(const void *);
++extern void _Block_release(const void *);
++
+ void
+ hakios_camera_say(const char *format, ...)
+ {
+@@ -814,9 +818,9 @@
+ 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
+ 
+ 				if (out->handler != NULL) {
+-					CFRelease(out->handler);
++					_Block_release(out->handler);
+ 				}
+-				out->handler = h != NULL ? (void *)CFRetain(h) : NULL;
++				out->handler = h != NULL ? _Block_copy((const void *)h) : NULL;
+ 			}
+ 		}
+ 		free(keys);
+@@ -1152,7 +1156,9 @@
+ 		    (unsigned long long)f->sequence, out->name, s->graph_running,
+ 		    camera_interval_ms(pool_begin, pool_end), camera_interval_ms(began, rendered));
+ 	}
+-	((pixel_buffer_handler)out->handler)(pb, pts);
++	if (out->handler != NULL) {
++		((pixel_buffer_handler)out->handler)(pb, pts);
++	}
+ 	if (raphael_rear_only()) {
+ 		out->rate_last = mach_absolute_time();
+ 		if (out->rate_frames++ == 0) out->rate_first = out->rate_last;
