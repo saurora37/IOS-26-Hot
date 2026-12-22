@@ -1,0 +1,26 @@
+--- a/src/inject_media.c
++++ b/src/inject_media.c
+@@ -1762,18 +1762,16 @@
+ }
+ 
+ static void
+-probe_fig_graph_src_start(id self, SEL selector, id graph, id node, id error)
++probe_fig_graph_src_start(id self, SEL selector, id graph, id node, long error_code)
+ {
+     static unsigned said;
+ 
+     if (said < 40) {
+-        char desc[160];
+         said++;
+-        error_text(error, desc, sizeof(desc));
+-        say("hakios: mediaserverd: probe fig session sourceStart self=%p graph=%p node=%s err=%s #%u\n", self, graph,
+-            node != NULL ? object_getClassName(node) : "(null)", desc, said);
+-    }
+-    ((void (*)(id, SEL, id, id, id))original_fig_graph_src_start)(self, selector, graph, node, error);
++        say("hakios: mediaserverd: probe fig session sourceStart self=%p graph=%p node=%s errcode=%ld (0x%lx) #%u\n", self,
++            graph, node != NULL ? object_getClassName(node) : "(null)", error_code, (unsigned long)error_code, said);
++    }
++    ((void (*)(id, SEL, id, id, long))original_fig_graph_src_start)(self, selector, graph, node, error_code);
+ }
+ 
+ static void
