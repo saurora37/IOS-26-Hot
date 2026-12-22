@@ -1,0 +1,50 @@
+--- a/src/inject_media.c
++++ b/src/inject_media.c
+@@ -1817,6 +1817,38 @@
+     }
+ }
+ 
++static IMP original_verify_cs;
++
++static int
++probe_verify_cs(id self, SEL selector, id output_id, id dict)
++{
++    static unsigned said;
++    char name[96] = "?";
++    char line[500] = "";
++    int props = -1;
++    int value;
++
++    if (output_id != NULL && CFGetTypeID((CFTypeRef)output_id) == CFStringGetTypeID()) {
++        CFStringGetCString((CFStringRef)output_id, name, sizeof(name), kCFStringEncodingUTF8);
++    }
++    if (dict != NULL && CFGetTypeID((CFTypeRef)dict) == CFDictionaryGetTypeID()) {
++        CFStringRef d = CFCopyDescription((CFTypeRef)dict);
++        if (d != NULL) {
++            CFStringGetCString(d, line, sizeof(line), kCFStringEncodingUTF8);
++            CFRelease(d);
++        }
++    }
++    if (output_id != NULL) {
++        props = ((int (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("_colorSpacePropertiesForOuputID:"), output_id);
++    }
++    value = ((int (*)(id, SEL, id, id))original_verify_cs)(self, selector, output_id, dict);
++    if (said < 30) {
++        said++;
++        say("hakios: mediaserverd: probe verifyCS output=%s props=%d result=%d dict=%s\n", name, props, value, line);
++    }
++    return value;
++}
++
+ static void
+ probe_sg_cold2(uintptr_t code)
+ {
+@@ -1876,6 +1908,8 @@
+     { "BWFigCaptureSession", "graph:didStartSourceNode:error:", 0x1ae3d58ccUL, (IMP)probe_fig_graph_src_start, &original_fig_graph_src_start, true, false },
+     { "BWFigCaptureSession", "graph:didFinishStartingWithError:", 0x1ae5481b4UL, (IMP)probe_fig_graph_finish, &original_fig_graph_finish, true, false },
+     { "BWFigCaptureSession", "imageQueueSinkNodeDidDisplayFirstFrame:timedOut:", 0x1ae548f5cUL, (IMP)probe_fig_first_frame, &original_fig_first_frame, true, false },
++    { "BWMultiStreamCameraSourceNode", "_verifyColorSpacePropertiesForOutputID:matchVideoOutputsColorInfo:", 0x1ae391db0UL,
++      (IMP)probe_verify_cs, &original_verify_cs, true, false },
+ 	{ "BWMultiStreamCameraSourceNode", "_bytesPerOutputBufferForOutputConfiguration:outputID:", 0x1ae7a665cUL,
+ 	  (IMP)bytes_per_output_buffer, NULL, true, false },
+ 	{ "BWMultiStreamCameraSourceNodeConfiguration", "videoCaptureOutputEnabled", 0x1ae31d810UL,
