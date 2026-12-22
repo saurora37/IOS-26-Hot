@@ -1,11 +1,14 @@
 /*
  * libsbopen.dylib: injected into the real SpringBoard (pid runs as mobile)
  * via launchd EnvironmentVariables (and/or exec inject) to unlock the lock
- * screen (via the kernel's synthetic touch UDP command server on 5141) and
- * open apps through FrontBoard / LaunchServices, logging to a file writable
- * by mobile.  The previous revision opened Camera while the lock screen was
- * still showing: the app process started (and burned CPU) but never got a
- * foreground scene, so Camera never created a capture session.
+ * screen and open Camera.  Fixes:
+ *  - class method lookup must use class_getClassMethod() (previous
+ *    class_respondsToSelector(cls) tested instance methods and got NULL, so
+ *    SBLockScreenManager was never fetched).
+ *  - log lock state via isLockScreenShowing / isUILocked.
+ *  - unlock via SBLockScreenManager unlockUIFromSource:withOptions: or
+ *    unlockWithCompletionHandler: on main thread, in addition to the kernel
+ *    synthetic swipe.  Then launch Camera through FBS/FBSSystem/LS.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -57,26 +60,117 @@ describe_error(const char *tag, id err)
 }
 
 static void
-log_lock_state(const char *tag)
+dump_methods(const char *clsname)
+{
+	Class cls = objc_getClass(clsname);
+	if (cls == Nil) {
+		sblog("CLASS %s=nil", clsname);
+		return;
+	}
+	unsigned int n = 0;
+	Method *ms = class_copyMethodList(object_getClass((id)cls), &n);
+	sblog("CLASS %s=%p class_methods=%u", clsname, cls, n);
+	for (unsigned int i = 0; i < n; i++) {
+		const char *nm = sel_getName(method_getName(ms[i]));
+		if (strstr(nm, "shared") || strstr(nm, "lock") || strstr(nm, "unlock") ||
+		    strstr(nm, "show") || strstr(nm, "screen") || strstr(nm, "passcode") ||
+		    strstr(nm, "instance") || strstr(nm, "Manager") || strstr(nm, "UI"))
+			sblog("CM %s", nm);
+	}
+	free(ms);
+
+	n = 0;
+	ms = class_copyMethodList(cls, &n);
+	sblog("CLASS %s instance_methods=%u", clsname, n);
+	int shown = 0;
+	for (unsigned int i = 0; i < n && shown < 200; i++) {
+		const char *nm = sel_getName(method_getName(ms[i]));
+		if (strstr(nm, "lock") || strstr(nm, "unlock") || strstr(nm, "show") ||
+		    strstr(nm, "passcode") || strstr(nm, "screen") || strstr(nm, "UI") ||
+		    strstr(nm, "dismiss") || strstr(nm, "present") || strstr(nm, "finish") ||
+		    strstr(nm, "start")) {
+			sblog("IM %s", nm);
+			shown++;
+		}
+	}
+	free(ms);
+}
+
+static id
+lock_manager(void)
 {
 	Class cls = objc_getClass("SBLockScreenManager");
 	if (cls == Nil) {
-		sblog("LOCK %s SBLockScreenManager=nil", tag);
-		return;
+		sblog("LM SBLockScreenManager=nil");
+		return nil;
 	}
-	SEL shared = sel_registerName("sharedInstanceIfExists");
-	id mgr = nil;
-	if (class_respondsToSelector((id)cls, shared))
-		mgr = ((id (*)(id, SEL))objc_msgSend)((id)cls, shared);
+	const char *names[] = { "sharedInstance", "sharedInstanceIfExists", "sharedManager", NULL };
+	for (int i = 0; names[i]; i++) {
+		SEL sel = sel_registerName(names[i]);
+		Method cm = class_getClassMethod(cls, sel);
+		sblog("LM class_method %s -> %p", names[i], cm);
+		if (cm != NULL) {
+			id mgr = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel);
+			sblog("LM %s -> %p", names[i], mgr);
+			if (mgr != nil)
+				return mgr;
+		}
+	}
+	return nil;
+}
+
+static BOOL
+read_bool(id obj, const char *selname, int *out)
+{
+	SEL sel = sel_registerName(selname);
+	if (obj == nil || ![obj respondsToSelector:sel]) {
+		*out = -2;
+		return NO;
+	}
+	BOOL v = ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
+	*out = v ? 1 : 0;
+	return YES;
+}
+
+static void
+log_lock_state(const char *tag)
+{
+	id mgr = lock_manager();
 	if (mgr == nil) {
 		sblog("LOCK %s mgr=nil", tag);
 		return;
 	}
-	BOOL locked = -1;
-	SEL showSel = sel_registerName("isLockScreenShowing");
-	if ([mgr respondsToSelector:showSel])
-		locked = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, showSel);
-	sblog("LOCK %s mgr=%p isLockScreenShowing=%d", tag, mgr, locked);
+	int showing = -9, uilocked = -9;
+	read_bool(mgr, "isLockScreenShowing", &showing);
+	read_bool(mgr, "isUILocked", &uilocked);
+	sblog("LOCK %s mgr=%p isLockScreenShowing=%d isUILocked=%d", tag, mgr, showing, uilocked);
+}
+
+static void
+try_unlock_api(const char *tag)
+{
+	id mgr = lock_manager();
+	if (mgr == nil) {
+		sblog("UNLOCK %s mgr=nil", tag);
+		return;
+	}
+	SEL s1 = sel_registerName("unlockUIFromSource:withOptions:");
+	SEL s2 = sel_registerName("unlockWithCompletionHandler:");
+	sblog("UNLOCK %s mgr=%p has_unlockUIFromSource=%d has_unlockWithCompletionHandler=%d",
+	    tag, mgr, [mgr respondsToSelector:s1] ? 1 : 0,
+	    [mgr respondsToSelector:s2] ? 1 : 0);
+	if ([mgr respondsToSelector:s1]) {
+		((void (*)(id, SEL, int, id))objc_msgSend)(mgr, s1, 0, nil);
+		sblog("UNLOCK %s called unlockUIFromSource:0 withOptions:nil", tag);
+	}
+	if ([mgr respondsToSelector:s2]) {
+		((void (*)(id, SEL, id))objc_msgSend)(mgr, s2, nil);
+		sblog("UNLOCK %s called unlockWithCompletionHandler:nil", tag);
+	}
+	int showing = -9, uilocked = -9;
+	read_bool(mgr, "isLockScreenShowing", &showing);
+	read_bool(mgr, "isUILocked", &uilocked);
+	sblog("UNLOCK %s after: isLockScreenShowing=%d isUILocked=%d", tag, showing, uilocked);
 }
 
 static int
@@ -111,7 +205,7 @@ try_fbs_open(NSString *bid, const char *tag)
 		return;
 	id svc = ((id (*)(id, SEL))objc_msgSend)((id)svcClass, sel_registerName("serviceWithDefaultShellEndpoint"));
 	id opts = nil;
-	if (optClass != Nil && class_respondsToSelector(object_getClass((id)optClass), sel_registerName("optionsWithDictionary:")))
+	if (optClass != Nil && class_getClassMethod(optClass, sel_registerName("optionsWithDictionary:")) != NULL)
 		opts = ((id (*)(id, SEL, id))objc_msgSend)((id)optClass, sel_registerName("optionsWithDictionary:"), @{ @"__UnlockDevice": @YES });
 	sblog("FBS %s service=%p options=%p bid=%s", tag, svc, opts, [bid UTF8String]);
 	if (svc == nil)
@@ -165,16 +259,22 @@ sbopen_init(void)
 	const char *prog = getprogname() ? getprogname() : "?";
 	sblog("ctor pid=%d uid=%d euid=%d prog=%s", getpid(), getuid(), geteuid(), prog);
 	sblog("mainBundle id=%s", [[[NSBundle mainBundle] bundleIdentifier] UTF8String]);
+	dump_methods("SBLockScreenManager");
+	dump_methods("SBLockScreenViewController");
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(23 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-swipe");
-			/* Same gesture as the user's successful unlock in 339e:
-			 * bottom-edge swipe up on the lock screen (panel pixels). */
 			udp_send_cmd("swipe 585 2339 645 486 600");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(27 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)),
+	    dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			try_unlock_api("after-swipe");
+		}
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(29 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-camera");
@@ -182,14 +282,14 @@ sbopen_init(void)
 			try_fbs_open(@"com.apple.camera", "fbs-camera");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(42 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-fbsys");
 			try_fbssystem(@"com.apple.camera", "fbsys-camera");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(52 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(54 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			try_ls_open(@"com.apple.camera", "ls-camera");
