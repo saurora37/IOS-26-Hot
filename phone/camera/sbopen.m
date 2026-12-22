@@ -1,12 +1,14 @@
 /*
- * libsbopen.dylib v6: injected into SpringBoard.  Replays 339g's real-touch
- * sequence using only synthetic panel touches (finger 0), WITHOUT calling
- * SBLockScreenManager unlockUIFromSource (that API left SpringBoard's
- * switcher/cover-sheet transition unbalanced and taps did not open apps):
- *   ctor+68s swipe up  451,2339 -> 532,698  300ms (unlock/home)
- *   ctor+74s swipe down 820,105 -> 876,648  300ms (dismiss search/sheet)
- *   ctor+82s tap 649,1278 (Camera icon, kernel ~117s)
- *   ctor+98s/110s/122s FBS/FBSSystem/LS fallbacks.
+ * libsbopen.dylib v7: exact replay of 339g's manual touch timeline relative
+ * to SpringBoard ctor (~35s; kernel ~107s at +72s):
+ *   +72.0s swipe up   451,2339 -> 532,698  300ms
+ *   +74.5s swipe down 820,105  -> 876,648  300ms
+ *   +77.7s longpress  895,1417 held 630ms (via zero-length 630ms swipe)
+ *   +81.7s tap        649,1278 (Camera icon)
+ *   +88.0s tap        649,1278 retry
+ *   +102/114/126s FBS/FBSSystem/LS fallbacks.
+ * Also dumps SpringBoard app/icon-launch selectors once at ctor for the next
+ * fallback if the tap still does not foreground Camera.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -89,6 +91,48 @@ dump_methods(const char *clsname)
 		    strstr(nm, "start")) {
 			sblog("IM %s", nm);
 			shown++;
+		}
+	}
+	free(ms);
+}
+
+static void
+dump_class_sel(const char *clsname)
+{
+	Class cls = objc_getClass(clsname);
+	if (cls == Nil) {
+		sblog("SELCLASS %s=nil", clsname);
+		return;
+	}
+	const char *keys[] = { "launch", "open", "activate", "front", "icon", "home",
+	    "dismiss", "search", "bundle", "workspace", "Application", "application", "scene", "Scene", NULL };
+	unsigned int n = 0;
+	Method *ms = class_copyMethodList(object_getClass((id)cls), &n);
+	sblog("SELCLASS %s=%p class_methods=%u", clsname, cls, n);
+	int shown = 0;
+	for (unsigned int i = 0; i < n && shown < 150; i++) {
+		const char *nm = sel_getName(method_getName(ms[i]));
+		for (int k = 0; keys[k]; k++) {
+			if (strstr(nm, keys[k])) {
+				sblog("SELCM %s %s", clsname, nm);
+				shown++;
+				break;
+			}
+		}
+	}
+	free(ms);
+	n = 0;
+	ms = class_copyMethodList(cls, &n);
+	sblog("SELCLASS %s instance_methods=%u", clsname, n);
+	shown = 0;
+	for (unsigned int i = 0; i < n && shown < 300; i++) {
+		const char *nm = sel_getName(method_getName(ms[i]));
+		for (int k = 0; keys[k]; k++) {
+			if (strstr(nm, keys[k])) {
+				sblog("SELIM %s %s", clsname, nm);
+				shown++;
+				break;
+			}
 		}
 	}
 	free(ms);
@@ -232,40 +276,48 @@ sbopen_init(void)
 	sblog("mainBundle id=%s", [[[NSBundle mainBundle] bundleIdentifier] UTF8String]);
 	dump_methods("SBLockScreenManager");
 	dump_methods("SBLockScreenViewController");
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(68 * NSEC_PER_SEC)),
+	dump_class_sel("SBApplicationController");
+	dump_class_sel("SBIconController");
+	dump_class_sel("SBHomeScreenController");
+	dump_class_sel("SBWorkspace");
+	dump_class_sel("SBMainWorkspace");
+	dump_class_sel("SBApplication");
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(72 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-swipe");
 			udp_send_cmd("swipe 451 2339 532 698 300");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(70 * NSEC_PER_SEC)),
-	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-		@autoreleasepool {
-			log_lock_state("after-swipe");
-		}
-	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(74 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(74.5 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-swipe-down");
 			udp_send_cmd("swipe 820 105 876 648 300");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(77 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(77.7 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
-			log_lock_state("after-swipe-down");
+			log_lock_state("before-longpress");
+			udp_send_cmd("swipe 895 1417 895 1417 630");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(82 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(81.7 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-tap-camera-icon");
 			udp_send_cmd("tap 649 1278");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(98 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(88 * NSEC_PER_SEC)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		@autoreleasepool {
+			log_lock_state("before-tap-retry");
+			udp_send_cmd("tap 649 1278");
+		}
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(102 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-camera");
@@ -273,14 +325,14 @@ sbopen_init(void)
 			try_fbs_open(@"com.apple.camera", "fbs-camera");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(110 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(114 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-fbsys");
 			try_fbssystem(@"com.apple.camera", "fbsys-camera");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(122 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(126 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			try_ls_open(@"com.apple.camera", "ls-camera");
