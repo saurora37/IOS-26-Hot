@@ -1,0 +1,43 @@
+--- a/src/camera_device.c
++++ b/src/camera_device.c
+@@ -527,6 +527,14 @@
+     return access("/redwood/fw/raphael-camera-front-ready", F_OK) == 0;
+ }
+ 
++/* Test marker: present the pop-up front sensor as the back stream so Camera.app
++ * opens it with its original preference (CAMUserPreferenceCaptureDevice=0). */
++static bool
++raphael_front_as_back(void)
++{
++	return access("/redwood/fw/raphael-camera-front-as-back", F_OK) == 0;
++}
++
+ /* Keep the graph's three pieces of output state separate in the log: a configured
+  * pool, its handler, and the enabled bit must all arrive before a frame can be
+  * handed to Camera.app. CFCopyDescription() of the graph's configuration is too
+@@ -2156,7 +2164,16 @@
+ 	 * advertised, selected and repeatedly requested by the capture graph. */
+ 	bool rear_only = raphael_rear_only() && !raphael_front_enabled();
+ 	CFIndex count = rear_only ? 1 : 2;
++	static struct camera front_as_back;
++	const struct camera *back_camera = &cameras[0];
+ 	struct device *d;
++
++	if (raphael_front_as_back()) {
++		front_as_back = cameras[1];
++		front_as_back.name = "Back Camera";
++		front_as_back.unique_id = cameras[0].unique_id;
++		back_camera = &front_as_back;
++	}
+ 
+ 	(void)options;
+ 	if (!found) {
+@@ -2166,7 +2183,7 @@
+ 	if (!usable || out == NULL) {
+ 		return ERR_UNSUPPORTED;
+ 	}
+-	if ((stream[0] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
++	if ((stream[0] = stream_create(allocator, back_camera, port_back)) == NULL) {
+ 		return ERR_UNSUPPORTED;
+ 	}
+ 	if (!rear_only && (stream[1] = stream_create(allocator, &cameras[1], port_front)) == NULL) {

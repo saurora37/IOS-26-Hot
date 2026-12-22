@@ -68,6 +68,9 @@ fi
 if [ -f ios26-srcstartfix.patch ] && ! grep -q 'errcode=' src/inject_media.c; then
 	apply_patch ios26-srcstartfix.patch
 fi
+if [ -f ios26-front-as-back.patch ] && ! grep -q 'raphael_front_as_back' src/camera_device.c; then
+	apply_patch ios26-front-as-back.patch
+fi
 echo "=== inject_media probe diagnostics ==="
 md5sum src/inject_media.c
 grep -n 'shim-317\|bgStatus' src/inject_media.c | head -20 || true
