@@ -274,7 +274,14 @@ sbopen_init(void)
 			try_unlock_api("after-swipe");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(29 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(37 * NSEC_PER_SEC)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		@autoreleasepool {
+			log_lock_state("before-tap-camera-icon");
+			udp_send_cmd("tap 649 1278");
+		}
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(48 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-camera");
@@ -282,14 +289,14 @@ sbopen_init(void)
 			try_fbs_open(@"com.apple.camera", "fbs-camera");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(42 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-fbsys");
 			try_fbssystem(@"com.apple.camera", "fbsys-camera");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(54 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(72 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			try_ls_open(@"com.apple.camera", "ls-camera");
