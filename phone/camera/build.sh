@@ -40,6 +40,10 @@ if [ -f ios26-inject-media-probes.patch.gz.b64 ]; then
 	openssl base64 -d -A -in ios26-inject-media-probes.patch.gz.b64 | gzip -dc > ios26-inject-media-probes.patch
 	git apply --unidiff-zero --verbose ios26-inject-media-probes.patch
 fi
+if [ -f ios26-inject-media-status.patch.gz.b64 ]; then
+	openssl base64 -d -A -in ios26-inject-media-status.patch.gz.b64 | gzip -dc > ios26-inject-media-status.patch
+	git apply --unidiff-zero --verbose ios26-inject-media-status.patch
+fi
 if [ -f ios26-camera-device.patch ] && ! grep -q 'say_once("stream: read"' src/camera_device.c; then
 	apply_patch ios26-camera-device.patch
 fi
