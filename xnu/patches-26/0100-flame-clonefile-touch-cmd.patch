@@ -18,8 +18,8 @@ index ff4d89b..1116ace 100644
  
 +/*
 + * Synthetic touches through the touchscreen's own path (SweetHID), in panel
-+ * pixels (0..1079, 0..2279): "tap X Y", "swipe X1 Y1 X2 Y2 MS" (finger 9,
-+ * so a real finger is not disturbed). For driving the UI from the Mac.
++ * pixels (0..1079, 0..2279): "tap X Y", "swipe X1 Y1 X2 Y2 MS" (finger 0,
++ * same contact slot as a real single-finger touch). For driving the UI from the Mac.
 + */
 +extern void sweet_hid_touch(int finger, int down, int x, int y);
 +
@@ -42,9 +42,9 @@ index ff4d89b..1116ace 100644
 +	const char *p = cmd + (cmd[0] == 't' ? 4 : 6);
 +	int x1 = ud_num(&p), y1 = ud_num(&p);
 +	if (cmd[0] == 't') {
-+		sweet_hid_touch(9, 1, x1, y1);
++		sweet_hid_touch(0, 1, x1, y1);
 +		ud_sleep_ms(80);
-+		sweet_hid_touch(9, 0, x1, y1);
++		sweet_hid_touch(0, 0, x1, y1);
 +		printf("SWEET CMD: tap %d %d\n", x1, y1);
 +		return;
 +	}
@@ -54,10 +54,10 @@ index ff4d89b..1116ace 100644
 +		steps = 2;
 +	}
 +	for (int i = 0; i <= steps; i++) {
-+		sweet_hid_touch(9, 1, x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
++		sweet_hid_touch(0, 1, x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps);
 +		ud_sleep_ms(10);
 +	}
-+	sweet_hid_touch(9, 0, x2, y2);
++	sweet_hid_touch(0, 0, x2, y2);
 +	printf("SWEET CMD: swipe %d,%d -> %d,%d in %d steps\n", x1, y1, x2, y2, steps);
 +}
 +
