@@ -57,7 +57,7 @@
  			    (void *)hakios_camera_device_create);
  			say("hakios: mediaserverd: the camera's device vendor %s\n", camera_vendor ? "made (camera_device.c)" :
  			    "CANNOT BE MADE");
-@@ -478,10 +505,148 @@
+@@ -478,10 +505,235 @@
  }
  
  /*
@@ -197,6 +197,93 @@
 +	return result;
 +}
 +
++/* ---- shim-299 graph-build probes (read-only logging about the nil video source output) ---- */
++
++static IMP original_video_capture_enabled;
++static IMP original_preview_output_enabled;
++static IMP original_source_video_output;
++static IMP original_source_preview_output;
++static IMP original_head_video_output;
++static IMP original_middle_video_output;
++
++static BOOL
++probe_video_capture_enabled(id self, SEL selector)
++{
++	BOOL value = ((BOOL (*)(id, SEL))original_video_capture_enabled)(self, selector);
++	static unsigned said;
++
++	if (said < 24) {
++		said++;
++		say("hakios: mediaserverd: probe config videoCaptureOutputEnabled=%d\n", value);
++	}
++	return value;
++}
++
++static BOOL
++probe_preview_output_enabled(id self, SEL selector)
++{
++	BOOL value = ((BOOL (*)(id, SEL))original_preview_output_enabled)(self, selector);
++	static unsigned said;
++
++	if (said < 24) {
++		said++;
++		say("hakios: mediaserverd: probe config previewOutputEnabled=%d\n", value);
++	}
++	return value;
++}
++
++static id
++probe_source_video_output(id self, SEL selector)
++{
++	id value = ((id (*)(id, SEL))original_source_video_output)(self, selector);
++	static unsigned said;
++
++	if (said < 24) {
++		said++;
++		say("hakios: mediaserverd: probe sourceNode videoCaptureOutput=%p\n", value);
++	}
++	return value;
++}
++
++static id
++probe_source_preview_output(id self, SEL selector)
++{
++	id value = ((id (*)(id, SEL))original_source_preview_output)(self, selector);
++	static unsigned said;
++
++	if (said < 24) {
++		said++;
++		say("hakios: mediaserverd: probe sourceNode previewOutput=%p\n", value);
++	}
++	return value;
++}
++
++static id
++probe_head_video_output(id self, SEL selector)
++{
++	id value = ((id (*)(id, SEL))original_head_video_output)(self, selector);
++	static unsigned said;
++
++	if (said < 24) {
++		said++;
++		say("hakios: mediaserverd: probe headPipeline videoOutput=%p\n", value);
++	}
++	return value;
++}
++
++static id
++probe_middle_video_output(id self, SEL selector, unsigned long index)
++{
++	id value = ((id (*)(id, SEL, unsigned long))original_middle_video_output)(self, selector, index);
++	static unsigned said;
++
++	if (said < 24) {
++		said++;
++		say("hakios: mediaserverd: probe middlePipeline videoOutputForTailIndex:%lu=%p\n", index, value);
++	}
++	return value;
++}
++
 +/*
   * The class methods replaced, each as soon as its class exists. `expected` is the unslid address
 - * of the code in iOS 16.5 (20F66): a method that is not what it was is left alone. `original`, where
@@ -209,7 +296,7 @@
   */
  static struct replacement {
  	const char *class_name, *selector;
-@@ -490,24 +655,29 @@
+@@ -490,24 +742,41 @@
  	bool instance;                  /* an instance method, not a class method */
  	bool done;
  } replacements[] = {
@@ -230,14 +317,26 @@
 -	{ "FigCaptureStillImageSettings", "qualityPrioritization", 0x1a1f533dcUL,
 +	{ "FigCaptureStillImageSettings", "qualityPrioritization", 0x1ae495ce0UL,
  	  (IMP)quality_prioritization, &original_quality_prioritization, true, false },
--	{ "BWGNRNode", "renderSampleBuffer:forInput:", 0x1a1ec83b8UL, (IMP)gnr_render, NULL, true, false },
--	{ "BWNodeOutput", "emitSampleBuffer:", 0x1a1ea37e0UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
+-	{ "BWGNRNode", "renderSampleBuffer:forInput:", 0x1ae47e03cUL, (IMP)gnr_render, NULL, true, false },
+-	{ "BWNodeOutput", "emitSampleBuffer:", 0x1ae3f1500UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
 +	{ "BWGNRNode", "renderSampleBuffer:forInput:", 0x1ae47e03cUL, (IMP)gnr_render, NULL, true, false },
 +	{ "BWNodeOutput", "emitSampleBuffer:", 0x1ae3f1500UL, (IMP)emit_sample_buffer, &original_emit_sample_buffer, true, false },
 +	{ "BWGraph", "connectOutput:toInput:pipelineStage:deferredAttach:", 0x1ae33f004UL,
 +	  (IMP)bwgraph_connect, &original_bwgraph_connect, true, false },
 +	{ "BWMultiStreamCameraSourceNode", "_bytesPerOutputBufferForOutputConfiguration:outputID:", 0x1ae7a665cUL,
 +	  (IMP)bytes_per_output_buffer, NULL, true, false },
++	{ "BWMultiStreamCameraSourceNodeConfiguration", "videoCaptureOutputEnabled", 0x1ae31d810UL,
++	  (IMP)probe_video_capture_enabled, &original_video_capture_enabled, true, false },
++	{ "BWMultiStreamCameraSourceNodeConfiguration", "previewOutputEnabled", 0x1ae3cf100UL,
++	  (IMP)probe_preview_output_enabled, &original_preview_output_enabled, true, false },
++	{ "BWMultiStreamCameraSourceNode", "videoCaptureOutput", 0x1ae3f1368UL,
++	  (IMP)probe_source_video_output, &original_source_video_output, true, false },
++	{ "BWMultiStreamCameraSourceNode", "previewOutput", 0x1ae3f1358UL,
++	  (IMP)probe_source_preview_output, &original_source_preview_output, true, false },
++	{ "FigCaptureMovieFileSinkHeadPipeline", "videoOutput", 0x1ae375e8cUL,
++	  (IMP)probe_head_video_output, &original_head_video_output, true, false },
++	{ "FigCaptureMovieFileSinkMiddlePipeline", "videoOutputForTailIndex:", 0x1ae378234UL,
++	  (IMP)probe_middle_video_output, &original_middle_video_output, true, false },
  };
  
  static void
@@ -247,7 +346,7 @@
  	for (size_t i = 0; i < sizeof(replacements) / sizeof(replacements[0]); i++) {
  		struct replacement *r = &replacements[i];
  		Class cls;
-@@ -542,10 +712,14 @@
+@@ -542,10 +811,14 @@
  	const char *name = getprogname();
  	size_t length = 0;
  
