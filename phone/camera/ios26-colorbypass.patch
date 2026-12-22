@@ -46,13 +46,11 @@
  static void
  patch_startgraph_cold_probes(void)
  {
-@@ -2268,6 +2307,9 @@
+@@ -2268,6 +2307,7 @@
  	    (unsigned long)(slide + CACHE_BASE));
      patch_next_video_output();
      patch_startgraph_cold_probes();
-+    if (strcmp(name, "mediaserverd") == 0) {
-+        patch_verify_all_bypass();
-+    }
++    patch_verify_all_bypass();
  	torch = open("/dev/hakios-torch", O_WRONLY);
  	camera = access("/dev/hakios-camera", F_OK) == 0;
  	if (torch >= 0) {
