@@ -50,6 +50,13 @@ fi
 if [ -f ios26-format-fix.patch ] && ! grep -q 'SIFRBinningFactor' src/camera_device.c; then
 	apply_patch ios26-format-fix.patch
 fi
+echo "=== inject_media probe diagnostics ==="
+md5sum src/inject_media.c
+grep -n 'shim-317\|bgStatus' src/inject_media.c | head -20 || true
+if ! grep -q 'shim-317' src/inject_media.c || ! grep -q 'bgStatus' src/inject_media.c; then
+	echo "shim-317 probe patch missing after apply"
+	exit 1
+fi
 "$CC" -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -o out/camera_test src/camera_test.c src/camera_isp.c -lm
 strip -x out/camera_test
 codesign -f -s - out/camera_test
