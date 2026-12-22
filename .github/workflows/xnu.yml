@@ -1,5 +1,5 @@
 name: xnu
-# retrigger: 2026-12-07T16:30Z (macos-26-intel pool)
+# retrigger: 2026-12-22T22:05Z (rerun after runner-lost 273)
 
 on:
   workflow_dispatch:
