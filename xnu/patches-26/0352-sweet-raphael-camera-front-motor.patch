@@ -64,3 +64,509 @@ index 4a806f9..9b05435 100644
  	} else if (cam == 6) {
  		(void)raphael_camera_config_probe();
  	} else if (cam >= 7 && cam <= 10) {
+diff --git a/bsd/dev/sweet_camera_front.h b/bsd/dev/sweet_camera_front.h
+new file mode 100644
+index 0000000..399b92e
+--- /dev/null
++++ b/bsd/dev/sweet_camera_front.h
+@@ -0,0 +1,180 @@
++/* Raphael S5K3T2 front sensor power/MCLK/ID probe.
++ * Ported from yfl520/hackios-raphael (hakios.raphael-front.h) for iOS 26.
++ * Bounded probe only: no capture/CSI writes here. Motor lift is handled
++ * by sweet_camera_motor.h around this call.
++ */
++struct raphael_front_clocks {
++	vm_offset_t cc, gc, pin;
++	uint32_t ahb, xo, gdsc, cfg, gpio, branch;
++	bool votes, ahb_dirty, xo_dirty, domain_dirty, cfg_dirty, branch_dirty, pin_dirty;
++};
++
++static bool
++raphael_front_clocks_begin(struct raphael_front_clocks *c)
++{
++	c->cc = raphael_camera_map(0x0ad00000, 0x10000);
++	c->gc = raphael_camera_map(0x00100000, 0x10000);
++	c->pin = raphael_camera_map(0x0390f000, 0x1000); /* GPIO15 NORTH */
++	if (!c->cc || !c->gc || !c->pin) return false;
++	c->ahb = rd(c->gc + 0xb008); c->xo = rd(c->gc + 0xb044);
++	c->gdsc = rd(c->cc + 0xc1bc); c->cfg = rd(c->cc + 0x5048);
++	c->branch = rd(c->cc + 0x505c); c->gpio = rd(c->pin);
++	/* Require an idle software-controlled domain and unowned MCLK/pin.
++	 * A live owner or pending RCG update must not be commandeered. */
++	if ((c->gdsc & 0x80000003u) != 1 || (c->branch & 1) ||
++	    (rd(c->cc + 0x5044) & 3) || (c->gpio & 0x23cu) || (rd(c->pin + 4) & 2)) {
++		say("raphael-camera: front clock snapshot busy gdsc=%#x branch=%#x gpio=%#x\n", c->gdsc, c->branch, c->gpio);
++		return false;
++	}
++	/* Mark before calling: a request may have taken effect even if its
++	 * completion/readback failed. End must attempt the saved vote. */
++	c->votes = true;
++	if (!hakios_raphael_camera_clock_votes(false)) return false;
++	c->ahb_dirty = true;
++	if (!raphael_clock_bits(c->gc + 0xb008, 1, 1)) return false;
++	c->xo_dirty = true;
++	if (!raphael_clock_bits(c->gc + 0xb044, 1, 1)) return false;
++	/* These GCC branches use BRANCH_HALT_DELAY, not a halt-bit poll. */
++	spin_us(10);
++	c->domain_dirty = true;
++	if ((rd(c->cc + 0xc1bc) & 2) || !raphael_clock_bits(c->cc + 0xc1bc, 1, 0) ||
++	    (rd(c->cc + 0xc1bc) & 3)) return false;
++	spin_us(1); /* >= eight XO cycles */
++	if (!raphael_clock_wait(c->cc + 0xc1bc, 0x80000000u, 0x80000000u)) return false;
++	spin_us(2); /* staggered memory powerup */
++	c->cfg_dirty = true;
++	/* source BI_TCXO=0, HID=2*1-1, M/N bypass: 19.2 MHz. */
++	if (!raphael_clock_bits(c->cc + 0x5048, 0x371f, 1)) return false;
++	wr(c->cc + 0x5044, rd(c->cc + 0x5044) | 1);
++	if (!raphael_clock_wait(c->cc + 0x5044, 1, 0)) return false;
++	c->branch_dirty = true;
++	if (!raphael_clock_bits(c->cc + 0x505c, 1, 1) ||
++	    !raphael_clock_wait(c->cc + 0x505c, 0x80000000u, 0)) return false;
++	c->pin_dirty = true;
++	/* live DT: cam_mclk function1, no pull, 2mA, output-enable clear. */
++	if (!raphael_clock_bits(c->pin, 0x3ff, 4)) return false;
++	say("raphael-camera: Titan powered, MCLK2 configured XO19.2MHz GPIO15 2mA\n");
++	return true;
++}
++
++static bool
++raphael_front_clocks_end(struct raphael_front_clocks *c)
++{
++	bool ok = true;
++	if (c->pin_dirty) {
++		if (!raphael_clock_bits(c->pin, 0x3ff, c->gpio)) ok = false;
++		else c->pin_dirty = false;
++	}
++	if (c->branch_dirty) {
++		if (!raphael_clock_bits(c->cc + 0x505c, 1, c->branch) ||
++		    !raphael_clock_wait(c->cc + 0x505c, 0x80000000u, 0x80000000u)) return false;
++		c->branch_dirty = false;
++	}
++	if (c->cfg_dirty) {
++		/* Do not rewrite a command while a previous update is pending. */
++		if (!raphael_clock_wait(c->cc + 0x5044, 1, 0) ||
++		    !raphael_clock_bits(c->cc + 0x5048, 0x371f, c->cfg)) return false;
++		wr(c->cc + 0x5044, rd(c->cc + 0x5044) | 1);
++		if (!raphael_clock_wait(c->cc + 0x5044, 1, 0)) return false;
++		c->cfg_dirty = false;
++	}
++	if (c->domain_dirty) {
++		if ((rd(c->cc + 0xc1bc) & 2) || !raphael_clock_bits(c->cc + 0xc1bc, 1, c->gdsc) ||
++		    (rd(c->cc + 0xc1bc) & 3) != 1) return false;
++		spin_us(1);
++		if (!raphael_clock_wait(c->cc + 0xc1bc, 0x80000000u, 0)) return false;
++		c->domain_dirty = false;
++	}
++	if (c->xo_dirty) {
++		if (!raphael_clock_bits(c->gc + 0xb044, 1, c->xo)) ok = false;
++		else c->xo_dirty = false;
++	}
++	if (c->ahb_dirty) {
++		if (!raphael_clock_bits(c->gc + 0xb008, 1, c->ahb)) ok = false;
++		else c->ahb_dirty = false;
++	}
++	spin_us(10); /* GCC BRANCH_HALT_DELAY on disable as well as enable. */
++	if (c->votes) {
++		if (!hakios_raphael_camera_clock_votes(true)) ok = false;
++		else c->votes = false;
++	}
++	return ok;
++}
++
++static bool
++raphael_camera_front_probe(bool (*operation)(struct raphael_i2c_bus *, void *), void *context,
++    bool *retain_power)
++{
++	struct raphael_probe_pin pins[5] = { 0 };
++	const uint32_t addresses[] = { 0x0390c000, 0x0395f000, 0x03961000, 0x03911000, 0x03912000 };
++	struct raphael_front_clocks clocks = { 0 };
++	struct raphael_i2c_bus bus = { 0 };
++	bool ok = true, clean = true;
++	uint8_t id[2] = { 0 }, where[2] = { 0, 0 };
++	say("raphael-camera: bounded front S5K3T2 ID probe (motor handled by cam_front_motor)\n");
++	for (unsigned i = 0; i < 5; i++) {
++		pins[i].base = raphael_camera_map(addresses[i], 0x1000);
++		if (!pins[i].base) return false;
++		pins[i].cfg = rd(pins[i].base); pins[i].io = rd(pins[i].base + 4);
++		if ((pins[i].cfg & 0x23cu) || (pins[i].io & 2u)) {
++			say("raphael-camera: ID pin %#x busy; no supply changes\n", addresses[i]);
++			return false;
++		}
++	}
++	bus.sda = pins[3].base; bus.scl = pins[4].base;
++	hakios_raphael_camera_clock_inspect();
++	if (!hakios_raphael_camera_power_begin()) return false;
++	for (unsigned i = 0; i < 3 && ok; i++) ok = raphael_probe_gpio(&pins[i], false);
++	if (ok) ok = hakios_raphael_camera_power_step(0, false);
++	if (ok) spin_us(5000);
++	if (ok) ok = hakios_raphael_camera_power_step(1, false);
++	if (ok) ok = raphael_probe_gpio(&pins[2], true);
++	if (ok) spin_us(135);
++	if (ok) ok = hakios_raphael_camera_power_step(3, false);
++	if (ok) ok = raphael_probe_gpio(&pins[1], true);
++	if (ok) { spin_us(135); ok = raphael_front_clocks_begin(&clocks); }
++	if (ok) { spin_us(10000); ok = raphael_probe_gpio(&pins[0], true); }
++	if (ok) {
++		spin_us(2000);
++		enum raphael_i2c_result result = RAPHAEL_I2C_NACK;
++		unsigned attempt;
++		for (attempt = 0; attempt < 20; attempt++) {
++			result = raphael_i2c_transfer(&bus, 0x56, where, 2, id, 2);
++			if (result != RAPHAEL_I2C_NACK) break;
++			spin_us(2000);
++		}
++		ok = result == RAPHAEL_I2C_OK && id[0] == 0x31 && id[1] == 0x42;
++		say("raphael-camera: S5K3T2 real ID result=%u bytes=%02x%02x attempts=%u %s\n",
++		    result, id[0], id[1], attempt < 20 ? attempt + 1 : 20, ok ? "MATCH" : "FAILED");
++	}
++	if (ok && operation) ok = operation(&bus, context);
++	if (retain_power && *retain_power) {
++		(void)raphael_probe_gpio(&pins[0], false);
++		spin_us(2000); /* hold the sensor reset even if stream-off failed */
++		say("raphael-camera: capture cleanup FAILED; keep parent clocks/power; reboot required\n");
++		return false;
++	}
++	/* Sensor shutdown order from this phone's module, including failures. */
++	if (!raphael_probe_gpio(&pins[0], false)) clean = false;
++	spin_us(1000);
++	if (!raphael_front_clocks_end(&clocks)) clean = false;
++	spin_us(1000);
++	if (!raphael_probe_gpio(&pins[1], false)) clean = false;
++	if (!hakios_raphael_camera_power_step(3, true)) clean = false;
++	if (!raphael_probe_gpio(&pins[2], false)) clean = false;
++	if (!hakios_raphael_camera_power_step(1, true)) clean = false;
++	spin_us(20000);
++	if (!hakios_raphael_camera_power_step(0, true)) clean = false;
++	if (!hakios_raphael_camera_power_end()) clean = false;
++	for (unsigned i = 0; i < 5; i++) {
++		if (i < 3) {
++			wr(pins[i].base + 4, pins[i].io & 2u);
++			wr(pins[i].base, pins[i].cfg);
++		}
++		if (rd(pins[i].base) != pins[i].cfg ||
++		    (rd(pins[i].base + 4) & 2u) != (pins[i].io & 2u)) clean = false;
++	}
++	say("raphael-camera: front ID probe %s; restore %s\n", ok ? "MATCHED" : "FAILED",
++	    clean ? "verified" : "FAILED; reboot required");
++	return ok && clean;
++}
+diff --git a/bsd/dev/sweet_camera_motor.h b/bsd/dev/sweet_camera_motor.h
+new file mode 100644
+index 0000000..5c24a31
+--- /dev/null
++++ b/bsd/dev/sweet_camera_motor.h
+@@ -0,0 +1,313 @@
++/* Raphael DRV8846 pop-up front camera motor via PM8150L PWM/GPIO through
++ * the SPMI arbiter (version 5). Ported from yfl520/hackios-raphael
++ * (hakios.raphael-motor.h + hakios.camera.c arbiter helpers) for iOS 26.
++ * Pin/rail route comes from this phone's DT; waveform timing follows the
++ * pinned Xiaomi drv8846.c and PMIC LPG register contracts.
++ * PWM is PM8150L GPIO10, not SoC GPIO10. No battery/charger registers.
++ */
++
++/* SPMI arbiter (version 5), same register layout as upstream hakios.camera.c */
++#define ARB_CORE_PHYS           0x0c440000UL
++#define ARB_CORE_SIZE           0x1100UL
++#define ARB_CNFG_PHYS           0x0c40a000UL
++#define ARB_CNFG_SIZE           0x1000UL
++#define ARB_OBSERVER_PHYS       0x0e600000UL
++#define ARB_OBSERVER_SIZE       0x10000UL
++#define ARB_CHNLS_PHYS          0x0c600000UL
++#define ARB_SYSTEM              0
++
++#define ARB_CHANNEL(n)          (0x900 + 4 * (n))
++#define ARB_OWNER(n)            (0x700 + 4 * (n))
++#define ARB_MAX_CHANNELS        512
++
++#define CHANNEL_COMMAND         0x00
++#define CHANNEL_STATUS          0x08
++#define CHANNEL_WDATA0          0x10
++#define OBSERVER_DATA0          0x18
++#define STATUS_DONE             0x1
++#define STATUS_FAILURE          0x2
++#define STATUS_DENIED           0x4
++#define STATUS_DROPPED          0x8
++#define COMMAND_WRITE           (0u << 27)
++#define COMMAND_READ            (1u << 27)
++#define TRANSFER_TIMEOUT_US     2000
++#define DROPPED                 "the transfer was dropped"
++
++static LCK_GRP_DECLARE(raphael_motor_spmi_group, "raphael-motor-spmi");
++static LCK_MTX_DECLARE(raphael_motor_spmi_lock, &raphael_motor_spmi_group);
++
++struct raphael_motor_channel { uint16_t ppid, channel; vm_offset_t observer, writer; };
++static struct {
++	vm_offset_t core, config;
++	struct raphael_motor_channel pwm, pin;
++	struct raphael_probe_pin gpio[5]; /* mode0, mode1, sleep, direction, power */
++	uint8_t pwm_saved[7], pin_saved[6], subtype;
++	bool ready, dirty, up, fault;
++} raphael_motor;
++static const uint8_t raphael_motor_pwm_regs[] = {0x40,0x41,0x42,0x43,0x44,0x45,0x46};
++static const uint8_t raphael_motor_pin_regs[] = {0x40,0x41,0x42,0x44,0x45,0x46};
++
++static void
++raphael_motor_wait_ms(uint32_t ms)
++{
++	delay_for_interval(ms, NSEC_PER_MSEC);
++}
++
++static const char *
++raphael_motor_wait_done(vm_offset_t channel)
++{
++	uint64_t start = mach_absolute_time(), interval;
++	uint32_t status;
++
++	nanoseconds_to_absolutetime(TRANSFER_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
++	do {
++		status = rd(channel + CHANNEL_STATUS);
++	} while (!(status & STATUS_DONE) && mach_absolute_time() - start < interval);
++	return !(status & STATUS_DONE) ? "no answer from the arbiter" : (status & STATUS_DENIED) ? "the arbiter refuses" :
++	       (status & STATUS_FAILURE) ? "the transfer failed" : (status & STATUS_DROPPED) ? DROPPED : NULL;
++}
++
++static void
++raphael_motor_lock(void)
++{
++	lck_mtx_lock(&raphael_motor_spmi_lock);
++}
++
++static void
++raphael_motor_unlock(void)
++{
++	lck_mtx_unlock(&raphael_motor_spmi_lock);
++}
++
++static bool
++raphael_motor_owned(struct raphael_motor_channel *c)
++{
++	return c->observer && c->writer &&
++	    ((rd(raphael_motor.core + ARB_CHANNEL(c->channel)) >> 8) & 0xfff) == c->ppid &&
++	    (rd(raphael_motor.config + ARB_OWNER(c->channel)) & 7) == ARB_SYSTEM;
++}
++
++static bool
++raphael_motor_find(struct raphael_motor_channel *c, uint16_t ppid)
++{
++	c->ppid = ppid;
++	for (unsigned i = 0; i < ARB_MAX_CHANNELS; i++) {
++		if (((rd(raphael_motor.core + ARB_CHANNEL(i)) >> 8) & 0xfff) != ppid ||
++		    (rd(raphael_motor.config + ARB_OWNER(i)) & 7) != ARB_SYSTEM) continue;
++		c->channel = i;
++		c->observer = raphael_camera_map(ARB_OBSERVER_PHYS + 0x80ul * i, 0x80);
++		c->writer = raphael_camera_map(ARB_CHNLS_PHYS + 0x10000ul * i, 0x1000);
++		say("raphael-motor: PPID=%#x channel=%u AP-owned=%u\n", ppid, i, raphael_motor_owned(c));
++		return raphael_motor_owned(c);
++	}
++	say("raphael-motor: no AP-owned channel for PPID=%#x; no writes\n", ppid);
++	return false;
++}
++
++static bool
++raphael_motor_read(struct raphael_motor_channel *c, uint8_t reg, uint8_t *value)
++{
++	if (!raphael_motor_owned(c)) return false;
++	const char *problem = NULL;
++	for (unsigned attempt = 0; attempt < 3; attempt++) {
++		raphael_motor_lock();
++		wr(c->observer + CHANNEL_COMMAND, COMMAND_READ | (uint32_t)reg << 4);
++		problem = raphael_motor_wait_done(c->observer);
++		*value = (uint8_t)rd(c->observer + OBSERVER_DATA0);
++		raphael_motor_unlock();
++		if (!problem || strcmp(problem, DROPPED)) break;
++	}
++	return problem == NULL;
++}
++
++static bool
++raphael_motor_write(struct raphael_motor_channel *c, uint8_t reg, uint8_t value)
++{
++	if (!raphael_motor_owned(c)) return false;
++	bool allowed = false;
++	if (c == &raphael_motor.pwm) allowed = reg >= 0x40 && reg <= 0x47;
++	if (c == &raphael_motor.pin)
++		for (unsigned i = 0; i < 6; i++) allowed |= reg == raphael_motor_pin_regs[i];
++	if (!allowed) return false;
++	const char *problem = NULL;
++	for (unsigned attempt = 0; attempt < 3; attempt++) {
++		raphael_motor_lock();
++		wr(c->writer + CHANNEL_WDATA0, value);
++		wr(c->writer + CHANNEL_COMMAND, COMMAND_WRITE | (uint32_t)reg << 4);
++		problem = raphael_motor_wait_done(c->writer);
++		raphael_motor_unlock();
++		if (!problem || strcmp(problem, DROPPED)) break;
++	}
++	uint8_t back = 0;
++	/* PWM_SYNC is a command, not a persistent register to read back. */
++	bool ok = !problem && (reg == 0x47 || (raphael_motor_read(c, reg, &back) && back == value));
++	if (!ok) say("raphael-motor: PPID=%#x reg=%#x write=%#x read=%#x failed transfer=%s status=%#x\n", c->ppid, reg, value, back, problem ? problem : "completed", rd(c->writer + CHANNEL_STATUS));
++	return ok;
++}
++
++static bool
++raphael_motor_init(void)
++{
++	if (raphael_motor.ready) return true;
++	raphael_motor.core = raphael_camera_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
++	raphael_motor.config = raphael_camera_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
++	if (!raphael_motor.core || !raphael_motor.config ||
++	    !raphael_motor_find(&raphael_motor.pwm, 0x5bd) ||
++	    !raphael_motor_find(&raphael_motor.pin, 0x4c9)) return false;
++	uint8_t type = 0, pin_type = 0, pin_subtype = 0;
++	if (!raphael_motor_read(&raphael_motor.pwm, 4, &type) ||
++	    !raphael_motor_read(&raphael_motor.pwm, 5, &raphael_motor.subtype) ||
++	    !raphael_motor_read(&raphael_motor.pin, 4, &pin_type) ||
++	    !raphael_motor_read(&raphael_motor.pin, 5, &pin_subtype)) return false;
++	if ((raphael_motor.subtype != 0x0b && raphael_motor.subtype != 0x11) ||
++	    pin_type != 0x10 || (pin_subtype != 0x10 && pin_subtype != 0x11)) {
++		say("raphael-motor: unsupported PWM=%#x/%#x GPIO=%#x/%#x; no writes\n",
++		    type, raphael_motor.subtype, pin_type, pin_subtype);
++		return false;
++	}
++	for (unsigned i = 0; i < 7; i++)
++		if (!raphael_motor_read(&raphael_motor.pwm, raphael_motor_pwm_regs[i], &raphael_motor.pwm_saved[i])) return false;
++	for (unsigned i = 0; i < 6; i++)
++		if (!raphael_motor_read(&raphael_motor.pin, raphael_motor_pin_regs[i], &raphael_motor.pin_saved[i])) return false;
++	say("raphael-motor: saved PWM40..46=%02x %02x %02x %02x %02x %02x %02x\n",
++	    raphael_motor.pwm_saved[0], raphael_motor.pwm_saved[1], raphael_motor.pwm_saved[2],
++	    raphael_motor.pwm_saved[3], raphael_motor.pwm_saved[4], raphael_motor.pwm_saved[5], raphael_motor.pwm_saved[6]);
++	if (raphael_motor.pwm_saved[6] & 0x82) {
++		say("raphael-motor: PWM/ramp already active; refusing takeover\n"); return false;
++	}
++	const uint32_t physical[] = {0x03515000,0x03921000,0x03923000,0x03909000,0x03d82000};
++	for (unsigned i = 0; i < 5; i++) {
++		struct raphael_probe_pin *p = &raphael_motor.gpio[i];
++		p->base = raphael_camera_map(physical[i], 0x1000);
++		if (!p->base) return false;
++		p->cfg = rd(p->base); p->io = rd(p->base + 4);
++		if (p->cfg & 0x3c) return false;
++	}
++	if (raphael_motor.gpio[2].io & 2) { say("raphael-motor: sleep pin high; motor busy\n"); return false; }
++	raphael_motor.ready = true;
++	say("raphael-motor: idle snapshot verified PWM-subtype=%#x GPIO-subtype=%#x; no movement\n",
++	    raphael_motor.subtype, pin_subtype);
++	return true;
++}
++
++static void
++raphael_motor_emergency_stop(void)
++{
++	if (!raphael_motor.dirty) return;
++	/* The physical driver's sleep and power gates stop steps even if an
++	 * SPMI transaction cannot complete during panic/loader shutdown. */
++	for (unsigned i = 2; i < 5; i += 2) if (raphael_motor.gpio[i].base) {
++		wr(raphael_motor.gpio[i].base + 4, rd(raphael_motor.gpio[i].base + 4) & ~2u);
++		wr(raphael_motor.gpio[i].base, (rd(raphael_motor.gpio[i].base) & ~0x3ffu) | 0x200u);
++	}
++	__sync_synchronize();
++}
++
++static bool
++raphael_motor_pwm(unsigned period_ns)
++{
++	const unsigned sizes[] = {6,9}, clocks[] = {1024,32768,19200000}, divisors[] = {1,3,5,6};
++	uint64_t best_error = ~0ull, best_period = 0;
++	unsigned size = 0, clock = 0, divider = 0, exponent = 0;
++	for (unsigned s = 0; s < 2; s++) for (unsigned c = 0; c < 3; c++)
++		for (unsigned d = 0; d < 4; d++) for (unsigned e = 0; e < 8; e++) {
++			uint64_t actual = ((1ull << (sizes[s] + e)) * divisors[d] * 1000000000ull + clocks[c]/2) / clocks[c];
++			uint64_t error = actual > period_ns ? actual - period_ns : period_ns - actual;
++			if (error <= best_error) {
++				best_error = error; best_period = actual; size = s; clock = c; divider = d; exponent = e;
++			}
++		}
++	if (best_error * 100 > (uint64_t)period_ns * 5) return false;
++	unsigned shift = raphael_motor.subtype == 0x0b ? 2 : 4;
++	uint8_t cfg = (raphael_motor.pwm_saved[1] & ~((1u << shift) | 3u)) | (size << shift) | (clock + 1);
++	uint8_t freq = (raphael_motor.pwm_saved[2] & ~0x67u) | divider << 5 | exponent;
++	unsigned value = 1u << (sizes[size] - 1);
++	/* This phone's stand-alone PWM (0x0b) implements only bit7 here.
++	 * With motor sleep/power low, 0x04/0x20 read as zero, 0x80 reads
++	 * 0x80 and 0xa4 reads 0x80. Keep exact readback verification. */
++	uint8_t source = raphael_motor.subtype == 0x0b ? 0u : 4u;
++	uint8_t enable = (raphael_motor.pwm_saved[6] & ~0x86u) | source;
++	bool ok = raphael_motor_write(&raphael_motor.pwm, 0x46, enable) &&
++	    raphael_motor_write(&raphael_motor.pwm, 0x41, cfg) &&
++	    raphael_motor_write(&raphael_motor.pwm, 0x42, freq) &&
++	    raphael_motor_write(&raphael_motor.pwm, 0x43, raphael_motor.pwm_saved[3] | 0x20) &&
++	    raphael_motor_write(&raphael_motor.pwm, 0x45, (raphael_motor.pwm_saved[5] & ~1u) | (value >> 8)) &&
++	    raphael_motor_write(&raphael_motor.pwm, 0x44, value & 255) &&
++	    raphael_motor_write(&raphael_motor.pwm, 0x47, 1) &&
++	    raphael_motor_write(&raphael_motor.pwm, 0x46, enable | 0x80);
++	say("raphael-motor: requested period=%u actual=%llu ns configured=%u\n", period_ns, best_period, ok);
++	return ok;
++}
++
++static bool
++raphael_motor_restore(void)
++{
++	bool ok = true;
++	raphael_motor_emergency_stop();
++	if (!raphael_motor_write(&raphael_motor.pwm, 0x46, raphael_motor.pwm_saved[6] & ~0x82u)) ok = false;
++	for (unsigned i = 0; i < 6; i++)
++		if (!raphael_motor_write(&raphael_motor.pwm, raphael_motor_pwm_regs[i], raphael_motor.pwm_saved[i])) ok = false;
++	if (!raphael_motor_write(&raphael_motor.pwm, 0x47, 1)) ok = false;
++	for (unsigned i = 0; i < 6; i++)
++		if (!raphael_motor_write(&raphael_motor.pin, raphael_motor_pin_regs[i], raphael_motor.pin_saved[i])) ok = false;
++	for (unsigned i = 0; i < 5; i++) {
++		struct raphael_probe_pin *p = &raphael_motor.gpio[i];
++		wr(p->base + 4, p->io & 2); wr(p->base, p->cfg);
++		if (rd(p->base) != p->cfg || ((rd(p->base + 4) ^ p->io) & 2)) ok = false;
++	}
++	if (!ok) raphael_motor_emergency_stop();
++	else raphael_motor.dirty = false;
++	return ok;
++}
++
++static bool
++raphael_motor_pwm_diagnostic(void)
++{
++	if (!raphael_motor.ready || raphael_motor.up) return false;
++	raphael_motor.dirty = true;
++	bool safe = raphael_probe_gpio(&raphael_motor.gpio[2], false) &&
++	    raphael_probe_gpio(&raphael_motor.gpio[4], false);
++	if (!safe) { raphael_motor_emergency_stop(); return false; }
++	say("raphael-motor: PWM diagnostic: sleep=0 power=0; physical movement gated\n");
++	bool cfg = raphael_motor_write(&raphael_motor.pwm, 0x41, raphael_motor.pwm_saved[1] ^ 1);
++	bool reset = raphael_motor_write(&raphael_motor.pwm, 0x41, raphael_motor.pwm_saved[1]);
++	const uint8_t controls[] = {0x04,0x20,0x80,0xa4,0};
++	for (unsigned i = 0; i < sizeof(controls); i++) {
++		bool ok = raphael_motor_write(&raphael_motor.pwm, 0x46, controls[i]);
++		uint8_t back = 0xff;
++		spin_us(1000);
++		bool read = raphael_motor_read(&raphael_motor.pwm, 0x46, &back);
++		say("raphael-motor: gated diagnostic control=%#x immediate=%u delayed-read=%u/%#x\n", controls[i], ok, read, back);
++	}
++	bool restored = raphael_motor_restore();
++	say("raphael-motor: gated diagnostic config-write=%u config-reset=%u restored=%u; no UP/DOWN requested\n", cfg, reset, restored);
++	return restored;
++}
++
++static bool
++raphael_motor_move(bool up)
++{
++	if (!raphael_motor.ready || raphael_motor.fault || raphael_motor.up == up) return false;
++	raphael_motor.dirty = true;
++	bool ok = raphael_probe_gpio(&raphael_motor.gpio[2], false) &&
++	    raphael_probe_gpio(&raphael_motor.gpio[0], false) &&
++	    raphael_probe_gpio(&raphael_motor.gpio[1], true) &&
++	    raphael_probe_gpio(&raphael_motor.gpio[3], !up) &&
++	    raphael_probe_gpio(&raphael_motor.gpio[4], true);
++	/* LV/MV FUNC1 selector is 2 (normal=0, paired=1). */
++	uint8_t pin[] = {1,1,5,2,3,0x80};
++	for (unsigned i = 0; i < 6 && ok; i++)
++		ok = raphael_motor_write(&raphael_motor.pin, raphael_motor_pin_regs[i], pin[i]);
++	spin_us(1000);
++	if (ok) ok = raphael_motor_pwm(625000) && raphael_probe_gpio(&raphael_motor.gpio[2], true);
++	if (ok) { raphael_motor_wait_ms(50); ok = raphael_motor_pwm(52083); }
++	if (ok) { raphael_motor_wait_ms(up ? 720 : 725); ok = raphael_motor_pwm(625000); }
++	if (ok) raphael_motor_wait_ms(50);
++	bool stopped = raphael_probe_gpio(&raphael_motor.gpio[2], false);
++	stopped = raphael_motor_write(&raphael_motor.pwm, 0x46, (raphael_motor.pwm_saved[6] & ~0x86u) |
++	    (raphael_motor.subtype == 0x0b ? 0u : 4u)) && stopped;
++	if (ok && stopped) raphael_motor.up = up;
++	else { raphael_motor.fault = true; raphael_motor_emergency_stop(); }
++	say("raphael-motor: direction=%s sequence=%u stopped=%u; mechanical position needs observation\n", up ? "UP" : "DOWN", ok, stopped);
++	return ok && stopped;
++}
+\ No newline at end of file
