@@ -1,7 +1,11 @@
 /*
  * libsbopen.dylib: injected into the real SpringBoard (pid runs as mobile)
- * via launchd EnvironmentVariables (and/or exec inject) to open apps through
- * FrontBoard / LaunchServices, logging to a file writable by mobile.
+ * via launchd EnvironmentVariables (and/or exec inject) to unlock the lock
+ * screen (via the kernel's synthetic touch UDP command server on 5141) and
+ * open apps through FrontBoard / LaunchServices, logging to a file writable
+ * by mobile.  The previous revision opened Camera while the lock screen was
+ * still showing: the app process started (and burned CPU) but never got a
+ * foreground scene, so Camera never created a capture session.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -13,6 +17,10 @@
 #import <stdio.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <errno.h>
 #import <unistd.h>
 
 static void
@@ -46,6 +54,50 @@ describe_error(const char *tag, id err)
 	} @catch (id e) {
 		sblog("%s error introspection failed", tag);
 	}
+}
+
+static void
+log_lock_state(const char *tag)
+{
+	Class cls = objc_getClass("SBLockScreenManager");
+	if (cls == Nil) {
+		sblog("LOCK %s SBLockScreenManager=nil", tag);
+		return;
+	}
+	SEL shared = sel_registerName("sharedInstanceIfExists");
+	id mgr = nil;
+	if (class_respondsToSelector((id)cls, shared))
+		mgr = ((id (*)(id, SEL))objc_msgSend)((id)cls, shared);
+	if (mgr == nil) {
+		sblog("LOCK %s mgr=nil", tag);
+		return;
+	}
+	BOOL locked = -1;
+	SEL showSel = sel_registerName("isLockScreenShowing");
+	if ([mgr respondsToSelector:showSel])
+		locked = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, showSel);
+	sblog("LOCK %s mgr=%p isLockScreenShowing=%d", tag, mgr, locked);
+}
+
+static int
+udp_send_cmd(const char *cmd)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		sblog("UDP '%s' socket failed errno=%d", cmd, errno);
+		return -1;
+	}
+	struct sockaddr_in dst;
+	memset(&dst, 0, sizeof(dst));
+	dst.sin_len = sizeof(dst);
+	dst.sin_family = AF_INET;
+	dst.sin_port = htons(5141);
+	dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	ssize_t n = sendto(fd, cmd, strlen(cmd), 0, (struct sockaddr *)&dst, sizeof(dst));
+	int err = errno;
+	close(fd);
+	sblog("UDP '%s' -> %zd errno=%d", cmd, n, err);
+	return (int)n;
 }
 
 static void
@@ -113,27 +165,31 @@ sbopen_init(void)
 	const char *prog = getprogname() ? getprogname() : "?";
 	sblog("ctor pid=%d uid=%d euid=%d prog=%s", getpid(), getuid(), geteuid(), prog);
 	sblog("mainBundle id=%s", [[[NSBundle mainBundle] bundleIdentifier] UTF8String]);
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(23 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
-			sblog("attempt-settings");
-			try_fbs_open(@"com.apple.Preferences", "fbs-settings");
+			log_lock_state("before-swipe");
+			/* Same gesture as the user's successful unlock in 339e:
+			 * bottom-edge swipe up on the lock screen (panel pixels). */
+			udp_send_cmd("swipe 585 2339 645 486 600");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(27 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
+			log_lock_state("before-camera");
 			sblog("attempt-camera");
 			try_fbs_open(@"com.apple.camera", "fbs-camera");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
+			log_lock_state("before-fbsys");
 			try_fbssystem(@"com.apple.camera", "fbsys-camera");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(52 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			try_ls_open(@"com.apple.camera", "ls-camera");
