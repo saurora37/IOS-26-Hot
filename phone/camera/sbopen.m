@@ -1,14 +1,9 @@
 /*
  * libsbopen.dylib: injected into the real SpringBoard (pid runs as mobile)
  * via launchd EnvironmentVariables (and/or exec inject) to unlock the lock
- * screen and open Camera.  Fixes:
- *  - class method lookup must use class_getClassMethod() (previous
- *    class_respondsToSelector(cls) tested instance methods and got NULL, so
- *    SBLockScreenManager was never fetched).
- *  - log lock state via isLockScreenShowing / isUILocked.
- *  - unlock via SBLockScreenManager unlockUIFromSource:withOptions: or
- *    unlockWithCompletionHandler: on main thread, in addition to the kernel
- *    synthetic swipe.  Then launch Camera through FBS/FBSSystem/LS.
+ * screen and open Camera.  v5: delay swipe/unlock to ctor+68s/70s and the
+ * Camera icon tap to ctor+82s (kernel ~114s, matching 339g's manual tap at
+ * 117s), then FBS/FBSSystem/LS fallbacks at +98s/+110s/+122s.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -210,9 +205,9 @@ try_fbs_open(NSString *bid, const char *tag)
 	sblog("FBS %s service=%p options=%p bid=%s", tag, svc, opts, [bid UTF8String]);
 	if (svc == nil)
 		return;
-	void (^completion)(BOOL, id) = [^(BOOL ok, id err) {
-		sblog("FBS %s completion ok=%d err=%p", tag, ok, err);
-		if (!ok || err != nil)
+	void (^completion)(id, id) = [^(id response, id err) {
+		sblog("FBS %s completion response=%p err=%p", tag, response, err);
+		if (response == nil || err != nil)
 			describe_error(tag, err);
 	} copy];
 	((void (*)(id, SEL, id, id, id))objc_msgSend)(svc,
@@ -261,27 +256,27 @@ sbopen_init(void)
 	sblog("mainBundle id=%s", [[[NSBundle mainBundle] bundleIdentifier] UTF8String]);
 	dump_methods("SBLockScreenManager");
 	dump_methods("SBLockScreenViewController");
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(23 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(68 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-swipe");
 			udp_send_cmd("swipe 585 2339 645 486 600");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(70 * NSEC_PER_SEC)),
 	    dispatch_get_main_queue(), ^{
 		@autoreleasepool {
 			try_unlock_api("after-swipe");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(37 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(82 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-tap-camera-icon");
 			udp_send_cmd("tap 649 1278");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(48 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(98 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-camera");
@@ -289,14 +284,14 @@ sbopen_init(void)
 			try_fbs_open(@"com.apple.camera", "fbs-camera");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(110 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-fbsys");
 			try_fbssystem(@"com.apple.camera", "fbsys-camera");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(72 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(122 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			try_ls_open(@"com.apple.camera", "ls-camera");
