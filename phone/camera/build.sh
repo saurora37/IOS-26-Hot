@@ -62,10 +62,13 @@ fi
 if [ -f ios26-colorprobe.patch ] && ! grep -q 'probe verifyCS' src/inject_media.c; then
 	apply_patch ios26-colorprobe.patch
 fi
+if [ -f ios26-colorbypass.patch ] && ! grep -q 'probe verifyAll bypass' src/inject_media.c; then
+	apply_patch ios26-colorbypass.patch
+fi
 echo "=== inject_media probe diagnostics ==="
 md5sum src/inject_media.c
 grep -n 'shim-317\|bgStatus' src/inject_media.c | head -20 || true
-if ! grep -q 'shim-317' src/inject_media.c || ! grep -q 'bgStatus' src/inject_media.c || ! grep -q 'probe verifyCS' src/inject_media.c; then
+if ! grep -q 'shim-317' src/inject_media.c || ! grep -q 'bgStatus' src/inject_media.c || ! grep -q 'probe verifyCS' src/inject_media.c || ! grep -q 'probe verifyAll bypass' src/inject_media.c; then
 	echo "shim-317 probe patch missing after apply"
 	exit 1
 fi
