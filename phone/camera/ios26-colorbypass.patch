@@ -1,0 +1,58 @@
+--- a/src/inject_media.c
++++ b/src/inject_media.c
+@@ -2203,6 +2203,45 @@
+     }
+ }
+ 
++static int
++probe_verify_all_bypass(id self)
++{
++    static unsigned said;
++
++    if (said < 12) {
++        id a = *(id *)((char *)self + 0x2e20);
++        id b = *(id *)((char *)self + 0x2e40);
++        id c = *(id *)((char *)self + 0x2e58);
++        int props = *(int *)((char *)self + 0x178);
++        char na[64] = "?", nb[64] = "?", nc[64] = "?";
++
++        said++;
++        if (a != NULL && CFGetTypeID((CFTypeRef)a) == CFStringGetTypeID()) {
++            CFStringGetCString((CFStringRef)a, na, sizeof(na), kCFStringEncodingUTF8);
++        }
++        if (b != NULL && CFGetTypeID((CFTypeRef)b) == CFStringGetTypeID()) {
++            CFStringGetCString((CFStringRef)b, nb, sizeof(nb), kCFStringEncodingUTF8);
++        }
++        if (c != NULL && CFGetTypeID((CFTypeRef)c) == CFStringGetTypeID()) {
++            CFStringGetCString((CFStringRef)c, nc, sizeof(nc), kCFStringEncodingUTF8);
++        }
++        say("hakios: mediaserverd: probe verifyAll bypass props=%d ids=%s,%s,%s\n", props, na, nb, nc);
++    }
++    return 0;
++}
++
++static void
++patch_verify_all_bypass(void)
++{
++    static bool done;
++
++    if (done) {
++        return;
++    }
++    done = true;
++    patch_cold_stub(0x1ae391c00UL, (uintptr_t)&probe_verify_all_bypass, "verifyColorSpaceAll");
++}
++
+ static void
+ patch_startgraph_cold_probes(void)
+ {
+@@ -2268,6 +2307,9 @@
+ 	    (unsigned long)(slide + CACHE_BASE));
+     patch_next_video_output();
+     patch_startgraph_cold_probes();
++    if (strcmp(name, "mediaserverd") == 0) {
++        patch_verify_all_bypass();
++    }
+ 	torch = open("/dev/hakios-torch", O_WRONLY);
+ 	camera = access("/dev/hakios-camera", F_OK) == 0;
+ 	if (torch >= 0) {
