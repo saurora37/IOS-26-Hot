@@ -1,9 +1,12 @@
 /*
- * libsbopen.dylib: injected into the real SpringBoard (pid runs as mobile)
- * via launchd EnvironmentVariables (and/or exec inject) to unlock the lock
- * screen and open Camera.  v5: delay swipe/unlock to ctor+68s/70s and the
- * Camera icon tap to ctor+82s (kernel ~114s, matching 339g's manual tap at
- * 117s), then FBS/FBSSystem/LS fallbacks at +98s/+110s/+122s.
+ * libsbopen.dylib v6: injected into SpringBoard.  Replays 339g's real-touch
+ * sequence using only synthetic panel touches (finger 0), WITHOUT calling
+ * SBLockScreenManager unlockUIFromSource (that API left SpringBoard's
+ * switcher/cover-sheet transition unbalanced and taps did not open apps):
+ *   ctor+68s swipe up  451,2339 -> 532,698  300ms (unlock/home)
+ *   ctor+74s swipe down 820,105 -> 876,648  300ms (dismiss search/sheet)
+ *   ctor+82s tap 649,1278 (Camera icon, kernel ~117s)
+ *   ctor+98s/110s/122s FBS/FBSSystem/LS fallbacks.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -141,33 +144,6 @@ log_lock_state(const char *tag)
 	sblog("LOCK %s mgr=%p isLockScreenShowing=%d isUILocked=%d", tag, mgr, showing, uilocked);
 }
 
-static void
-try_unlock_api(const char *tag)
-{
-	id mgr = lock_manager();
-	if (mgr == nil) {
-		sblog("UNLOCK %s mgr=nil", tag);
-		return;
-	}
-	SEL s1 = sel_registerName("unlockUIFromSource:withOptions:");
-	SEL s2 = sel_registerName("unlockWithCompletionHandler:");
-	sblog("UNLOCK %s mgr=%p has_unlockUIFromSource=%d has_unlockWithCompletionHandler=%d",
-	    tag, mgr, [mgr respondsToSelector:s1] ? 1 : 0,
-	    [mgr respondsToSelector:s2] ? 1 : 0);
-	if ([mgr respondsToSelector:s1]) {
-		((void (*)(id, SEL, int, id))objc_msgSend)(mgr, s1, 0, nil);
-		sblog("UNLOCK %s called unlockUIFromSource:0 withOptions:nil", tag);
-	}
-	if ([mgr respondsToSelector:s2]) {
-		((void (*)(id, SEL, id))objc_msgSend)(mgr, s2, nil);
-		sblog("UNLOCK %s called unlockWithCompletionHandler:nil", tag);
-	}
-	int showing = -9, uilocked = -9;
-	read_bool(mgr, "isLockScreenShowing", &showing);
-	read_bool(mgr, "isUILocked", &uilocked);
-	sblog("UNLOCK %s after: isLockScreenShowing=%d isUILocked=%d", tag, showing, uilocked);
-}
-
 static int
 udp_send_cmd(const char *cmd)
 {
@@ -260,13 +236,26 @@ sbopen_init(void)
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
 			log_lock_state("before-swipe");
-			udp_send_cmd("swipe 585 2339 645 486 600");
+			udp_send_cmd("swipe 451 2339 532 698 300");
 		}
 	});
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(70 * NSEC_PER_SEC)),
-	    dispatch_get_main_queue(), ^{
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
-			try_unlock_api("after-swipe");
+			log_lock_state("after-swipe");
+		}
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(74 * NSEC_PER_SEC)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		@autoreleasepool {
+			log_lock_state("before-swipe-down");
+			udp_send_cmd("swipe 820 105 876 648 300");
+		}
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(77 * NSEC_PER_SEC)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		@autoreleasepool {
+			log_lock_state("after-swipe-down");
 		}
 	});
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(82 * NSEC_PER_SEC)),
