@@ -21,14 +21,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Repair probe b64 line
-        run: |
-          python3 - <<'PY'
-          p = 'phone/camera/ios26-inject-media-probes.patch.gz.b64'
-          s = open(p).read()
-          s = s[:36] + '9' + s[37:7753] + 'P' + s[7754:]
-          open(p, 'w').write(s)
-          PY
       - name: Build camera userland
         run: |
           chmod +x work/userland/bin/ios-cc phone/camera/build.sh
