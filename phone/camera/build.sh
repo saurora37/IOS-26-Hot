@@ -50,12 +50,12 @@ fi
 if [ -f ios26-format-fix.patch ] && ! grep -q 'SIFRBinningFactor' src/camera_device.c; then
 	apply_patch ios26-format-fix.patch
 fi
-if [ -f ios26-colorinfo.patch ] && ! grep -q 'CVImageBufferYCbCrMatrix' src/camera_device.c; then
+if [ -f ios26-colorinfo.patch ] && ! grep -q 'CFDictionarySetValue(all, name, one)' src/camera_device.c; then
 	apply_patch ios26-colorinfo.patch
 fi
 echo "=== camera colorinfo diagnostics ==="
-grep -n 'CVImageBufferYCbCrMatrix' src/camera_device.c | head -5 || true
-if ! grep -q 'CVImageBufferYCbCrMatrix' src/camera_device.c; then
+grep -n 'CFDictionarySetValue(all, name, one)' src/camera_device.c | head -5 || true
+if ! grep -q 'CFDictionarySetValue(all, name, one)' src/camera_device.c; then
 	echo "ios26-colorinfo patch missing after apply"
 	exit 1
 fi
