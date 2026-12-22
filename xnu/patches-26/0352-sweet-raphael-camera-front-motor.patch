@@ -1,0 +1,66 @@
+diff --git a/bsd/dev/sweet_camera.c b/bsd/dev/sweet_camera.c
+index 4a806f9..9b05435 100644
+--- a/bsd/dev/sweet_camera.c
++++ b/bsd/dev/sweet_camera.c
+@@ -337,6 +337,8 @@ hakios_raphael_camera_rpmh_read(const char *name, unsigned field, uint32_t *valu
+ #include "sweet_camera_config-probe.h"
+ #include "sweet_camera_receive-probe.h"
+ #include "sweet_camera_preview.h"
++#include "sweet_camera_front.h"
++#include "sweet_camera_motor.h"
+ 
+ void
+ sweet_camera_init(void)
+@@ -365,7 +367,51 @@ sweet_camera_init(void)
+ 			}
+ 		}
+ 	} else if (cam == 5) {
+-		(void)raphael_preview_init();
++		uint32_t front = 0, motor = 0;
++		PE_parse_boot_argn("cam_front_probe", &front, sizeof(front));
++		PE_parse_boot_argn("cam_front_motor", &motor, sizeof(motor));
++		if (front || motor) {
++			bool motor_up = false;
++			printf("raphael-camera: front test start motor=%u probe=%u\n", motor, front);
++			if (motor == 2) {
++				if (!raphael_motor_init()) {
++					printf("raphael-camera: front motor init FAILED (diagnostic skipped)\n");
++				} else {
++					bool diag = raphael_motor_pwm_diagnostic();
++					printf("raphael-camera: front motor PWM diagnostic %s\n", diag ? "verified" : "FAILED");
++				}
++			} else if (motor == 1) {
++				if (!raphael_motor_init()) {
++					printf("raphael-camera: front motor init FAILED\n");
++				} else if (!raphael_motor_move(true)) {
++					printf("raphael-camera: front motor UP FAILED\n");
++				} else {
++					motor_up = true;
++					printf("raphael-camera: front motor UP done; holding 1200ms for visual check\n");
++					raphael_motor_wait_ms(1200);
++				}
++				if (!motor_up) {
++					printf("raphael-camera: motor not raised; skip front S5K3T2 probe\n");
++				} else if (front) {
++					(void)raphael_camera_front_probe(NULL, NULL, NULL);
++				}
++				if (motor_up) {
++					bool down = raphael_motor_move(false);
++					printf("raphael-camera: front motor DOWN %s\n", down ? "done" : "FAILED");
++				}
++				if (raphael_motor.ready) {
++					bool restored = raphael_motor_restore();
++					printf("raphael-camera: front motor restore %s\n", restored ? "verified" : "FAILED; reboot required");
++				}
++			} else if (motor != 0) {
++				printf("raphael-camera: invalid cam_front_motor=%u (expected 1=move 2=pwm-diag)\n", motor);
++			} else if (front) {
++				(void)raphael_camera_front_probe(NULL, NULL, NULL);
++			}
++			if (!front && motor == 0) (void)raphael_preview_init();
++		} else {
++			(void)raphael_preview_init();
++		}
+ 	} else if (cam == 6) {
+ 		(void)raphael_camera_config_probe();
+ 	} else if (cam >= 7 && cam <= 10) {
