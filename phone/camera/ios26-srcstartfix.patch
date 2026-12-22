@@ -1,6 +1,6 @@
 --- a/src/inject_media.c
 +++ b/src/inject_media.c
-@@ -1762,18 +1762,16 @@
+@@ -1762,33 +1762,29 @@
  }
  
  static void
@@ -17,10 +17,33 @@
 -            node != NULL ? object_getClassName(node) : "(null)", desc, said);
 -    }
 -    ((void (*)(id, SEL, id, id, id))original_fig_graph_src_start)(self, selector, graph, node, error);
+-}
+-
+-static void
+-probe_fig_graph_finish(id self, SEL selector, id graph, id error)
 +        say("hakios: mediaserverd: probe fig session sourceStart self=%p graph=%p node=%s errcode=%ld (0x%lx) #%u\n", self,
 +            graph, node != NULL ? object_getClassName(node) : "(null)", error_code, (unsigned long)error_code, said);
 +    }
 +    ((void (*)(id, SEL, id, id, long))original_fig_graph_src_start)(self, selector, graph, node, error_code);
++}
++
++static void
++probe_fig_graph_finish(id self, SEL selector, id graph, int error_code)
+ {
+     static unsigned said;
+ 
+     if (said < 40) {
+-        char desc[160];
+         said++;
+-        error_text(error, desc, sizeof(desc));
+-        say("hakios: mediaserverd: probe fig session graphFinish self=%p graph=%p pid=%d err=%s #%u\n", self, graph,
+-            graph != NULL ? graph_client_pid(graph) : -1, desc, said);
+-    }
+-    ((void (*)(id, SEL, id, id))original_fig_graph_finish)(self, selector, graph, error);
++        say("hakios: mediaserverd: probe fig session graphFinish self=%p graph=%p pid=%d errcode=%d (0x%x) #%u\n", self,
++            graph, graph != NULL ? graph_client_pid(graph) : -1, error_code, (unsigned)error_code, said);
++    }
++    ((void (*)(id, SEL, id, int))original_fig_graph_finish)(self, selector, graph, error_code);
  }
  
  static void
