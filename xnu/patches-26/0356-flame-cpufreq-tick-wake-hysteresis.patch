@@ -1,0 +1,75 @@
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -33,9 +33,10 @@
+ #define OSM_DESIRED             0x920u          /* + 4 * core in cluster; core 0 drives the policy */
+ #define OSM_XO_KHZ              19200u
+ #define OSM_CLUSTERS            3u
+-#define OSM_GOV_TICK_MS         250u
++#define OSM_GOV_TICK_MS         100u
+ #define OSM_BOOT_BOOST_NS       (45ULL * NSEC_PER_SEC)
+-#define OSM_TOUCH_BOOST_NS      (3000ULL * NSEC_PER_MSEC)
++#define OSM_TOUCH_BOOST_NS      (4000ULL * NSEC_PER_MSEC)
++#define OSM_ACTIVE_HOLD_NS      (600ULL * NSEC_PER_MSEC)
+ 
+ enum {
+ 	OSM_TIER_SLEEP  = 0,
+@@ -65,6 +66,8 @@
+ static _Atomic uint64_t osm_swaps;
+ static uint64_t osm_last_swaps;
+ static thread_call_t osm_gov_call;
++static uint64_t osm_last_active_abs;
++static bool osm_was_blanked;
+ static LCK_GRP_DECLARE(osm_lock_grp, "sweet-cpufreq");
+ static LCK_SPIN_DECLARE(osm_lock, &osm_lock_grp);
+ 
+@@ -144,6 +147,11 @@
+ 	if (now >= osm_boot_abs) {
+ 		absolutetime_to_nanoseconds(now - osm_boot_abs, &boot_ns);
+ 	}
++	bool blanked = sweet_fb_is_blanked();
++	if (osm_was_blanked && !blanked) {
++		/* Wake from sleep: give the UI a 4 s active window to settle. */
++		__c11_atomic_store(&osm_boost_abs, now, __ATOMIC_RELAXED);
++	}
+ 	uint64_t boost = __c11_atomic_load(&osm_boost_abs, __ATOMIC_RELAXED);
+ 	if (boost != 0 && now >= boost) {
+ 		absolutetime_to_nanoseconds(now - boost, &touch_ns);
+@@ -152,15 +160,35 @@
+ 	uint64_t delta_swaps = swaps - osm_last_swaps;
+ 	osm_last_swaps = swaps;
+ 
++	bool active = boot_ns < OSM_BOOT_BOOST_NS || touch_ns < OSM_TOUCH_BOOST_NS ||
++	    delta_swaps >= 2u;
++	if (active) {
++		osm_last_active_abs = now;
++	}
++	bool hold = false;
++	if (osm_last_active_abs != 0 && now >= osm_last_active_abs) {
++		uint64_t age_ns = 0;
++		absolutetime_to_nanoseconds(now - osm_last_active_abs, &age_ns);
++		hold = age_ns < OSM_ACTIVE_HOLD_NS;
++	}
++
+ 	int want_tier;
+-	if (boot_ns < OSM_BOOT_BOOST_NS || touch_ns < OSM_TOUCH_BOOST_NS || delta_swaps >= 2u) {
++	if (active || (hold && !blanked)) {
+ 		want_tier = OSM_TIER_ACTIVE;
+-	} else if (sweet_fb_is_blanked()) {
++	} else if (blanked) {
+ 		want_tier = OSM_TIER_SLEEP;
+ 	} else {
+ 		want_tier = OSM_TIER_IDLE;
+ 	}
++	int prev_tier = osm_cur_tier;
+ 	osm_apply_tier(want_tier);
++	if (osm_cur_tier != prev_tier) {
++		printf("SWEET CPUFREQ: tier %d -> %d (touch_age=%llu ms swaps=%llu hold=%d)\n",
++		    prev_tier, osm_cur_tier,
++		    (unsigned long long)(touch_ns == UINT64_MAX ? 999999ULL : touch_ns / NSEC_PER_MSEC),
++		    (unsigned long long)delta_swaps, hold ? 1 : 0);
++	}
++	osm_was_blanked = blanked;
+ 
+ 	uint64_t deadline = 0;
+ 	clock_interval_to_deadline(OSM_GOV_TICK_MS, NSEC_PER_MSEC, &deadline);
