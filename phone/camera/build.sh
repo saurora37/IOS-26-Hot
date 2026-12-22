@@ -59,10 +59,13 @@ if ! grep -q 'CFDictionarySetValue(all, name, one)' src/camera_device.c; then
 	echo "ios26-colorinfo patch missing after apply"
 	exit 1
 fi
+if [ -f ios26-colorprobe.patch ] && ! grep -q 'probe verifyCS' src/inject_media.c; then
+	apply_patch ios26-colorprobe.patch
+fi
 echo "=== inject_media probe diagnostics ==="
 md5sum src/inject_media.c
 grep -n 'shim-317\|bgStatus' src/inject_media.c | head -20 || true
-if ! grep -q 'shim-317' src/inject_media.c || ! grep -q 'bgStatus' src/inject_media.c; then
+if ! grep -q 'shim-317' src/inject_media.c || ! grep -q 'bgStatus' src/inject_media.c || ! grep -q 'probe verifyCS' src/inject_media.c; then
 	echo "shim-317 probe patch missing after apply"
 	exit 1
 fi
