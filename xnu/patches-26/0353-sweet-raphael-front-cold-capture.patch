@@ -1,0 +1,1101 @@
+diff --git a/bsd/dev/sweet_camera.c b/bsd/dev/sweet_camera.c
+index 9b05435..451d061 100644
+--- a/bsd/dev/sweet_camera.c
++++ b/bsd/dev/sweet_camera.c
+@@ -339,6 +339,11 @@ hakios_raphael_camera_rpmh_read(const char *name, unsigned field, uint32_t *valu
+ #include "sweet_camera_preview.h"
+ #include "sweet_camera_front.h"
+ #include "sweet_camera_motor.h"
++#include "sweet_camera_front-sensor.h"
++#include "sweet_camera_front-capture-clocks.h"
++#include "sweet_camera_front-phy.h"
++#include "sweet_camera_front-frame.h"
++#include "sweet_camera_front-shot.h"
+ 
+ void
+ sweet_camera_init(void)
+@@ -367,12 +372,13 @@ sweet_camera_init(void)
+ 			}
+ 		}
+ 	} else if (cam == 5) {
+-		uint32_t front = 0, motor = 0;
++		uint32_t front = 0, motor = 0, capture = 0;
+ 		PE_parse_boot_argn("cam_front_probe", &front, sizeof(front));
+ 		PE_parse_boot_argn("cam_front_motor", &motor, sizeof(motor));
+-		if (front || motor) {
++		PE_parse_boot_argn("cam_front_capture", &capture, sizeof(capture));
++		if (front || motor || capture) {
+ 			bool motor_up = false;
+-			printf("raphael-camera: front test start motor=%u probe=%u\n", motor, front);
++			printf("raphael-camera: front test start motor=%u probe=%u capture=%u\n", motor, front, capture);
+ 			if (motor == 2) {
+ 				if (!raphael_motor_init()) {
+ 					printf("raphael-camera: front motor init FAILED (diagnostic skipped)\n");
+@@ -392,6 +398,15 @@ sweet_camera_init(void)
+ 				}
+ 				if (!motor_up) {
+ 					printf("raphael-camera: motor not raised; skip front S5K3T2 probe\n");
++				} else if (capture) {
++					struct raphael_front_shot shot = { 0 };
++					bool cap = raphael_camera_front_probe(raphael_front_shot_run, &shot, &shot.retain);
++					printf("raphael-camera: front capture test %s retain=%u\n", cap ? "PASS" : "FAIL", shot.retain);
++					if (frames) {
++						struct cam_header *h = (struct cam_header *)frames;
++						printf("raphael-camera: front export frames=%u %ux%u stride=%u sensor=%s\n",
++						    h->frames, h->width, h->height, h->stride, h->sensor);
++					}
+ 				} else if (front) {
+ 					(void)raphael_camera_front_probe(NULL, NULL, NULL);
+ 				}
+@@ -405,10 +420,15 @@ sweet_camera_init(void)
+ 				}
+ 			} else if (motor != 0) {
+ 				printf("raphael-camera: invalid cam_front_motor=%u (expected 1=move 2=pwm-diag)\n", motor);
++			} else if (capture) {
++				struct raphael_front_shot shot = { 0 };
++				bool cap = raphael_camera_front_probe(raphael_front_shot_run, &shot, &shot.retain);
++				printf("raphael-camera: front cold capture test %s retain=%u (motor not raised)\n",
++				    cap ? "PASS" : "FAIL", shot.retain);
+ 			} else if (front) {
+ 				(void)raphael_camera_front_probe(NULL, NULL, NULL);
+ 			}
+-			if (!front && motor == 0) (void)raphael_preview_init();
++			if (!front && motor == 0 && !capture) (void)raphael_preview_init();
+ 		} else {
+ 			(void)raphael_preview_init();
+ 		}
+diff --git a/bsd/dev/sweet_camera_front-capture-clocks.h b/bsd/dev/sweet_camera_front-capture-clocks.h
+new file mode 100644
+index 0000000..ebc2ee1
+--- /dev/null
++++ b/bsd/dev/sweet_camera_front-capture-clocks.h
+@@ -0,0 +1,172 @@
++/* SM8150-v2 capture clocks; caller holds the Titan/MCLK lifecycle above.
++ * No streaming or DMA. All clocks must be unowned. A failed stop/restore
++ * keeps dirty state and its PLL; caller must keep Titan and votes alive.
++ */
++extern bool hakios_raphael_camera_capture_ready(void);
++static const uint16_t raphael_front_capture_pll_regs[] = {
++	4, 8, 0x40, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x0c, 0x10, 0x14
++};
++static const uint32_t raphael_front_capture_pll_values[] = {
++	0x3e, 0x44, 0x8000, 0x20485699, 0x2267, 0x24, 0, 0, 0x20, 0x3100, 0x805, 0xd0
++};
++static const struct { uint16_t cmd, cfg; } raphael_front_capture_roots[] = {
++	{ 0x7058, 0x20e }, /* slow AHB 600/7.5=80 */
++	{ 0xc170, 0x302 }, /* CAMNOC 400/1.5 */
++	{ 0xa064, 0x301 }, /* CPHY RX 400 */
++	{ 0x6028, 0x203 }, /* PHY1 timer 600/2 */
++	{ 0xc020, 0x301 }, /* CSID-lite0 400 */
++	{ 0xc004, 0x301 }, /* IFE-lite0 400 */
++};
++static const uint16_t raphael_front_capture_branches[] = {
++	/* live CPAS/PHY1/lite0 DT clocks; CORE_AHB c1c8 is not a consumer
++	 * dependency of this path and must not be programmed speculatively. */
++	0xc168, 0xc18c, 0x6040, 0x6044, 0xc038, 0xc040, 0xc01c
++};
++#define RAPHAEL_FRONT_CAPTURE_BRANCHES 7
++struct raphael_front_capture_clocks {
++	vm_offset_t cc;
++	uint32_t pll[12], mode, opmode, cfg[6], branch[RAPHAEL_FRONT_CAPTURE_BRANCHES];
++	bool pll_dirty, cfg_dirty[6], branch_dirty[RAPHAEL_FRONT_CAPTURE_BRANCHES], ready;
++};
++
++static void
++raphael_front_capture_barrier(void)
++{
++#if defined(__aarch64__)
++	__asm__ volatile ("dsb sy" ::: "memory");
++#else
++	__sync_synchronize(); /* host fault-injection harness */
++#endif
++}
++
++static bool
++raphael_front_capture_branch(struct raphael_front_capture_clocks *c, unsigned i, uint32_t value)
++{
++	vm_offset_t reg = c->cc + raphael_front_capture_branches[i];
++	wr(reg, (rd(reg) & ~1u) | (value & 1));
++	/* clk_branch_toggle barriers before the delay/poll. Do not reject
++	 * an unpropagated write by reading immediately before that delay. */
++	raphael_front_capture_barrier();
++	if (!raphael_clock_wait(reg, 1, value & 1)) return false;
++	return raphael_clock_wait(reg, 0x80000000u, value & 1 ? 0 : 0x80000000u);
++}
++
++static bool
++raphael_front_capture_cfg(struct raphael_front_capture_clocks *c, unsigned i, uint32_t value)
++{
++	vm_offset_t cmd = c->cc + raphael_front_capture_roots[i].cmd;
++	if (!raphael_clock_wait(cmd, 1, 0) ||
++	    !raphael_clock_bits(cmd + 4, 0x371f, value)) return false;
++	wr(cmd, rd(cmd) | 1);
++	return raphael_clock_wait(cmd, 1, 0);
++}
++
++static bool
++raphael_front_capture_clocks_begin(struct raphael_front_capture_clocks *c)
++{
++	if (!c || c->ready || c->pll_dirty || !hakios_raphael_camera_capture_ready()) return false;
++	for (unsigned i = 0; i < 6; i++) if (c->cfg_dirty[i]) return false;
++	for (unsigned i = 0; i < RAPHAEL_FRONT_CAPTURE_BRANCHES; i++) if (c->branch_dirty[i]) return false;
++	c->cc = raphael_camera_map(0x0ad00000, 0x10000);
++	if (!c->cc) return false;
++	if ((rd(c->cc + 0xc1bc) & 0x80000003u) != 0x80000000u) {
++		say("raphael-camera: capture Titan prerequisite raw=%#x\n", rd(c->cc + 0xc1bc));
++		return false;
++	}
++	c->mode = rd(c->cc); c->opmode = rd(c->cc + 0x38);
++	/* Reject output, FSM control, update/ACK, active/locked or running PLL. */
++	/* USER_CTL output selection may retain reset defaults while global
++	 * output and OPMODE are off; upstream trion_pll_is_enabled() tests
++	 * MODE/OPMODE, not USER_CTL. Preserve that inactive configuration. */
++	if ((c->mode & 0xe0500001u) || c->opmode) {
++		say("raphael-camera: capture PLL0 busy mode=%#x opmode=%#x\n", c->mode, c->opmode);
++		return false;
++	}
++	for (unsigned i = 0; i < 12; i++) c->pll[i] = rd(c->cc + raphael_front_capture_pll_regs[i]);
++	for (unsigned i = 0; i < 6; i++) {
++		vm_offset_t cmd = c->cc + raphael_front_capture_roots[i].cmd;
++		if (rd(cmd) & 3) {
++			say("raphael-camera: capture root %#x busy cmd=%#x\n",
++			    raphael_front_capture_roots[i].cmd, rd(cmd));
++			return false;
++		}
++		c->cfg[i] = rd(cmd + 4);
++	}
++	for (unsigned i = 0; i < RAPHAEL_FRONT_CAPTURE_BRANCHES; i++) {
++		c->branch[i] = rd(c->cc + raphael_front_capture_branches[i]);
++		if (c->branch[i] & 1) {
++			say("raphael-camera: capture branch %#x busy value=%#x\n",
++			    raphael_front_capture_branches[i], c->branch[i]);
++			return false;
++		}
++	}
++	c->pll_dirty = true;
++	for (unsigned i = 0; i < 12; i++) {
++		vm_offset_t reg = c->cc + raphael_front_capture_pll_regs[i];
++		wr(reg, raphael_front_capture_pll_values[i]);
++		if (rd(reg) != raphael_front_capture_pll_values[i]) {
++			say("raphael-camera: PLL0 offset=%#x got=%#x expected=%#x\n",
++			    raphael_front_capture_pll_regs[i], rd(reg), raphael_front_capture_pll_values[i]);
++			return false;
++		}
++	}
++	/* TRION v2 configure: bypass HW update, standby, release reset. */
++	if (!raphael_clock_bits(c->cc, 0x800001u, 0x800000u)) return false;
++	wr(c->cc + 0x38, 0);
++	if (rd(c->cc + 0x38) || !raphael_clock_bits(c->cc, 4, 4)) return false;
++	wr(c->cc + 0x38, 1);
++	if (rd(c->cc + 0x38) != 1 ||
++	    !raphael_clock_wait(c->cc, 0x80000000u, 0x80000000u) ||
++	    !raphael_clock_wait(c->cc + 0x30, 0x04000000u, 0x04000000u)) return false;
++	if (!raphael_clock_bits(c->cc + 0x0c, 7, 7) ||
++	    !raphael_clock_bits(c->cc, 1, 1)) return false;
++	for (unsigned i = 0; i < 6; i++) {
++		c->cfg_dirty[i] = true;
++		if (!raphael_front_capture_cfg(c, i, raphael_front_capture_roots[i].cfg)) return false;
++	}
++	for (unsigned i = 0; i < RAPHAEL_FRONT_CAPTURE_BRANCHES; i++) {
++		c->branch_dirty[i] = true;
++		if (!raphael_front_capture_branch(c, i, 1)) {
++			say("raphael-camera: capture branch %#x failed cfg=%#x slowcmd=%#x slowcfg=%#x PLL=%#x/%#x GDSC=%#x gdscclk=%#x\n",
++			    raphael_front_capture_branches[i], rd(c->cc + raphael_front_capture_branches[i]),
++			    rd(c->cc + 0x7058), rd(c->cc + 0x705c), rd(c->cc),
++			    rd(c->cc + 0x0c), rd(c->cc + 0xc1bc), rd(c->cc + 0xc1e4));
++			return false;
++		}
++	}
++	c->ready = true;
++	say("raphael-camera: capture PLL0 locked/calibrated; PHY1/lite0 clocks enabled\n");
++	return true;
++}
++
++static bool
++raphael_front_capture_clocks_end(struct raphael_front_capture_clocks *c)
++{
++	if (!c) return false;
++	c->ready = false;
++	for (unsigned i = RAPHAEL_FRONT_CAPTURE_BRANCHES; i--;) if (c->branch_dirty[i]) {
++		if (!raphael_front_capture_branch(c, i, c->branch[i])) return false;
++		c->branch_dirty[i] = false;
++	}
++	for (unsigned i = 6; i--;) if (c->cfg_dirty[i]) {
++		if (!raphael_front_capture_cfg(c, i, c->cfg[i])) return false;
++		c->cfg_dirty[i] = false;
++	}
++	if (c->pll_dirty) {
++		if (!raphael_clock_bits(c->cc, 1, 0) ||
++		    !raphael_clock_bits(c->cc + 0x0c, 7, 0)) return false;
++		wr(c->cc + 0x38, 0);
++		if (rd(c->cc + 0x38) || !raphael_clock_wait(c->cc, 0x80000000u, 0)) return false;
++		/* Stop/reset before restoring configuration, then restore the saved
++		 * control bits. LOCK/ACTIVE/PCAL_DONE are hardware-owned state. */
++		if (!raphael_clock_bits(c->cc, 4, 0)) return false;
++		for (unsigned i = 0; i < 12; i++) {
++			vm_offset_t reg = c->cc + raphael_front_capture_pll_regs[i];
++			wr(reg, c->pll[i]);
++			if (rd(reg) != c->pll[i]) return false;
++		}
++		if (!raphael_clock_bits(c->cc, 0x800005u, c->mode)) return false;
++		c->pll_dirty = false;
++	}
++	return true;
++}
+diff --git a/bsd/dev/sweet_camera_front-frame.h b/bsd/dev/sweet_camera_front-frame.h
+new file mode 100644
+index 0000000..9554866
+--- /dev/null
++++ b/bsd/dev/sweet_camera_front-frame.h
+@@ -0,0 +1,182 @@
++/* Separate front geometry; original rear frame implementation unchanged. */
++static bool
++raphael_front_frame_capture(struct raphael_front_sensor *sensor, struct raphael_i2c_bus *bus, bool *retain)
++{
++	raphael_frame_content_rejected = false;
++	vm_offset_t gc = raphael_camera_map(0x00100000, 0x10000);
++	csid = raphael_camera_map(CSID_PHYS, 0x1000);
++	ife = raphael_camera_map(IFE_PHYS, 0x4000);
++	if (!gc || !csid || !ife || !hakios_raphael_camera_data_ready()) return false;
++	/* Reset-done masks alone (top31, bus0 bit0) are idle reset defaults.
++	 * Save/mask/restore these; all DMA/other IRQ ownership stays refused. */
++	if ((rd(csid + 0x600) & 1) || (rd(ife + IFE_IRQ_MASK0) & ~0x80000000u) || rd(ife + IFE_IRQ_MASK1) ||
++	    (rd(ife + 0x2044) & ~1u) || rd(ife + 0x2048) || rd(ife + 0x204c) ||
++	    rd(csid + 0x24) || rd(csid + 0x74) || (rd(ife + 0x2210) & 1)) {
++		say("raphael-front: frame preflight busy TPG=%#x IFE-mask=%#x/%#x BUS-mask=%#x/%#x/%#x CSID-mask=%#x/%#x WMheader=%#x\n",
++		    rd(csid + 0x600), rd(ife + IFE_IRQ_MASK0), rd(ife + IFE_IRQ_MASK1),
++		    rd(ife + 0x2044), rd(ife + 0x2048), rd(ife + 0x204c),
++		    rd(csid + 0x24), rd(csid + 0x74), rd(ife + 0x2210));
++		return false;
++	}
++	for (unsigned i = 0; i < 4; i++)
++		if ((rd(ife + 0x2208 + 0x100 * i) & 1) ||
++		    (rd(csid + 0x200 + 0x100 * i) & 0x80000000u) ||
++		    rd(csid + 0x34 + 0x10 * i)) {
++			say("raphael-front: frame preflight WM/RDI%u busy cfg=%#x/%#x mask=%#x\n",
++			    i, rd(ife + 0x2208 + 0x100*i), rd(csid + 0x200 + 0x100*i),
++			    rd(csid + 0x34 + 0x10*i));
++			return false;
++		}
++	enum { COUNT = sizeof(raphael_frame_registers) / sizeof(raphael_frame_registers[0]) };
++	struct raphael_frame_reg saved[COUNT];
++	for (unsigned i = 0; i < COUNT; i++) {
++		saved[i].vfe = raphael_frame_registers[i].vfe;
++		saved[i].offset = raphael_frame_registers[i].offset;
++		saved[i].saved = rd((saved[i].vfe ? ife : csid) + saved[i].offset);
++	}
++	uint32_t bridge_saved[2] = {rd(gc + 0xb030),rd(gc + 0xb034)};
++	bool bridge_dirty[2] = {false,false}, path_dirty = false, locked = false;
++	bool ok = true, stopped = true, paths_clean = true, mmu_clean = true, bridge_clean = true;
++	vm_offset_t tables = 0;
++	vm_size_t table_alloc = 0;
++	struct raphael_smmu mmu = {0};
++	struct cam_header *head = NULL;
++	/* Existing 2-slot contiguous capture format, reused for host tools. */
++	if (!frames_alloc(2592, 1940, RAW10_STRIDE(2592), 1)) return false;
++	head = (struct cam_header *)frames;
++	strlcpy(head->sensor, "S5K3T2", sizeof(head->sensor)); head->bayer = 1;
++	memset((void *)(frames + CAM_HEADER_BYTES), 0xa5, frames_bytes - CAM_HEADER_BYTES);
++	raphael_frame_cache(frames, frames_bytes, 0);
++	unsigned count = 2 + (unsigned)((frames_bytes + 0x1fffff) >> 21);
++	table_alloc = round_page(count * 4096);
++	uint64_t physical[RAPHAEL_MAX_TABLE_PAGES] = {0};
++	if (count > RAPHAEL_MAX_TABLE_PAGES ||
++	    kmem_alloc(kernel_map, &tables, table_alloc, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) ok = false;
++	if (ok) {
++		for (unsigned i = 0; i < count; i++) physical[i] = kvtophys(tables + 4096 * i);
++		ok = raphael_camera_pages((uint64_t *)tables, count * 4096, physical, count,
++		    kvtophys(frames), frames_bytes);
++	}
++	if (ok) {
++		raphael_frame_cache(tables, table_alloc, 1);
++		lck_mtx_lock(&hakios_smmu_lock); locked = true;
++		ok = raphael_smmu_begin(&mmu, physical[0]);
++	}
++	for (unsigned i = 0; i < 2 && ok; i++) {
++		vm_offset_t at = gc + 0xb030 + 4 * i;
++		/* Preserve an already enabled bridge; only undo our own enables. */
++		if (!(bridge_saved[i] & 1)) {
++			bridge_dirty[i] = true;
++			wr(at, rd(at) | 1); __sync_synchronize();
++		}
++		ok = raphael_clock_wait(at, 0x80000001u, 1);
++	}
++	if (ok) {
++		/* Mark before invoking existing helpers, including partial setup. */
++		path_dirty = true; csid_running = ife_running = true;
++		ok = blk_put(ife, "IFE reset-mask", IFE_IRQ_MASK0, 0, true) &&
++		    blk_put(ife, "IFE bus reset-mask", 0x2044, 0, true) &&
++		    csid_config(1, 4, 0x3210, 0, 2592, 1940, false) &&
++		    ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, head->frame_bytes, 0);
++	}
++	uint32_t done = 0, top = 0, completed = 0, crc_before = rd(csid + CSID_CSI2_RX_CRC);
++	if (ok) {
++		/* Clear stale completion before starting the real sensor. */
++		wr(ife + BUS_IRQ_CLEAR1, 1); wr(ife + BUS_IRQ_GLOBAL_CLEAR, 1);
++		__sync_synchronize();
++		ok = !(rd(ife + BUS_IRQ_STATUS1) & 1) && raphael_front_start(sensor, bus);
++	}
++	if (ok) {
++		for (unsigned i = 0; i < 1000; i++) {
++			spin_us(1000);
++			done = rd(ife + BUS_IRQ_STATUS1); top = rd(ife + IFE_IRQ_STATUS0);
++			if (done & 1) {
++				completed++;
++				wr(ife + BUS_IRQ_CLEAR1, 1); wr(ife + BUS_IRQ_GLOBAL_CLEAR, 1);
++				__sync_synchronize();
++				if (completed == raphael_frame_warmup) break;
++				/* Reuse upstream capture_sensor's warm-up policy:
++				 * initial frames can precede the programmed exposure.
++				 * Keep the same bounded slot and latch its address again. */
++				wr(ife + WM0_IMAGE_ADDR, (uint32_t)(FRAME_ADDRESSES + CAM_HEADER_BYTES));
++				wr(ife + IFE_REG_UPDATE, 2);
++				__sync_synchronize();
++			}
++			if ((rd(mmu.cb + 0x58) & 0xc00001feu) || rd(ife + IFE_VIOLATION_STATUS)) break;
++		}
++		ok = completed == raphael_frame_warmup && !(rd(mmu.cb + 0x58) & 0xc00001feu) &&
++		    !rd(ife + IFE_VIOLATION_STATUS) &&
++		    rd(csid + CSID_CSI2_RX_CRC) == crc_before &&
++		    rd(csid + CSID_RDI0_BYTES_PING) == 6285600 &&
++		    rd(csid + CSID_RDI0_BYTES_PONG) == 6285600;
++		uint16_t shutter=0, gain=0, length=0;
++		bool readback = raphael_front_read(bus, 0x202, &shutter) &&
++		    raphael_front_read(bus, 0x204, &gain) && raphael_front_read(bus, 0x340, &length);
++		say("raphael-front: capture frames=%u exposure-readback=%u shutter=%u gain=%#x frame-lines=%u\n",
++		    completed, readback, shutter, gain, length);
++	}
++	/* Stop the sensor, wait for its final rolling frame, then the masters. */
++	stopped = raphael_front_stop(sensor, bus);
++	if (path_dirty) {
++		spin_us(40000);
++		show_paths("Raphael DMA end");
++		paths_down();
++		paths_clean = stopped && !rd(ife + WM0_CFG) &&
++		    !(rd(csid + CSID_RDI0_CFG0) & 0x80000000u) &&
++		    wait_reg(csid, CSID_RDI0_STATUS, 1, 1, 100000);
++		if (paths_clean) for (unsigned i = COUNT; i--;) {
++			vm_offset_t base = saved[i].vfe ? ife : csid;
++			/* All saved enables were preflighted inactive. */
++			if (!blk_put(base, saved[i].vfe ? "IFE restore" : "CSID restore",
++			    saved[i].offset, saved[i].saved, true)) paths_clean = false;
++		}
++		wr(ife + IFE_REG_UPDATE, 2); __sync_synchronize();
++	}
++	if (locked) {
++		mmu_clean = paths_clean && stopped && raphael_smmu_end(&mmu);
++		if (mmu_clean) lck_mtx_unlock(&hakios_smmu_lock);
++	}
++	if (mmu_clean && paths_clean && stopped) {
++		for (unsigned i = 2; i--;) if (bridge_dirty[i]) {
++			vm_offset_t at = gc + 0xb030 + 4 * i;
++			wr(at, (rd(at) & ~1u) | (bridge_saved[i] & 1)); __sync_synchronize();
++			if (!raphael_clock_wait(at, 0x80000001u, 0x80000000u)) bridge_clean = false;
++		}
++	}
++	bool clean = stopped && paths_clean && mmu_clean && bridge_clean;
++	if (clean && tables) kmem_free(kernel_map, tables, table_alloc);
++	*retain |= !clean;
++	/* CPU reads only after the writer stopped. Preserve the existing export
++	 * format but publish frames=1 only if real completion and content agree. */
++	unsigned changed = 0, zero = 0, varied_rows = 0, written_rows = 0;
++	if (clean) {
++		raphael_frame_cache(frames, frames_bytes, 2);
++		const uint8_t *raw = (const uint8_t *)frames + CAM_HEADER_BYTES;
++		for (unsigned y = 0; y < 1940; y++) {
++			unsigned row_changes = 0, row_written = 0;
++			for (unsigned x = 0; x < 3240; x++) {
++				uint8_t v = raw[y * head->stride + x];
++				changed += v != 0xa5; zero += v == 0;
++				row_written += v != 0xa5;
++				row_changes += v != raw[y * head->stride];
++			}
++			varied_rows += row_changes > 100;
++			written_rows += row_written > 2592;
++		}
++	}
++	/* Texture is scene content, not proof of DMA integrity. The rejected v9
++	 * frame was mostly saturated 0xff, with every row overwritten. Require
++	 * completion, packet sizes, no bus faults and complete cleanup above;
++	 * retain stale/zero rejection and require every row to replace its sentinel.
++	 * Do not publish a rejected buffer, but distinguish it from a hardware fault. */
++	bool content = changed > 4190400 && zero < 6200000 && written_rows == 1940;
++	raphael_frame_content_rejected = ok && clean && !content;
++	ok = ok && clean && content;
++	head->frames = ok ? 1 : 0; head->last = 0;
++	raphael_frame_cache(frames, CAM_HEADER_BYTES, 1);
++	say("raphael-front: real RAW DMA %s WMdone=%#x top=%#x completed=%u changed=%u zeros=%u varied-rows=%u written-rows=%u content-retry=%u sensor-off=%u paths=%u SMMU=%u bridges=%u; export frames=%u\n",
++	    ok ? "CANDIDATE" : "FAILED", done, top, completed, changed, zero, varied_rows,
++	    written_rows, raphael_frame_content_rejected, stopped, paths_clean, mmu_clean, bridge_clean, head->frames);
++	return ok;
++}
+diff --git a/bsd/dev/sweet_camera_front-phy.h b/bsd/dev/sweet_camera_front-phy.h
+new file mode 100644
+index 0000000..9ad575c
+--- /dev/null
++++ b/bsd/dev/sweet_camera_front-phy.h
+@@ -0,0 +1,157 @@
++/* Raphael PHY1 v1.1, rear IMX586 mode1, four-lane D-PHY only.
++ * Register sequence follows pinned SM8150 cam_csiphy_1_1_hwreg.h/core.c.
++ * Caller owns the idle PHY and keeps capture clocks/domain on until end
++ * succeeds; sensor must be stopped before end. No IRQ handler is installed:
++ * mask IRQ delivery and let a future capture session poll status registers.
++ * cam7 currently exercises stopped-sensor configuration only.
++ */
++#define RAPHAEL_FRONT_PHY_REGS 77
++struct raphael_front_phy {
++	vm_offset_t base;
++	uint16_t offset[RAPHAEL_FRONT_PHY_REGS];
++	uint32_t saved[RAPHAEL_FRONT_PHY_REGS];
++	unsigned count;
++	bool dirty, ready;
++};
++
++static bool
++raphael_front_phy_write(struct raphael_front_phy *p, unsigned offset, uint32_t value)
++{
++	wr(p->base + offset, value);
++	uint32_t actual = rd(p->base + offset);
++	if (actual != value)
++		say("raphael-camera: PHY1 offset=%#x got=%#x expected=%#x\n", offset, actual, value);
++	return actual == value;
++}
++
++static bool
++raphael_front_phy_irq_drain(struct raphael_front_phy *p)
++{
++	uint32_t pending[11];
++	bool any = false;
++	for (unsigned i = 0; i < 11; i++) {
++		pending[i] = rd(p->base + 0x8b0 + 4 * i);
++		if (pending[i] & ~0xffu) return false;
++		any |= pending[i] != 0;
++	}
++	if (!any) return true;
++	/* Match mainline csiphy_isr(): keep sampled clear bits asserted
++	 * across the global command pulse, then clear strobes. Never enable IRQ delivery,
++	 * write a status register, or put W1C state in a restore snapshot. */
++	for (unsigned i = 0; i < 11; i++) {
++		wr(p->base + 0x858 + 4 * i, pending[i]);
++		__sync_synchronize();
++	}
++	wr(p->base + 0x828, 1); __sync_synchronize();
++	wr(p->base + 0x828, 0); __sync_synchronize();
++	for (unsigned i = 0; i < 11; i++) {
++		wr(p->base + 0x858 + 4 * i, 0);
++		__sync_synchronize();
++	}
++	for (unsigned attempt = 0; attempt < 100; attempt++) {
++		any = false;
++		for (unsigned i = 0; i < 11; i++) any |= rd(p->base + 0x8b0 + 4 * i) != 0;
++		if (!any) {
++			say("raphael-camera: PHY1 masked residual IRQ status cleared\n");
++			return true;
++		}
++		spin_us(10);
++	}
++	say("raphael-camera: PHY1 IRQ clear timed out\n");
++	return false;
++}
++
++static bool
++raphael_front_phy_begin(struct raphael_front_phy *p)
++{
++	if (!p || p->dirty || p->ready) return false;
++	p->base = raphael_camera_map(0x0ac66000, 0x1000);
++	if (!p->base) return false;
++	/* Do not commandeer enabled lanes, reset or IRQ delivery. Masked
++	 * residual status on an idle PHY is acknowledged below. */
++	if (rd(p->base + 0x814) || rd(p->base + 0x818) ||
++	    rd(p->base + 0x81c) || rd(p->base + 0x800)) {
++		say("raphael-camera: PHY1 busy common=%#x/%#x/%#x reset=%#x\n",
++		    rd(p->base + 0x814), rd(p->base + 0x818),
++		    rd(p->base + 0x81c), rd(p->base + 0x800));
++		return false;
++	}
++	for (unsigned i = 0; i < 11; i++)
++		if ((rd(p->base + 0x8b0 + 4 * i) & ~0xffu) ||
++		    rd(p->base + 0x82c + 4 * i)) {
++			say("raphael-camera: PHY1 IRQ%u busy status=%#x mask=%#x\n",
++			    i, rd(p->base + 0x8b0 + 4 * i), rd(p->base + 0x82c + 4 * i));
++			return false;
++		}
++	static const uint16_t lanes[] = { 0, 0x700, 0x200, 0x400, 0x600 };
++	static const uint16_t regs[] = { 4, 0x2c, 0x34, 0x1c, 0x14, 0x28, 0x3c,
++	    0, 8, 0x0c, 0x10, 0x38, 0x60, 0x64 };
++	static const uint8_t values[] = { 0x0c, 1, 0x0f, 0x0a, 0x60, 4, 0xb8,
++	    0x90, 19, 0xa5, 0x52, 0xfe, 0, 0x7f };
++	p->count = 0;
++	for (unsigned lane = 0; lane < 5; lane++) {
++		for (unsigned j = 0; j < 14; j++) {
++			if (lane != 1 && (regs[j] == 0x28 || regs[j] == 0x0c)) continue;
++			p->offset[p->count++] = lanes[lane] + regs[j];
++		}
++	}
++	for (unsigned i = 0; i < 11; i++) p->offset[p->count++] = 0x82c + 4 * i;
++	p->offset[p->count++] = 0x814;
++	p->offset[p->count++] = 0x818;
++	p->offset[p->count++] = 0x81c;
++	p->offset[p->count++] = 0x800;
++	if (p->count != RAPHAEL_FRONT_PHY_REGS) return false;
++	for (unsigned i = 0; i < p->count; i++)
++		p->saved[i] = rd(p->base + p->offset[i]);
++	/* Mark before any mutation, including a write with failed readback. */
++	p->dirty = true;
++	for (unsigned i = 0; i < 11; i++)
++		if (!raphael_front_phy_write(p, 0x82c + 4 * i, 0)) return false;
++	if (!raphael_front_phy_write(p, 0x814, 0xd5) ||
++	    !raphael_front_phy_write(p, 0x818, 1) ||
++	    !raphael_front_phy_write(p, 0x81c, 2) ||
++	    !raphael_front_phy_write(p, 0x800, 1)) return false;
++	spin_us(1000);
++	if (!raphael_front_phy_write(p, 0x800, 0)) return false;
++	for (unsigned lane = 0; lane < 5; lane++) {
++		for (unsigned j = 0; j < 14; j++) {
++			if (lane != 1 && (regs[j] == 0x28 || regs[j] == 0x0c)) continue;
++			uint32_t value = values[j];
++			if (lane == 1 && regs[j] == 0) value = 0x80;
++			if (lane == 1 && regs[j] == 0x38) value = 0x1f;
++			if (!raphael_front_phy_write(p, lanes[lane] + regs[j], value)) return false;
++		}
++	}
++	/* Status is sampled only after COMMON_PWRDN_B=1 and lane setup.
++	 * Requiring it to clear while the analog common block is powered down
++	 * is not a valid ownership/quiescence check. IRQ masks stay zero. */
++	if (!raphael_front_phy_irq_drain(p)) return false;
++	p->ready = true;
++	return true;
++}
++
++static bool
++raphael_front_phy_end(struct raphael_front_phy *p)
++{
++	if (!p) return false;
++	if (!p->dirty) return true;
++	p->ready = false;
++	/* Stop lane reception before touching saved configuration. If any stop
++	 * write fails, retain dirty and require the caller to keep clocks on. */
++	if (!raphael_front_phy_write(p, 0x814, 0)) return false;
++	spin_us(5000);
++	if (!raphael_front_phy_write(p, 0x818, 0) ||
++	    !raphael_front_phy_write(p, 0x81c, 0) ||
++	    !raphael_front_phy_write(p, 0x800, 1)) return false;
++	spin_us(1000);
++	if (!raphael_front_phy_write(p, 0x800, 0)) return false;
++	/* Common power is now down; status need not be meaningful. Quiescence
++	 * is established by masked IRQs and verified lane/reset/common controls,
++	 * matching the upstream shutdown reset sequence, not raw IRQ=0. */
++	/* Restore only readable configuration, never W1C/IRQ status or command.
++	 * Common controls were required to be zero at begin. */
++	for (unsigned i = 0; i < p->count; i++)
++		if (!raphael_front_phy_write(p, p->offset[i], p->saved[i])) return false;
++	p->dirty = false;
++	return true;
++}
+diff --git a/bsd/dev/sweet_camera_front-sensor.h b/bsd/dev/sweet_camera_front-sensor.h
+new file mode 100644
+index 0000000..6ce3bf7
+--- /dev/null
++++ b/bsd/dev/sweet_camera_front-sensor.h
+@@ -0,0 +1,88 @@
++/* S5K3T2 uses 16-bit register data, including Samsung's indirect 0x6f12
++ * port. Keep each OEM word write intact, with the original bank sequence. */
++#include "sweet_camera_front-table.h"
++struct raphael_front_sensor { bool prepared, dirty; };
++
++static bool
++raphael_front_write(struct raphael_i2c_bus *bus, uint16_t address, uint16_t value)
++{
++    const uint8_t out[] = {address >> 8, address & 255, value >> 8, value & 255};
++    enum raphael_i2c_result r = raphael_i2c_transfer(bus, 0x56, out, sizeof(out), NULL, 0);
++    if (r) say("raphael-front: word write %#x=%#x failed result=%u\n", address, value, r);
++    return r == RAPHAEL_I2C_OK;
++}
++
++static bool
++raphael_front_read(struct raphael_i2c_bus *bus, uint16_t address, uint16_t *value)
++{
++    const uint8_t out[] = {address >> 8, address & 255};
++    uint8_t in[2] = {0};
++    if (raphael_i2c_transfer(bus, 0x56, out, 2, in, 2) != RAPHAEL_I2C_OK) return false;
++    *value = (uint16_t)in[0] << 8 | in[1];
++    return true;
++}
++
++static bool
++raphael_front_apply(struct raphael_i2c_bus *bus, const struct raphael_front_entry *table, unsigned n)
++{
++    for (unsigned i = 0; i < n; i++) {
++        if (!raphael_front_write(bus, table[i].address, table[i].value)) return false;
++        if (table[i].delay_us) spin_us(table[i].delay_us);
++    }
++    return true;
++}
++#define RAPHAEL_FRONT_APPLY(bus, stage) \
++    raphael_front_apply((bus), raphael_front_##stage, sizeof(raphael_front_##stage)/sizeof(raphael_front_##stage[0]))
++
++static bool
++raphael_front_stop(struct raphael_front_sensor *sensor, struct raphael_i2c_bus *bus)
++{
++    if (!sensor->dirty) { sensor->prepared = false; return true; }
++    uint16_t back = 0xffff;
++    if (!RAPHAEL_FRONT_APPLY(bus, off) || !raphael_front_read(bus, 0x100, &back) || back) return false;
++    sensor->dirty = false; sensor->prepared = false;
++    return true;
++}
++
++static bool
++raphael_front_prepare(struct raphael_front_sensor *sensor, struct raphael_i2c_bus *bus)
++{
++    uint16_t id = 0;
++    if (sensor->prepared || sensor->dirty || !raphael_front_read(bus, 0, &id) || id != 0x3142) return false;
++    sensor->dirty = true; /* Any partially received write still needs stream-off. */
++    if (!raphael_front_stop(sensor, bus)) return false;
++    sensor->dirty = true;
++    if (!RAPHAEL_FRONT_APPLY(bus, init) || !RAPHAEL_FRONT_APPLY(bus, mode)) return false;
++    const struct {uint16_t address, value;} checks[] = {
++        {0x34c,2592}, {0x34e,1940}, {0x342,10880}, {0x340,2064}, {0x114,0x300}, {0x100,0}
++    };
++    for (unsigned i = 0; i < sizeof(checks)/sizeof(checks[0]); i++) {
++        uint16_t value = 0;
++        if (!raphael_front_read(bus, checks[i].address, &value) || value != checks[i].value) {
++            say("raphael-front: register verify %#x got=%#x expected=%#x\n", checks[i].address, value, checks[i].value);
++            return false;
++        }
++    }
++    sensor->dirty = false; sensor->prepared = true;
++    say("raphael-front: S5K3T2 OEM mode1 verified 2592x1940 DPHY4; stream off\n");
++    return true;
++}
++
++static bool
++raphael_front_start(struct raphael_front_sensor *sensor, struct raphael_i2c_bus *bus)
++{
++    if (!sensor->prepared || sensor->dirty) return false;
++    sensor->dirty = true;
++    uint16_t back = 0;
++    return RAPHAEL_FRONT_APPLY(bus, on) && raphael_front_read(bus, 0x100, &back) && back == 0x100;
++}
++
++static bool
++raphael_front_configuration_probe(struct raphael_i2c_bus *bus, __unused void *context)
++{
++    struct raphael_front_sensor sensor = {0};
++    bool ok = raphael_front_prepare(&sensor, bus);
++    bool stopped = raphael_front_stop(&sensor, bus);
++    say("raphael-front: sensor configuration=%u stopped=%u; not a preview test\n", ok, stopped);
++    return ok && stopped;
++}
+diff --git a/bsd/dev/sweet_camera_front-shot.h b/bsd/dev/sweet_camera_front-shot.h
+new file mode 100644
+index 0000000..6396233
+--- /dev/null
++++ b/bsd/dev/sweet_camera_front-shot.h
+@@ -0,0 +1,39 @@
++struct raphael_front_shot { struct raphael_front_sensor sensor; bool retain; uint32_t lines, gain, length; };
++
++static bool
++raphael_front_controls(struct raphael_i2c_bus *bus, uint32_t lines, uint32_t gain, uint32_t length)
++{
++    if (length < 2064 || length > 4128 || lines < 4 || lines > length - 16 || gain < 256 || gain > 4096) return false;
++    const struct {uint16_t address, value;} controls[] = {
++        {0x340,length}, {0x202,lines}, {0x204,gain / 8}
++    };
++    bool ok = RAPHAEL_FRONT_APPLY(bus, holdon);
++    for (unsigned i = 0; i < 3 && ok; i++) ok = raphael_front_write(bus, controls[i].address, controls[i].value);
++    bool released = RAPHAEL_FRONT_APPLY(bus, holdoff);
++    if (!ok || !released) return false;
++    for (unsigned i = 0; i < 3; i++) {
++        uint16_t back = 0;
++        if (!raphael_front_read(bus, controls[i].address, &back) || back != controls[i].value) return false;
++    }
++    return true;
++}
++
++static bool
++raphael_front_shot_run(struct raphael_i2c_bus *bus, void *context)
++{
++    struct raphael_front_shot *shot = context;
++    struct raphael_front_capture_clocks clocks = {0};
++    struct raphael_front_phy phy = {0};
++    bool ok = raphael_front_prepare(&shot->sensor, bus);
++    if (ok) ok = raphael_front_controls(bus, shot->lines ? shot->lines : 2000,
++        shot->gain ? shot->gain : 512, shot->length ? shot->length : 2064);
++    if (ok) ok = raphael_front_capture_clocks_begin(&clocks);
++    if (ok) ok = raphael_front_phy_begin(&phy);
++    if (ok) ok = raphael_front_frame_capture(&shot->sensor, bus, &shot->retain);
++    bool stopped = raphael_front_stop(&shot->sensor, bus);
++    bool clean = !shot->retain && stopped && raphael_front_phy_end(&phy);
++    clean = clean && raphael_front_capture_clocks_end(&clocks);
++    shot->retain |= !clean;
++    say("raphael-front: bounded shot=%u sensor-off=%u receiver-clean=%u; not Camera.app preview\n", ok, stopped, clean);
++    return ok && clean;
++}
+diff --git a/bsd/dev/sweet_camera_front-table.h b/bsd/dev/sweet_camera_front-table.h
+new file mode 100644
+index 0000000..9860b69
+--- /dev/null
++++ b/bsd/dev/sweet_camera_front-table.h
+@@ -0,0 +1,361 @@
++/* Generated from pinned Raphael OEM S5K3T2 module; not IMX byte writes. */
++struct raphael_front_entry { uint16_t address, value; uint32_t delay_us; };
++static const struct raphael_front_entry raphael_front_init[] = {
++    {0x6028, 0x4000, 0},
++    {0x0000, 0x0005, 0},
++    {0x0000, 0x3142, 0},
++    {0x6010, 0x0001, 3},
++    {0x6214, 0xff7d, 0},
++    {0x6218, 0x0000, 0},
++    {0x0a02, 0x003f, 0},
++    {0x6028, 0x2000, 0},
++    {0x602a, 0x3aec, 0},
++    {0x6f12, 0x0000, 0},
++    {0x6f12, 0x0000, 0},
++    {0x6f12, 0x0549, 0},
++    {0x6f12, 0x0448, 0},
++    {0x6f12, 0x054a, 0},
++    {0x6f12, 0xc1f8, 0},
++    {0x6f12, 0x2c05, 0},
++    {0x6f12, 0x101a, 0},
++    {0x6f12, 0xa1f8, 0},
++    {0x6f12, 0x3005, 0},
++    {0x6f12, 0x00f0, 0},
++    {0x6f12, 0x7bb8, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x3ca0, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x2670, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x9c00, 0},
++    {0x6f12, 0x70b5, 0},
++    {0x6f12, 0x0646, 0},
++    {0x6f12, 0x4348, 0},
++    {0x6f12, 0x0022, 0},
++    {0x6f12, 0x0168, 0},
++    {0x6f12, 0x0c0c, 0},
++    {0x6f12, 0x8db2, 0},
++    {0x6f12, 0x2946, 0},
++    {0x6f12, 0x2046, 0},
++    {0x6f12, 0x00f0, 0},
++    {0x6f12, 0x9bf8, 0},
++    {0x6f12, 0x3046, 0},
++    {0x6f12, 0x00f0, 0},
++    {0x6f12, 0x9df8, 0},
++    {0x6f12, 0x3d48, 0},
++    {0x6f12, 0x3e4a, 0},
++    {0x6f12, 0x0830, 0},
++    {0x6f12, 0x0188, 0},
++    {0x6f12, 0x1180, 0},
++    {0x6f12, 0x911c, 0},
++    {0x6f12, 0x4088, 0},
++    {0x6f12, 0x0880, 0},
++    {0x6f12, 0x2946, 0},
++    {0x6f12, 0x2046, 0},
++    {0x6f12, 0xbde8, 0},
++    {0x6f12, 0x7040, 0},
++    {0x6f12, 0x0122, 0},
++    {0x6f12, 0x00f0, 0},
++    {0x6f12, 0x89b8, 0},
++    {0x6f12, 0x70b5, 0},
++    {0x6f12, 0x0646, 0},
++    {0x6f12, 0x3548, 0},
++    {0x6f12, 0x0022, 0},
++    {0x6f12, 0x4068, 0},
++    {0x6f12, 0x84b2, 0},
++    {0x6f12, 0x050c, 0},
++    {0x6f12, 0x2146, 0},
++    {0x6f12, 0x2846, 0},
++    {0x6f12, 0x00f0, 0},
++    {0x6f12, 0x7ef8, 0},
++    {0x6f12, 0x3046, 0},
++    {0x6f12, 0x00f0, 0},
++    {0x6f12, 0x85f8, 0},
++    {0x6f12, 0x3149, 0},
++    {0x6f12, 0x314b, 0},
++    {0x6f12, 0x0120, 0},
++    {0x6f12, 0x0988, 0},
++    {0x6f12, 0x40ea, 0},
++    {0x6f12, 0x0110, 0},
++    {0x6f12, 0x5881, 0},
++    {0x6f12, 0x2f48, 0},
++    {0x6f12, 0x0078, 0},
++    {0x6f12, 0x68b1, 0},
++    {0x6f12, 0x0022, 0},
++    {0x6f12, 0x2e48, 0},
++    {0x6f12, 0x2f49, 0},
++    {0x6f12, 0x80f8, 0},
++    {0x6f12, 0xc428, 0},
++    {0x6f12, 0x0a80, 0},
++    {0x6f12, 0x2e49, 0},
++    {0x6f12, 0x0e78, 0},
++    {0x6f12, 0x36b1, 0},
++    {0x6f12, 0x90f8, 0},
++    {0x6f12, 0xe803, 0},
++    {0x6f12, 0x18b1, 0},
++    {0x6f12, 0x0120, 0},
++    {0x6f12, 0x02e0, 0},
++    {0x6f12, 0x0122, 0},
++    {0x6f12, 0xf0e7, 0},
++    {0x6f12, 0x0020, 0},
++    {0x6f12, 0x4978, 0},
++    {0x6f12, 0x01b1, 0},
++    {0x6f12, 0x42b1, 0},
++    {0x6f12, 0x0021, 0},
++    {0x6f12, 0x40ea, 0},
++    {0x6f12, 0x0110, 0},
++    {0x6f12, 0x5880, 0},
++    {0x6f12, 0x00f0, 0},
++    {0x6f12, 0x66f8, 0},
++    {0x6f12, 0x0128, 0},
++    {0x6f12, 0x02d0, 0},
++    {0x6f12, 0x1be0, 0},
++    {0x6f12, 0x0121, 0},
++    {0x6f12, 0xf5e7, 0},
++    {0x6f12, 0x2248, 0},
++    {0x6f12, 0x234a, 0},
++    {0x6f12, 0x234e, 0},
++    {0x6f12, 0xb0f8, 0},
++    {0x6f12, 0x7211, 0},
++    {0x6f12, 0x92f8, 0},
++    {0x6f12, 0x9420, 0},
++    {0x6f12, 0x90f8, 0},
++    {0x6f12, 0x7401, 0},
++    {0x6f12, 0xd140, 0},
++    {0x6f12, 0xd040, 0},
++    {0x6f12, 0x4318, 0},
++    {0x6f12, 0x96f8, 0},
++    {0x6f12, 0x7f63, 0},
++    {0x6f12, 0x581e, 0},
++    {0x6f12, 0x022e, 0},
++    {0x6f12, 0x03d9, 0},
++    {0x6f12, 0x0220, 0},
++    {0x6f12, 0x9040, 0},
++    {0x6f12, 0x181a, 0},
++    {0x6f12, 0x401c, 0},
++    {0x6f12, 0x164a, 0},
++    {0x6f12, 0x703a, 0},
++    {0x6f12, 0x1180, 0},
++    {0x6f12, 0x911c, 0},
++    {0x6f12, 0x0880, 0},
++    {0x6f12, 0x2146, 0},
++    {0x6f12, 0x2846, 0},
++    {0x6f12, 0xbde8, 0},
++    {0x6f12, 0x7040, 0},
++    {0x6f12, 0x0122, 0},
++    {0x6f12, 0x00f0, 0},
++    {0x6f12, 0x31b8, 0},
++    {0x6f12, 0x10b5, 0},
++    {0x6f12, 0x0022, 0},
++    {0x6f12, 0xaff2, 0},
++    {0x6f12, 0xb501, 0},
++    {0x6f12, 0x1348, 0},
++    {0x6f12, 0x00f0, 0},
++    {0x6f12, 0x3ef8, 0},
++    {0x6f12, 0x064c, 0},
++    {0x6f12, 0x0022, 0},
++    {0x6f12, 0xaff2, 0},
++    {0x6f12, 0xff01, 0},
++    {0x6f12, 0x6060, 0},
++    {0x6f12, 0x1048, 0},
++    {0x6f12, 0x00f0, 0},
++    {0x6f12, 0x36f8, 0},
++    {0x6f12, 0x0f49, 0},
++    {0x6f12, 0x2060, 0},
++    {0x6f12, 0x7a20, 0},
++    {0x6f12, 0x0968, 0},
++    {0x6f12, 0x4883, 0},
++    {0x6f12, 0x10bd, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x3c90, 0},
++    {0x6f12, 0x4000, 0},
++    {0x6f12, 0x950c, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x16f0, 0},
++    {0x6f12, 0x4000, 0},
++    {0x6f12, 0xd000, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x19a0, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x30c0, 0},
++    {0x6f12, 0x4000, 0},
++    {0x6f12, 0x9800, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x1dd0, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x17c0, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x2210, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x2670, 0},
++    {0x6f12, 0x0000, 0},
++    {0x6f12, 0xf45f, 0},
++    {0x6f12, 0x0000, 0},
++    {0x6f12, 0xd957, 0},
++    {0x6f12, 0x2000, 0},
++    {0x6f12, 0x08c0, 0},
++    {0x6f12, 0x49f6, 0},
++    {0x6f12, 0x213c, 0},
++    {0x6f12, 0xc0f2, 0},
++    {0x6f12, 0x000c, 0},
++    {0x6f12, 0x6047, 0},
++    {0x6f12, 0x4df6, 0},
++    {0x6f12, 0x571c, 0},
++    {0x6f12, 0xc0f2, 0},
++    {0x6f12, 0x000c, 0},
++    {0x6f12, 0x6047, 0},
++    {0x6f12, 0x4ff2, 0},
++    {0x6f12, 0x5f4c, 0},
++    {0x6f12, 0xc0f2, 0},
++    {0x6f12, 0x000c, 0},
++    {0x6f12, 0x6047, 0},
++    {0x6f12, 0x44f2, 0},
++    {0x6f12, 0x9b0c, 0},
++    {0x6f12, 0xc0f2, 0},
++    {0x6f12, 0x000c, 0},
++    {0x6f12, 0x6047, 0},
++    {0x6f12, 0x4bf2, 0},
++    {0x6f12, 0xed0c, 0},
++    {0x6f12, 0xc0f2, 0},
++    {0x6f12, 0x000c, 0},
++    {0x6f12, 0x6047, 0},
++    {0x6028, 0x2000, 0},
++    {0x602a, 0x1014, 0},
++    {0x6f12, 0x0100, 0},
++    {0x6f12, 0x7000, 0},
++    {0x602a, 0x108a, 0},
++    {0x6f12, 0x0006, 0},
++    {0x602a, 0x1092, 0},
++    {0x6f12, 0x0005, 0},
++    {0x602a, 0x1096, 0},
++    {0x6f12, 0x0002, 0},
++    {0x6f12, 0x001a, 0},
++    {0x602a, 0x109c, 0},
++    {0x6f12, 0x0014, 0},
++    {0x602a, 0x10a2, 0},
++    {0x6f12, 0x0022, 0},
++    {0x602a, 0x10ae, 0},
++    {0x6f12, 0x0007, 0},
++    {0x602a, 0x10c2, 0},
++    {0x6f12, 0x001e, 0},
++    {0x602a, 0x10f4, 0},
++    {0x6f12, 0x0003, 0},
++    {0x6f12, 0x0003, 0},
++    {0x602a, 0x110a, 0},
++    {0x6f12, 0x0000, 0},
++    {0x602a, 0x113e, 0},
++    {0x6f12, 0x0001, 0},
++    {0x6f12, 0x014e, 0},
++    {0x602a, 0x13ea, 0},
++    {0x6f12, 0x160f, 0},
++    {0x6f12, 0x0d00, 0},
++    {0x602a, 0x13fa, 0},
++    {0x6f12, 0x009d, 0},
++    {0x6f12, 0x0107, 0},
++    {0x602a, 0x14e2, 0},
++    {0x6f12, 0x04c2, 0},
++    {0x6f12, 0x02ae, 0},
++    {0x6f12, 0x0020, 0},
++    {0x6028, 0x4000, 0},
++    {0xf44a, 0x0010, 0},
++    {0xf46a, 0xb6a0, 0},
++    {0x6028, 0x2000, 0},
++    {0x602a, 0x0f5e, 0},
++    {0x6f12, 0x0200, 0},
++    {0x602a, 0x0f90, 0},
++    {0x6f12, 0x0000, 0},
++    {0x602a, 0x17c0, 0},
++    {0x6f12, 0x0010, 0},
++    {0x6f12, 0x0201, 0},
++    {0x602a, 0x1da2, 0},
++    {0x6f12, 0x0001, 0},
++    {0x6f12, 0x0203, 0},
++    {0x6f12, 0x0405, 0},
++    {0x6f12, 0x0607, 0},
++    {0x6f12, 0x0809, 0},
++    {0x6f12, 0x0a0b, 0},
++    {0x6f12, 0x0c0d, 0},
++    {0x6f12, 0x0e0f, 0},
++    {0x6028, 0x4000, 0},
++    {0x020c, 0x0001, 0},
++    {0x0bc6, 0x0000, 0},
++    {0x0d00, 0x0000, 0},
++    {0xb13c, 0x0800, 0},
++    {0xb134, 0x3980, 0},
++};
++static const struct raphael_front_entry raphael_front_mode[] = {
++    {0x6028, 0x4000, 0},
++    {0x0136, 0x1300, 0},
++    {0x013e, 0x00c8, 0},
++    {0x0304, 0x0003, 0},
++    {0x0306, 0x00b9, 0},
++    {0x6028, 0x2000, 0},
++    {0x602a, 0x0e0e, 0},
++    {0x6f12, 0x0104, 0},
++    {0x6f12, 0x0000, 0},
++    {0x6028, 0x4000, 0},
++    {0x030c, 0x0000, 0},
++    {0x0302, 0x0001, 0},
++    {0x0300, 0x0007, 0},
++    {0x030e, 0x0003, 0},
++    {0x0310, 0x00bb, 0},
++    {0x0312, 0x0002, 0},
++    {0x0308, 0x0008, 0},
++    {0x030a, 0x0001, 0},
++    {0x0344, 0x0008, 0},
++    {0x0346, 0x0008, 0},
++    {0x0348, 0x1447, 0},
++    {0x034a, 0x0f2f, 0},
++    {0x034c, 0x0a20, 0},
++    {0x034e, 0x0794, 0},
++    {0x0350, 0x0000, 0},
++    {0x0352, 0x0000, 0},
++    {0x0900, 0x0122, 0},
++    {0x0404, 0x1000, 0},
++    {0x0380, 0x0002, 0},
++    {0x0382, 0x0002, 0},
++    {0x0384, 0x0002, 0},
++    {0x0386, 0x0002, 0},
++    {0x0342, 0x2a80, 0},
++    {0x0340, 0x0810, 0},
++    {0x6028, 0x4000, 0},
++    {0x010c, 0x0000, 0},
++    {0x0114, 0x0300, 0},
++    {0x0116, 0x3000, 0},
++    {0x011a, 0x0001, 0},
++    {0x0118, 0x0002, 0},
++    {0x6028, 0x2000, 0},
++    {0x602a, 0x0e92, 0},
++    {0x6f12, 0xffff, 0},
++    {0x6028, 0x4000, 0},
++    {0x0b04, 0x0001, 0},
++    {0x0b06, 0x0101, 0},
++    {0x0fea, 0x04a0, 0},
++    {0x6028, 0x2000, 0},
++    {0x602a, 0x3c98, 0},
++    {0x6f12, 0x052c, 0},
++    {0x6f12, 0x0a3b, 0},
++    {0x602a, 0x1da0, 0},
++    {0x6f12, 0x0010, 0},
++    {0x602a, 0x10ac, 0},
++    {0x6f12, 0x0014, 0},
++    {0x602a, 0x1110, 0},
++    {0x6f12, 0x001d, 0},
++    {0x6f12, 0x004d, 0},
++    {0x602a, 0x13e8, 0},
++    {0x6f12, 0x080f, 0},
++    {0x602a, 0x13f8, 0},
++    {0x6f12, 0x38c8, 0},
++};
++static const struct raphael_front_entry raphael_front_on[] = {
++    {0x0100, 0x0100, 0},
++};
++static const struct raphael_front_entry raphael_front_off[] = {
++    {0x0100, 0x0000, 0},
++};
++static const struct raphael_front_entry raphael_front_holdon[] = {
++    {0x0104, 0x0100, 0},
++};
++static const struct raphael_front_entry raphael_front_holdoff[] = {
++    {0x0104, 0x0000, 0},
++};
