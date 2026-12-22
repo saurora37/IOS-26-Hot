@@ -1,0 +1,41 @@
+--- a/src/camera_device.c
++++ b/src/camera_device.c
+@@ -605,17 +605,28 @@
+ 		value = d;
+ 	} else if (key_is(key, "VideoOutputsColorInfo")) {
+ 		/*
+-		 * ReadWrite, and the capture graph READS it before it starts the session:
+-		 * -[BWMultiStreamCameraSourceNode _verifyColorSpacePropertiesForAllOutputs] does a
+-		 * getProperty:error: for it, and an error there fails the session's transition to running
+-		 * and tears the whole graph down again. What it holds matters only for an output whose
+-		 * colour space is not sRGB (_verifyColorSpacePropertiesForOutputID: returns at once when
+-		 * the output's colour space is 0), and sRGB is the only one this stream offers, so what
+-		 * the graph set is given back as it is.
++		 * The capture graph's -[BWMultiStreamCameraSourceNode _verifyColorSpacePropertiesForAllOutputs]
++		 * reads this before it starts the session and requires, for every enabled output, the pixel
++		 * buffer attachment dictionary that +[BWVideoFormat pixelBufferAttachmentsForColorSpaceProperties:]
++		 * returns for the output's color space properties. These 420f sRGB formats have color space
++		 * properties 1: Rec.709 primaries, Rec.601 YCbCr matrix and Rec.709 transfer. An empty
++		 * dictionary fails that verification with -12780 and tears the graph down.
+ 		 */
+-		pthread_mutex_lock(&s->lock);
+-		value = s->colour_info != NULL ? CFRetain(s->colour_info) : new_dict();
+-		pthread_mutex_unlock(&s->lock);
++		CFMutableDictionaryRef all = (CFMutableDictionaryRef)new_dict();
++		CFMutableDictionaryRef one = (CFMutableDictionaryRef)new_dict();
++
++		put(one, "CVImageBufferColorPrimaries", CFRetain(CFSTR("ITU_R_709_2")));
++		put(one, "CVImageBufferYCbCrMatrix", CFRetain(CFSTR("ITU_R_601_4")));
++		put(one, "CVImageBufferTransferFunction", CFRetain(CFSTR("ITU_R_709_2")));
++		for (int i = 0; i < OUTPUTS; i++) {
++			CFStringRef name = CFStringCreateWithCString(NULL, output_names[i], kCFStringEncodingUTF8);
++
++			CFDictionarySetValue(all, name, one);
++			CFRelease(name);
++		}
++		CFRelease(one);
++		value = all;
++
+ 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
+ 		value = CFRetain(s->supported);
+ 	} else if (key_is(key, "FocalLength")) {
