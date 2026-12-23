@@ -33,6 +33,8 @@
 #include "hot_qrtr.h"
 #include "redwood_gps.h"
 
+void rw_gps_state_on_transport_unbind(struct rw_gps_probe_state *st);
+
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 
