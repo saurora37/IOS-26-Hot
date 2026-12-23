@@ -93,6 +93,32 @@ PYEOF
 python3 fix_344.py
 rm -f fix_344.py
 grep -q 'connect skipped duplicate output' src/inject_media.c || { echo 'shim-344 guard missing'; exit 1; }
+# shim-345: fall back to source node videoCaptureOutput when dict is nil (selfie source pipeline)
+cat > fix_345.py <<'PYEOF'
+p = 'src/inject_media.c'
+s = open(p, 'r').read()
+anchor = 'hooked_next_video_output(id self, int device_type)'
+marker = '    if (value == nil) {\n        return nil;\n    }'
+if 'nextVideo fallback source videoCaptureOutput' not in s:
+    i = s.index(anchor)
+    j = s.index(marker, i)
+    block = '''    if (value == nil) {
+        id source = *(id *)((char *)self + 0x48);
+        if (source != NULL) {
+            id src_out = ((id (*)(id, SEL))objc_msgSend)(source, sel_registerName("videoCaptureOutput"));
+            if (src_out != nil) {
+                say("hakios: mediaserverd: probe nextVideo fallback source videoCaptureOutput=%p dev=%d\\n", src_out, device_type);
+                return src_out;
+            }
+        }
+        return nil;
+    }'''
+    s = s[:j] + block + s[j + len(marker):]
+    open(p, 'w').write(s)
+PYEOF
+python3 fix_345.py
+rm -f fix_345.py
+grep -q 'nextVideo fallback source videoCaptureOutput' src/inject_media.c || { echo 'shim-345 fallback missing'; exit 1; }
 echo "=== inject_media probe diagnostics ==="
 md5sum src/inject_media.c
 grep -n 'shim-317\|bgStatus' src/inject_media.c | head -20 || true
