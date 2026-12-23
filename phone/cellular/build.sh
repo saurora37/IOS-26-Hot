@@ -22,4 +22,12 @@ codesign -f -s - --entitlements cellulard-ents.plist out/qmicli
 strip -x out/cellulard
 codesign -f -s - -i com.apple.coretelephony --entitlements cellulard-ents.plist out/cellulard
 
-ls -la out/qmicli out/cellulard
+# 3. Userland GNSS daemon: QMI_LOC (MPSS via hot-qrtr.sock) -> CLSimulationManager
+"$CC" -O2 -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
+	-I. -I../wifi \
+	-framework Foundation -lobjc \
+	-o out/gnssd gnssd.c redwood_gps.c
+strip -x out/gnssd
+codesign -f -s - -i com.apple.locationd --entitlements gnssd-ents.plist out/gnssd
+
+ls -la out/qmicli out/cellulard out/gnssd
