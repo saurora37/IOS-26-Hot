@@ -1,10 +1,10 @@
 /*
- * libsbopen.dylib v14:
- *  - +150s (main queue): dump lock-screen UIWindow/UIView tree (frames,
- *    class, accessibility label/identifier), and if a UIControl whose
- *    class/label/identifier mentions camera/flash is found, send touchDown+up.
- *  - +160s: unlock swipe 451,2339 -> 532,698
- *  - +178s: report lock/running state
+ * libsbopen.dylib v16 (Camera-launch exploration):
+ *  - +150s: unlock swipe 451,2339 -> 532,698
+ *  - +156s: swipe down to open Control Center
+ *  - +159s: long-press CC camera tile 895,1417 (630ms) to show its menu
+ *  - +162s (main): dump SBControlCenterWindow full view tree (class/frame/label/id/ctl)
+ *  - +180s: report lock state
  */
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -39,17 +39,6 @@ sblog(const char *fmt, ...)
 }
 
 static id
-sb_msg0(id obj, const char *selname)
-{
-	if (obj == nil)
-		return nil;
-	SEL s = sel_registerName(selname);
-	if (![obj respondsToSelector:s])
-		return nil;
-	return ((id (*)(id, SEL))objc_msgSend)(obj, s);
-}
-
-static id
 sb_shared_from(const char *clsname, const char *n1, const char *n2)
 {
 	Class c = objc_getClass(clsname);
@@ -75,7 +64,7 @@ log_lock_state(const char *tag)
 	if (mgr != nil) {
 		SEL s2 = sel_registerName("isUILocked");
 		if ([mgr respondsToSelector:s2])
-			uilocked = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, s2) ? 1 : 0;
+			tuilocked = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, s2) ? 1 : 0;
 	}
 	sblog("LOCK %s mgr=%p isUILocked=%d", tag, mgr, uilocked);
 }
@@ -99,44 +88,37 @@ udp_send_cmd(const char *cmd)
 	return (int)n;
 }
 
-static UIControl *g_cam_ctl;
-static int g_ui_count;
+static int g_cc_count;
 
 static void
-walk_view(UIView *v, int depth)
+walk_cc(UIView *v, int depth, int is_cc)
 {
-	if (v == nil || depth > 16 || g_ui_count > 700)
+	if (v == nil || depth > 16 || g_cc_count > 1500)
 		return;
-	g_ui_count++;
+	BOOL ctl = [v isKindOfClass:[UIControl class]];
 	NSString *cn = NSStringFromClass([v class]);
 	NSString *label = v.accessibilityLabel ?: @"";
 	NSString *ident = v.accessibilityIdentifier ?: @"";
+	NSString *val = v.accessibilityValue ?: @"";
 	const char *cn_s = [cn UTF8String] ?: "?";
 	const char *lb_s = [label UTF8String] ?: "";
 	const char *id_s = [ident UTF8String] ?: "";
-	NSString *lbl_l = [label lowercaseString];
-	NSString *cls_l = [cn lowercaseString];
-	NSString *id_l = [ident lowercaseString];
-	BOOL ctl = [v isKindOfClass:[UIControl class]];
-	BOOL camish = [lbl_l containsString:@"camera"] || [lbl_l containsString:@"相机"] ||
-	    [id_l containsString:@"camera"] || [cls_l containsString:@"camera"] ||
-	    [cls_l containsString:@"flash"] || [cls_l containsString:@"grabber"] ||
-	    [cls_l containsString:@"shortcut"];
-	if (ctl || camish || depth <= 2) {
+	const char *val_s = [val UTF8String] ?: "";
+	BOOL camish = [lb_s length] || [id_s length] || ctl;
+	if (is_cc || camish) {
+		g_cc_count++;
 		CGRect f = [v convertRect:v.bounds toView:nil];
-		sblog("UI d=%d %s f=%.0f,%.0f %.0fx%.0f hid=%d a=%.2f en=%d ctl=%d lbl='%s' id='%s'",
+		sblog("CC d=%d %s f=%.1f,%.1f %.1fx%.1f hid=%d a=%.2f en=%d ctl=%d lbl='%s' id='%s' val='%s'",
 		    depth, cn_s, f.origin.x, f.origin.y, f.size.width, f.size.height,
 		    v.hidden ? 1 : 0, (double)v.alpha, v.userInteractionEnabled ? 1 : 0, ctl ? 1 : 0,
-		    lb_s, id_s);
-		if (ctl && camish && g_cam_ctl == nil)
-			g_cam_ctl = (UIControl *)v;
+		    lb_s, id_s, val_s);
 	}
 	for (UIView *sub in v.subviews)
-		walk_view(sub, depth + 1);
+		walk_cc(sub, depth + 1, is_cc);
 }
 
 static void
-dump_lock_ui(void)
+dump_cc_ui(void)
 {
 	@try {
 		@autoreleasepool {
@@ -144,18 +126,15 @@ dump_lock_ui(void)
 			NSArray *wins = app.windows;
 			sblog("UI windows=%lu", (unsigned long)[wins count]);
 			for (UIWindow *w in wins) {
+				NSString *wc = NSStringFromClass([w class]) ?: @"?";
+				BOOL is_cc = [wc containsString:@"ControlCenter"];
 				CGRect f = w.frame;
-				sblog("WIN %s f=%.0f,%.0f %.0fx%.0f level=%.1f hid=%d root=%s", [NSStringFromClass([w class]) UTF8String] ?: "?",
+				sblog("WIN %s f=%.0f,%.0f %.0fx%.0f level=%.1f hid=%d root=%s", [wc UTF8String],
 				    f.origin.x, f.origin.y, f.size.width, f.size.height, (double)w.windowLevel,
 				    w.hidden ? 1 : 0, [NSStringFromClass([w.rootViewController class]) UTF8String] ?: "nil");
-				walk_view(w, 0);
+				walk_cc(w, 0, is_cc ? 1 : 0);
 			}
-			sblog("UI found camera ctl=%p", g_cam_ctl);
-			if (g_cam_ctl != nil) {
-				[g_cam_ctl sendActionsForControlEvents:UIControlEventTouchDown];
-				[g_cam_ctl sendActionsForControlEvents:UIControlEventTouchUpInside];
-				sblog("UI sent touchDown+up to camera ctl");
-			}
+			sblog("UI cc_count=%d", g_cc_count);
 		}
 	} @catch (id e) {
 		sblog("UI dump EXC %s", [[e description] UTF8String]);
@@ -182,26 +161,39 @@ __attribute__((constructor)) static void
 sbopen_init(void)
 {
 	const char *prog = getprogname() ? getprogname() : "?";
-	sblog("ctor v14 pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
+	sblog("ctor v16 pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
 
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-		on_main("t150-uidump", ^{
-			log_lock_state("t150");
-			dump_lock_ui();
-		});
-	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_SEC)),
-	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
-			log_lock_state("before-swipe");
+			log_lock_state("t150");
 			udp_send_cmd("swipe 451 2339 532 698 300");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(178 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(156 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-		on_main("t178", ^{
-			log_lock_state("t178");
+		@autoreleasepool {
+			log_lock_state("t156-before-cc");
+			udp_send_cmd("swipe 820 105 876 648 300");
+		}
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(159 * NSEC_PER_SEC)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		@autoreleasepool {
+			sblog("CC longpress camera tile");
+			udp_send_cmd("swipe 895 1417 895 1417 630");
+		}
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(162 * NSEC_PER_SEC)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		on_main("t162-ccdump", ^{
+			dump_cc_ui();
+		});
+	});
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_SEC)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		on_main("t180", ^{
+			log_lock_state("t180");
 		});
 	});
 }
