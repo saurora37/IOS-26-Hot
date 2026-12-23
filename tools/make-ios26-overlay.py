@@ -476,7 +476,7 @@ def main():
     ap.add_argument('--userland-dir', help='optional extracted userland dir (Applications/, HAL/, bin/, lib/)')
     ap.add_argument('--dsc-stubs-dir', help='optional dir of de-PACd dyld_shared_cache_arm64e.* stub subcaches')
     ap.add_argument('--mtl2-clients',
-                    default='*\n-chronod\n-cameracaptured\n-WidgetRenderer_Default\n-PosterBoard',
+                    default='*\n-cameracaptured\n-PosterBoard',
                     help='/private/var/local/mtl2-clients content')
     ap.add_argument('--wallpaper', help='optional PNG image to stage as Lock Screen and Home Screen wallpaper')
     ap.add_argument('--wallpaper-size', default='1125x2499',

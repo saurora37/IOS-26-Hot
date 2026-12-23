@@ -2098,7 +2098,7 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
 - (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length descriptor:(MTLTextureDescriptor *)d deallocator:(void (^)(void *,NSUInteger))deallocator {
  const size_t page=(size_t)getpagesize();
  if(!d || !d.width || !d.height)return nil;
- if(bytes && !length && !((uintptr_t)bytes&(page-1)) && !deallocator && d.textureType==MTLTextureType2D && d.mipmapLevelCount<=1 && d.arrayLength<=1 && d.sampleCount<=1) {
+ if(bytes && !length && !((uintptr_t)bytes&(page-1)) && d.textureType==MTLTextureType2D && d.mipmapLevelCount<=1 && d.arrayLength<=1 && d.sampleCount<=1) {
   uint32_t bw=0,bh=0,bb=0;
   const uint64_t rowNeed=sweetBlock(d.pixelFormat,&bw,&bh,&bb)?((d.width+bw-1)/bw*bb):nmb_device_linear_bytes_per_row(gDevice,d.pixelFormat,d.width);
   const uint64_t rowsNeed=bw?((d.height+bh-1)/bh):d.height;
@@ -2112,7 +2112,7 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
   }
  }
  if(!bytes || !length || ((uintptr_t)bytes&(page-1)) || d.textureType!=MTLTextureType2D || d.mipmapLevelCount>1 || d.arrayLength>1 || d.sampleCount>1){
-  NBLOG(@"native-metal: newTextureWithBytesNoCopy refused (%p %lu %lux%lu type %lu levels %lu)",bytes,(unsigned long)length,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.textureType,(unsigned long)d.mipmapLevelCount);
+  NBLOG(@"native-metal: newTextureWithBytesNoCopy refused (%p %lu %lux%lu type %lu levels %lu fmt %lu dealloc %d)",bytes,(unsigned long)length,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.textureType,(unsigned long)d.mipmapLevelCount,(unsigned long)d.pixelFormat,deallocator!=nil);
   return nil;
  }
  uint32_t bw=0,bh=0,bb=0;
@@ -2134,7 +2134,9 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
  if(!row || row*d.height>length){NBLOG(@"native-metal: newTextureWithBytesNoCopy: %lux%lu fmt %lu does not fit %lu bytes",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)length);return nil;}
  id<MTLBuffer> buffer=[(id<MTLDevice>)self newBufferWithBytesNoCopy:bytes length:(length+page-1)&~(page-1) options:MTLResourceStorageModeShared deallocator:deallocator];
  if(!buffer)return nil;
- return (id<MTLTexture>)textureOnBuffer((NBBuffer *)buffer,d,0,row,false);
+ id<MTLTexture> wrapped=(id<MTLTexture>)textureOnBuffer((NBBuffer *)buffer,d,0,row,false);
+ if(!wrapped)NBLOG(@"native-metal: newTextureWithBytesNoCopy: %lux%lu fmt %lu buffer texture refused: %@",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,lastError());
+ return wrapped;
 }
 - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBacked:(BOOL)backed {
  (void)backed;

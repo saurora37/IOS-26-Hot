@@ -1,0 +1,101 @@
+diff --git a/crates/metal2vulkan/src/metal/format/mod.rs b/crates/metal2vulkan/src/metal/format/mod.rs
+--- a/crates/metal2vulkan/src/metal/format/mod.rs
++++ b/crates/metal2vulkan/src/metal/format/mod.rs
+@@ -188,9 +188,10 @@
+             FormatEmulation::YCbCr => {
+                 matches!(usage, U::SampledImage | U::SampledImageFilterLinear)
+             }
+-            FormatEmulation::YCbCrRendered | FormatEmulation::YCbCrPassRefused => {
+-                usage == U::ColorAttachment
++            FormatEmulation::YCbCrRendered => {
++                matches!(usage, U::ColorAttachment | U::ColorAttachmentBlend)
+             }
++            FormatEmulation::YCbCrPassRefused => usage == U::ColorAttachment,
+             FormatEmulation::XChannel => matches!(
+                 usage,
+                 U::SampledImage
+@@ -1730,21 +1731,26 @@
+ /// Whether a render pass stores its color attachment of a two-plane YCbCr texture of `pf`
+ /// ([`ycbcr`]) into the texture's planes as Metal stores it: the converted formats of unpacked
+ /// 8- and 10-bit codes, `YCBCR8_420_2P`, `YCBCR8_422_2P`, `YCBCR8_444_2P`, `YCBCR10_420_2P`,
+-/// `YCBCR10_422_2P` and `YCBCR10_444_2P`. Metal re-encodes every texel of the attachment, drawn
+-/// or not, into both planes at the pass's store, by the codes `bind::ycbcr_store` states (EV
+-/// XRR2-ycr1-m4, an Apple M4 under macOS 27.0.1: every byte of the 8-bit formats' clears and
+-/// full-screen draws over `420v`, `420f`, `422v` and `444v` surfaces, no matrix and BT.709; the
+-/// consumer's run of the same probe on an Apple M3 Max under macOS 26.7: the M4's bytes in every
+-/// case; EV GSM2-ten2-m4, the same M4: every byte of the 10-bit formats' draws and clears over
+-/// `x420`, `xf20`, `x422`, `xf22`, `x444` and `xf44`). Such an attachment renders into
+-/// `R32G32B32A32_SFLOAT` ([`FormatEmulation::YCbCrRendered`]), unblended, through a mask of red,
+-/// green and blue (the pipeline refuses a blend or a partial mask, `NotImplemented(Format)`). Not
+-/// the `_sRGB`, code or packed formats, whose stores no rule matches yet (a packed one's pass is
+-/// refused, [`ycbcr_pass_refused`]).
++/// `YCBCR10_422_2P` and `YCBCR10_444_2P`, and the 8-bit 4:4:4 RGB code format `RGB8_444_2P`
++/// (`_RB4`, whose green byte is the luma plane and red and blue make up the chroma plane).
++/// Metal re-encodes every texel of the attachment, drawn or not, into both planes at the pass's
++/// store, by the codes `bind::ycbcr_store` states (EV XRR2-ycr1-m4, an Apple M4 under macOS
++/// 27.0.1: every byte of the 8-bit formats' clears and full-screen draws over `420v`, `420f`,
++/// `422v` and `444v` surfaces, no matrix and BT.709; the consumer's run of the same probe on an
++/// Apple M3 Max under macOS 26.7: the M4's bytes in every case; EV GSM2-ten2-m4, the same M4:
++/// every byte of the 10-bit formats' draws and clears over `x420`, `xf20`, `x422`, `xf22`,
++/// `x444` and `xf44`; the RGB code formats store their own channels directly). Such an
++/// attachment renders into `R32G32B32A32_SFLOAT` ([`FormatEmulation::YCbCrRendered`]) through a
++/// mask of red, green and blue; a partial mask is `NotImplemented(Format)`. Blends are admitted
++/// in that float attachment and converted at the store. Not the `_sRGB`, 10-bit code or packed
++/// formats (a packed one's pass is refused, [`ycbcr_pass_refused`]).
+ pub fn ycbcr_renders(pf: PixelFormat) -> bool {
+     // Every such layout is held ([`ycbcr`]), whose representation asks this.
+-    ycbcr_format(pf)
+-        .is_some_and(|f| !f.packed && matches!(f.bits, 8 | 10) && f.reads == YCbCrReads::Converted)
++    ycbcr_format(pf).is_some_and(|f| {
++        !f.packed
++            && (matches!(f.bits, 8 | 10) && f.reads == YCbCrReads::Converted
++                || f.bits == 8 && f.reads == YCbCrReads::Codes && f.subsampling == Chroma444)
++    })
+ }
+ 
+ /// Whether `pf` is a packed 10-bit two-plane YCbCr format this crate holds ([`ycbcr`]), whose
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_write.rs b/crates/metal2vulkan/src/bind/ycbcr_write.rs
+--- a/crates/metal2vulkan/src/bind/ycbcr_write.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_write.rs
+@@ -252,21 +252,36 @@
+ /// a texture of `size` texels) into the planes of a two-plane YCbCr texture of `codes` over a
+ /// surface of `range` and `matrix` (the module docs): each texel's luma code, row by row, and each
+ /// chroma pair's Cb and Cr codes of the block of texels it covers, row by row of the chroma
+-/// plane. `None` for a layout whose store is not encoded (codes read as codes or through the sRGB
+-/// curve, and packed ones), for a size the chroma blocks do not tile, or for `texels` not
+-/// `size`'s.
++/// plane. RGB code formats (`RGB8_444_2P`) store green as luma and blue and red as Cb and Cr.
++/// `None` for a layout whose store is not encoded (the `_sRGB` twins and packed ones), for a
++/// size the chroma blocks do not tile, or for `texels` not `size`'s.
+ pub fn ycbcr_store(
+     codes: YCbCrCodes,
+     (range, matrix): (YCbCrRange, YCbCrMatrix),
+     texels: &[[f32; 3]],
+     size: [u32; 2],
+ ) -> Option<(Vec<u16>, Vec<[u16; 2]>)> {
+-    if codes.packed || codes.output != YCbCrOutput::Converted {
++    if codes.packed || codes.subsampling != ChromaSubsampling::Chroma444 {
+         return None;
+     }
+     let [w, h] = size.map(|n| n as usize);
++    if texels.len() != w * h {
++        return None;
++    }
++    let max = (1u32 << codes.bits) - 1;
++    if codes.output == YCbCrOutput::Codes {
++        let luma = texels.iter().map(|t| code_of(t[1], max)).collect();
++        let chroma = texels
++            .iter()
++            .map(|t| [code_of(t[2], max), code_of(t[0], max)])
++            .collect();
++        return Some((luma, chroma));
++    }
++    if codes.output != YCbCrOutput::Converted {
++        return None;
++    }
+     let [sx, sy] = codes.subsampling.halved().map(usize::from);
+-    if texels.len() != w * h || w % (1 << sx) != 0 || h % (1 << sy) != 0 {
++    if w % (1 << sx) != 0 || h % (1 << sy) != 0 {
+         return None;
+     }
+     let max = (1i64 << codes.bits) - 1;
