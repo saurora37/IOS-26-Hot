@@ -1,0 +1,92 @@
+name: hotfix-ci13
+on:
+  push:
+    branches: ['ci/0342-audio']
+    paths:
+      - '.github/workflows/hotfix-ci13.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: hotfix-ci13-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-13
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Xcode and LLVM
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          LLVM_AS=""
+          for c in "$(xcrun -f llvm-as 2>/dev/null || true)" /usr/local/opt/llvm@22/bin/llvm-as /usr/local/opt/llvm@18/bin/llvm-as /usr/local/opt/llvm/bin/llvm-as /opt/homebrew/opt/llvm/bin/llvm-as; do
+            if [ -n "$c" ] && [ -x "$c" ]; then LLVM_AS="$c"; break; fi
+          done
+          if [ -z "$LLVM_AS" ]; then
+            LLVM_AS=$(find /usr/local/Cellar /usr/local/opt /Applications/Xcode_*.app/Contents/Developer/Toolchains -name llvm-as -type f 2>/dev/null | head -1 || true)
+          fi
+          if [ -z "$LLVM_AS" ]; then
+            echo "llvm-as not found"
+            exit 1
+          fi
+          sudo mkdir -p /opt/homebrew/opt/llvm/bin
+          sudo ln -sf "$LLVM_AS" /opt/homebrew/opt/llvm/bin/llvm-as
+          "$LLVM_AS" --version | head -2
+          chmod +x work/userland/bin/ios-cc phone/metal2/build.sh phone/cellular/build.sh
+      - name: Build metal2vulkan bridge
+        run: |
+          set -o pipefail
+          rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
+          git init -q work/metal2vulkan
+          git -C work/metal2vulkan fetch --depth 1 https://github.com/steelbrain/metal2vulkan.git 720ef1ce9ae2a2068999a8675717418b9416283e
+          git -C work/metal2vulkan checkout -q FETCH_HEAD
+          for p in phone/metal2/bridge/patches/*.patch; do
+            git -C work/metal2vulkan apply "$PWD/$p"
+          done
+          sh tools/build-m2v-bridge.sh ios
+      - name: Fetch Turnip dylib
+        run: |
+          mkdir -p work/turnip/build-ios/src/freedreno/vulkan
+          curl -fL --retry 3 -o work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib https://github.com/saurora37/IOS-26-Hot/releases/download/turnip-fix-10/libvulkan_freedreno.dylib
+      - name: Build HotMetal2.bundle
+        run: |
+          set -o pipefail
+          sh phone/metal2/build.sh
+      - name: Build cellular + gnssd
+        run: |
+          set -o pipefail
+          sh phone/cellular/build.sh
+      - name: Publish hotfix release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: hotfix-341-widgets-gps-13
+          name: hotfix-341-widgets-gps-13
+          body: "HotMetal2 (RGB8_444_2P widget rendering + zero-length no-copy fix) and gnssd for raphael"
+          files: |
+            phone/metal2/out/HotMetal2.bundle/HotMetal2
+            phone/metal2/out/HotMetal2.bundle/Info.plist
+            phone/metal2/out/HotMetal2.bundle/libvulkan_freedreno.dylib
+            phone/metal2/out/m2vtest
+            phone/cellular/out/gnssd
+            phone/cellular/out/cellulard
+            phone/cellular/out/qmicli
+          fail_on_unmatched_files: true
+      - name: Publish failure logs
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view ci-debug >/dev/null 2>&1 || gh release create ci-debug --title ci-debug --notes "CI failure logs" || true
+          for f in phone/metal2/out/HotMetal2.bundle/HotMetal2 phone/cellular/out/gnssd; do :; done
+          true
