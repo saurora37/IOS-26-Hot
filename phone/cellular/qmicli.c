@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -270,12 +271,17 @@ int main(int argc, char **argv)
 	bool do_low_power = false;
 	bool do_wds_test = false;
 	bool keep_wds = false;
+	int wait_sec = 0;
 
 	signal(SIGPIPE, SIG_IGN);
 
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--sock") && i + 1 < argc) {
 			sock_path = argv[++i];
+		} else if (!strcmp(argv[i], "--wait") && i + 1 < argc) {
+			wait_sec = atoi(argv[++i]);
+			if (wait_sec < 0 || wait_sec > 300)
+				wait_sec = 300;
 		} else if (!strcmp(argv[i], "dial") || !strcmp(argv[i], "answer") ||
 			   !strcmp(argv[i], "hangup") || !strcmp(argv[i], "end") ||
 			   !strcmp(argv[i], "calls")) {
@@ -292,7 +298,7 @@ int main(int argc, char **argv)
 			keep_wds = true;
 		} else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
 			fprintf(stderr,
-				"usage: qmicli [--sock PATH] [--online | --low-power] [--wds-test [APN] [--keep]]\n"
+				"usage: qmicli [--sock PATH] [--wait SEC] [--online | --low-power] [--wds-test [APN] [--keep]]\n"
 				"       qmicli dial [--emergency] <number>\n"
 				"       qmicli answer [call_id]\n"
 				"       qmicli hangup [call_id]\n"
@@ -302,20 +308,35 @@ int main(int argc, char **argv)
 	}
 
 	struct qmi_ctx ctx;
-	memset(&ctx, 0, sizeof(ctx));
-	ctx.fd = -1;
-
 	struct cellular_state st;
+	ctx.fd = -1;
+	memset(&st, 0, sizeof(st));
 	cellular_state_init(&st);
 
-	if (qmi_open(&ctx, sock_path) < 0) {
+	/* Boot-time probe mode: wland exposes /var/run/hot-qrtr.sock and MPSS registers
+	 * UIM/DMS services asynchronously. Retry until the socket is up and UIM has
+	 * answered a service sync, or the requested timeout expires. */
+	time_t deadline = time(NULL) + wait_sec;
+	for (;;) {
+		memset(&ctx, 0, sizeof(ctx));
+		ctx.fd = -1;
+		if (qmi_open(&ctx, sock_path) == 0) {
+			(void)qmi_sync_servers(&ctx, 800);
+			if (wait_sec == 0 || qmi_has_service(&ctx, QMI_SVC_UIM))
+				break;
+			qmi_close(&ctx);
+			ctx.fd = -1;
+		}
+		if (wait_sec == 0 || time(NULL) >= deadline)
+			break;
+		usleep(1000000);
+	}
+	if (ctx.fd < 0) {
 		char json[4096];
 		if (cellular_state_format_json(&st, json, sizeof(json)) == 0)
 			fputs(json, stdout);
 		return 1;
 	}
-
-	(void)qmi_sync_servers(&ctx, 800);
 
 	if ((do_online || do_wds_test) && qmi_has_service(&ctx, QMI_SVC_DMS)) {
 		(void)qmi_dms_set_operating_mode(&ctx, 0x00);

@@ -1,0 +1,50 @@
+name: cellular-userland
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master, 'ci/*']
+    paths:
+      - "phone/cellular/**"
+      - ".github/workflows/cellular-userland.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cellular-userland-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build cellular userland
+        run: |
+          chmod +x work/userland/bin/ios-cc phone/cellular/build.sh
+          if ! sh phone/cellular/build.sh > cellular-build.log 2>&1; then
+            cat cellular-build.log
+            GH_TOKEN="${{ secrets.GITHUB_TOKEN }}" gh release create "cellular-log-${GITHUB_RUN_NUMBER}" cellular-build.log \
+              --title "cellular-log-${GITHUB_RUN_NUMBER}" --notes "cellular userland build failed log" || true
+            exit 1
+          fi
+          cat cellular-build.log
+          ls -lh phone/cellular/out
+      - name: Publish cellular userland release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd phone/cellular/out
+          tar czf ../cellular-userland.tar.gz .
+          cd ..
+          gh release create "cellular-userland-${GITHUB_RUN_NUMBER}" out/* cellular-userland.tar.gz \
+            --title "cellular-userland-${GITHUB_RUN_NUMBER}" \
+            --notes "raphael cellular userland: cellulard + qmicli (QRTR QMI UIM/DMS/NAS/WDS, raphael MCFG + --wait boot probe)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cellular-userland
+          path: |
+            phone/cellular/out/*
+            phone/cellular/cellular-userland.tar.gz
