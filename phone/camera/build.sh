@@ -41,7 +41,7 @@ if [ -f ios26-inject-media-probes.patch.gz.b64 ]; then
 	git apply --unidiff-zero --verbose ios26-inject-media-probes.patch
 fi
 # shim-343: metadataSinkOutput hook can receive nil self; guard before dereferencing
-perl -0pi -e 's/(hook_preview_metadata_sink_output\\(id self, SEL selector\\)\\n\\{\\n    static unsigned said;\\n    id value;\\n    unsigned idx = 0;\\n)/$1    if (self == NULL) return nil;\\n/' src/inject_media.c
+perl -0pi -e 's/(hook_preview_metadata_sink_output\(id self, SEL selector\)\n\{\n    static unsigned said;\n    id value;\n    unsigned idx = 0;\n)/$1    if (self == NULL) return nil;\n/' src/inject_media.c
 grep -q 'if (self == NULL) return nil;' src/inject_media.c || { echo 'metadataSinkOutput nil guard missing'; exit 1; }
 if [ -f ios26-inject-media-status.patch.gz.b64 ]; then
 	openssl base64 -d -A -in ios26-inject-media-status.patch.gz.b64 | gzip -dc > ios26-inject-media-status.patch
