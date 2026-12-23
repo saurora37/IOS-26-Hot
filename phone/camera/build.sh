@@ -77,6 +77,22 @@ fi
 # shim-343: metadataSinkOutput hook can receive nil self; guard before dereferencing
 perl -0pi -e 's/(hook_preview_metadata_sink_output\(id self, SEL selector\)\n\{\n    static unsigned said;\n    id value;\n    unsigned idx = 0;\n)/$1    if (self == NULL) return nil;\n/' src/inject_media.c
 grep -q 'if (self == NULL) return nil;' src/inject_media.c || { echo 'metadataSinkOutput nil guard missing'; exit 1; }
+# shim-344: skip duplicate output connection instead of throwing already-has-consumer
+cat > fix_344.py <<'PYEOF'
+p = 'src/inject_media.c'
+s = open(p, 'r').read()
+marker = 'if (output == NULL || input == NULL) {'
+anchor = 'static BOOL\nbwgraph_connect('
+if 'connect skipped duplicate output' not in s:
+    i = s.index(anchor)
+    j = s.index(marker, i)
+    guard = '\tif (output != NULL && *(id *)((char *)output + 0x10) != NULL) {\n\t\tsay("hakios: mediaserverd: BWGraph connect skipped duplicate output=%p consumer=%p\\n", output, *(id *)((char *)output + 0x10));\n\t\treturn YES;\n\t}\n'
+    s = s[:j] + guard + s[j:]
+    open(p, 'w').write(s)
+PYEOF
+python3 fix_344.py
+rm -f fix_344.py
+grep -q 'connect skipped duplicate output' src/inject_media.c || { echo 'shim-344 guard missing'; exit 1; }
 echo "=== inject_media probe diagnostics ==="
 md5sum src/inject_media.c
 grep -n 'shim-317\|bgStatus' src/inject_media.c | head -20 || true
