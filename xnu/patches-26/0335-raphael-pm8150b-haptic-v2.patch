@@ -1,0 +1,510 @@
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index f2a363f..177e00a 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -9,12 +9,24 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
+ #include <libkern/OSAtomic.h>
++#include <libkern/libkern.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <miscfs/devfs/devfs.h>
+ #include <IOKit/IOLocks.h>
+ #include "sweet_spmi.h"
+ 
++extern kern_return_t thread_terminate(thread_t);
++
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ 
+ #define SP_CORE_PA 0x0c440000u
+@@ -96,6 +108,8 @@ sp_allowed(unsigned sid, unsigned peripheral)
+ 		return peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 ||
+ 		       peripheral == 0x13 || peripheral == 0x16 || peripheral == 0x24 ||
+ 		       peripheral == 0x40 || peripheral == 0x41; /* PM8150B FG batt_soc / batt_info */
++	case 3:
++		return peripheral == 0xc0; /* PM8150B ERM haptics (live DT qcom,haptics@c000) */
+ 	case 4:
+ 		return peripheral == 0x24;
+ 	case 5:
+@@ -105,6 +119,8 @@ sp_allowed(unsigned sid, unsigned peripheral)
+ 	}
+ }
+ 
++static void raphael_haptic_init(void);
++
+ int
+ sweet_spmi_init(void)
+ {
+@@ -154,6 +170,7 @@ sweet_spmi_init(void)
+ 	sp_state = 2;
+ 	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
+ 	    arb_version, sp_count);
++	raphael_haptic_init();
+ 	return 0;
+ }
+ 
+@@ -403,4 +420,454 @@ sweet_spmi_diag(unsigned sid, unsigned periph)
+ 	return chosen < 0 ? SP_NO_APID : (unsigned)chosen;
+ }
+ 
++/*
++ * 0335: PM8150B ERM haptics (raphael / Redmi K20 Pro Premium).
++ *
++ * Hardware protocol follows the live-DT verified upstream probe for raphael:
++ * SID3:c000 (PPID 0x3c0), ERM, 3000 mV max, 6667 us period.  The bootloader's
++ * current limit (0x4a=0xfd) is kept; no GPIOs, charger registers, secure-access
++ * writes or PMIC reset writes are used.  The APID must be owned by this EE and
++ * TYPE(4)==0x15 / SUBTYPE(5)==0x09 must match before any write is attempted.
++ * Only the WHITELIST registers below are ever written.  A finite click envelope
++ * (0x3e,0x26,0,0,0,0,0,0) ends in hardware, so the vibration stops even if this
++ * thread is stalled.  /dev/hakios-haptic takes mono int16 PCM from the audio
++ * actuator path (or a short "t" / "1".."9" test string) and starts one click
++ * per rising onset with an 80 ms cap and 80 ms rest.
++ */
++#define RH_PPID          0x3c0u
++#define RH_PATH_SID      3u
++#define RH_PATH_BASE     0xc000u
++#define RH_REG(r)        (RH_PATH_BASE | (unsigned)(r))
++#define RH_VERIFIED_TYPE 0x15u
++#define RH_VERIFIED_SUBTYPE 0x09u
++#define RH_MAX_US        80000ull
++#define RH_REST_US       80000ull
++#define RH_SETTLE_US     5000ull
++#define RH_ACTIVE_US     50000ull
++#define RH_VMIN_MV       2000u
++#define RH_VMAX_MV       2600u
++#define RH_SILENT_PEAK   256u
++#define RH_PLAY_MAX      32767u
++
++static const uint8_t rh_click[8] = { 0x3e, 0x26, 0, 0, 0, 0, 0, 0 };
++static const uint8_t rh_regs[] = {
++	0x46, 0x48, 0x4a, 0x4b, 0x4c, 0x4e, 0x51, 0x52, 0x54, 0x55,
++	0x5a, 0x5c, 0x5e, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
++	0x67, 0x70
++};
++static uint8_t rh_saved[sizeof(rh_regs)];
++static uint8_t rh_type, rh_subtype, rh_status1;
++static bool rh_owner, rh_configured, rh_bad, rh_ready, rh_started;
++static uint32_t rh_events, rh_capped;
++static int rh_sleep_chan;
++static volatile uint64_t rh_heard_us, rh_quiet_us, rh_onset_us, rh_played_onset;
++static volatile uint32_t rh_heard_peak;
++
++static uint64_t
++rh_now_us(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_USEC;
++}
++
++static void
++rh_wait_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&rh_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++rh_reg_allowed(uint8_t reg)
++{
++	for (unsigned i = 0; i < sizeof(rh_regs); i++) {
++		if (rh_regs[i] == reg) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++rh_get(uint8_t reg, uint8_t *value)
++{
++	if (!value) {
++		return false;
++	}
++	if (sweet_spmi_read(RH_PATH_SID, RH_REG(reg), value) != 0) {
++		printf("PM8150B HAPTIC: read reg=%#x failed\n", reg);
++		return false;
++	}
++	return true;
++}
++
++/* Every write is allowlisted and read back; PLAY(0x70) may clear on its own. */
++static bool
++rh_write(uint8_t reg, uint8_t value)
++{
++	if (!rh_owner || !rh_reg_allowed(reg)) {
++		return false;
++	}
++	if (sweet_spmi_write(RH_PATH_SID, RH_REG(reg), &value, 1) != 0) {
++		printf("PM8150B HAPTIC: write reg=%#x value=%#x failed\n", reg, value);
++		return false;
++	}
++	uint8_t back = 0xff;
++	bool ok = rh_get(reg, &back);
++	if (ok && reg == 0x70 && value == 0x80 && back == 0) {
++		uint8_t status = 0xff;
++		bool read_ok = rh_get(0x0a, &status);
++		printf("PM8150B HAPTIC: PLAY accepted, reads cleared; STATUS1=%#x read_ok=%u\n",
++		    status, read_ok ? 1u : 0u);
++		return read_ok && !(status & 8);
++	}
++	if (ok && back == value) {
++		return true;
++	}
++	printf("PM8150B HAPTIC: write reg=%#x value=%#x read=%#x mismatch\n",
++	    reg, value, back);
++	return false;
++}
++
++static bool
++rh_put(uint8_t reg, uint8_t value)
++{
++	if (rh_bad) {
++		return false;
++	}
++	if (rh_write(reg, value)) {
++		return true;
++	}
++	rh_bad = true;
++	return false;
++}
++
++static bool
++rh_bits(uint8_t reg, uint8_t mask, uint8_t value)
++{
++	uint8_t before = 0;
++	if (!rh_get(reg, &before)) {
++		rh_bad = true;
++		return false;
++	}
++	return rh_put(reg, (uint8_t)((before & ~mask) | (value & mask)));
++}
++
++static void
++rh_stop(void)
++{
++	if (!rh_configured) {
++		return;
++	}
++	bool play = rh_write(0x70, 0);
++	bool module = rh_write(0x46, 0);
++	if (!play || !module) {
++		rh_bad = true;
++	}
++}
++
++static bool
++rh_probe(void)
++{
++	unsigned apid = sweet_spmi_diag(RH_PATH_SID, 0xc0u);
++	if (apid == SP_NO_APID) {
++		printf("PM8150B HAPTIC: no PM8150B haptics mapping (SID3:c000)\n");
++		return false;
++	}
++	rh_owner = (sp_rd(sp_cfg, 0x700u + 4u * apid) & 7u) == 0;
++	if (!rh_owner) {
++		printf("PM8150B HAPTIC: APID %u not owned by this EE; probe only, writes refused\n",
++		    apid);
++	}
++	if (!rh_get(4, &rh_type) || !rh_get(5, &rh_subtype) || !rh_get(0x0a, &rh_status1)) {
++		printf("PM8150B HAPTIC: identity registers unreadable\n");
++		return false;
++	}
++	printf("PM8150B HAPTIC: APID=%u type=%#x subtype=%#x owner=%u STATUS1=%#x\n",
++	    apid, rh_type, rh_subtype, rh_owner ? 1u : 0u, rh_status1);
++	for (unsigned i = 0; i < sizeof(rh_regs); i++) {
++		if (!rh_get(rh_regs[i], &rh_saved[i])) {
++			printf("PM8150B HAPTIC: probe read reg=%#x failed; refusing writes\n",
++			    rh_regs[i]);
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++rh_configure(void)
++{
++	uint8_t play = 0xff, enable = 0xff, status = 0xff;
++	if (rh_type != RH_VERIFIED_TYPE || rh_subtype != RH_VERIFIED_SUBTYPE || !rh_owner) {
++		printf("PM8150B HAPTIC: hardware identity not approved (type=%#x subtype=%#x owner=%u)\n",
++		    rh_type, rh_subtype, rh_owner ? 1u : 0u);
++		return false;
++	}
++	if (!rh_get(0x70, &play) || !rh_get(0x46, &enable) || !rh_get(0x0a, &status) ||
++	    (play & 0x80) || (enable & 0x80) || (status & 0x08)) {
++		printf("PM8150B HAPTIC: motor busy or fault at probe (play=%#x en=%#x st=%#x)\n",
++		    play, enable, status);
++		return false;
++	}
++	rh_configured = true;
++	rh_bad = false;
++	if (!(rh_put(0x70, 0) && rh_put(0x46, 0) && rh_put(0x4c, 1) &&
++	    rh_put(0x4a, 0xfd) && rh_bits(0x5a, 7, 3) &&
++	    rh_put(0x54, (uint8_t)((6667u / 5u) & 0xffu)) &&
++	    rh_put(0x55, (uint8_t)((6667u / 5u) >> 8)) &&
++	    rh_bits(0x4b, 0x80, 0) && rh_bits(0x4e, 0x31, 0x10) &&
++	    rh_bits(0x48, 1, 1) && rh_put(0x5c, 1) && rh_bits(0x5e, 0x73, 0) &&
++	    rh_put(0x51, (uint8_t)((RH_VMAX_MV / 116u) << 1)))) {
++		rh_stop();
++		printf("PM8150B HAPTIC: configure failed\n");
++		return false;
++	}
++	for (unsigned i = 0; i < sizeof(rh_click); i++) {
++		if (!rh_put((uint8_t)(0x60u + i), rh_click[i])) {
++			rh_stop();
++			printf("PM8150B HAPTIC: waveform load failed at %u\n", i);
++			return false;
++		}
++	}
++	if (rh_bad) {
++		rh_stop();
++		printf("PM8150B HAPTIC: configure bad flag set\n");
++		return false;
++	}
++	rh_quiet_us = rh_heard_us = rh_onset_us = rh_played_onset = 0;
++	rh_heard_peak = 0;
++	printf("PM8150B HAPTIC: ERM configured, standby readback passed (3000mV/6667us)\n");
++	return true;
++}
++
++static bool
++rh_start(uint32_t peak)
++{
++	uint8_t status = 0xff;
++	if (!rh_get(0x0a, &status) || (status & 8)) {
++		printf("PM8150B HAPTIC: fault before start STATUS1=%#x\n", status);
++		rh_stop();
++		rh_bad = true;
++		return false;
++	}
++	uint32_t p = peak > RH_PLAY_MAX ? RH_PLAY_MAX : peak;
++	unsigned mv = RH_VMIN_MV + (RH_VMAX_MV - RH_VMIN_MV) * p / RH_PLAY_MAX;
++	uint8_t vmax = (uint8_t)((mv / 116u) << 1);
++	if (!(rh_put(0x51, vmax) && rh_put(0x46, 0x80) && rh_put(0x70, 0x80))) {
++		rh_stop();
++		printf("PM8150B HAPTIC: start failed peak=%u vmax=%#x\n", peak, vmax);
++		return false;
++	}
++	rh_events++;
++	if (rh_events <= 24) {
++		printf("PM8150B HAPTIC: pulse %u peak=%u drive=%umV vmax=%#x\n",
++		    rh_events, peak, mv, vmax);
++	}
++	return true;
++}
++
++static void
++rh_restore(void)
++{
++	if (!rh_configured) {
++		return;
++	}
++	rh_stop();
++	for (unsigned i = 0; i < sizeof(rh_regs); i++) {
++		if (rh_regs[i] != 0x46 && rh_regs[i] != 0x70) {
++			(void)rh_write(rh_regs[i], rh_saved[i]);
++		}
++	}
++	rh_stop();
++}
++
++static void
++rh_record_peak(uint32_t peak)
++{
++	uint64_t now = rh_now_us();
++	if (peak <= RH_SILENT_PEAK) {
++		rh_quiet_us = now;
++		return;
++	}
++	if (rh_heard_us == 0 || rh_quiet_us > rh_heard_us || now - rh_heard_us >= RH_ACTIVE_US) {
++		rh_onset_us = now;
++		rh_heard_peak = 0;
++	}
++	rh_heard_us = now;
++	if (peak > rh_heard_peak) {
++		rh_heard_peak = peak;
++	}
++}
++
++static int
++rh_hap_open(__unused dev_t dev, __unused int flags, __unused int devtype,
++    __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++rh_hap_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	int16_t samples[1024];
++	int err = 0;
++
++	if (uio_resid(uio) > 0 && uio_resid(uio) <= 8) {
++		char cmd[8];
++		int len = (int)uio_resid(uio);
++		err = uiomove(cmd, len, uio);
++		if (!err && (cmd[0] == 't' || cmd[0] == 'T' ||
++		    (cmd[0] >= '1' && cmd[0] <= '9'))) {
++			rh_record_peak(28000u);
++		}
++		return err;
++	}
++	while (uio_resid(uio) >= 2) {
++		user_ssize_t bytes = uio_resid(uio);
++		if (bytes > (user_ssize_t)sizeof(samples)) {
++			bytes = (user_ssize_t)sizeof(samples);
++		}
++		bytes &= ~(user_ssize_t)1;
++		err = uiomove((caddr_t)samples, (int)bytes, uio);
++		if (err) {
++			break;
++		}
++		uint32_t peak = 0;
++		for (uint32_t i = 0; i < (uint32_t)(bytes / 2); i++) {
++			uint32_t v = samples[i] < 0 ? (uint32_t)(-(int32_t)samples[i]) :
++			    (uint32_t)samples[i];
++			if (v > peak) {
++				peak = v;
++			}
++		}
++		rh_record_peak(peak);
++	}
++	if (!err && uio_resid(uio) > 0) {
++		uio_setresid(uio, 0);
++	}
++	return err;
++}
++
++static const struct cdevsw raph_hap_cdevsw = {
++	.d_open       = rh_hap_open,
++	.d_close      = rh_hap_open,
++	.d_read       = eno_rdwrt,
++	.d_write      = rh_hap_write,
++	.d_ioctl      = eno_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++static void
++rh_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	enum { RH_IDLE, RH_PLAYING, RH_COOLDOWN, RH_DEAD } state = RH_IDLE;
++	uint64_t since = 0, rest_until = 0;
++	int major;
++
++	rh_wait_ms(1000);
++	if (!rh_probe() || !rh_configure()) {
++		printf("PM8150B HAPTIC: probe/configure refused; no device node\n");
++		(void)thread_terminate(current_thread());
++		return;
++	}
++	major = cdevsw_add(-1, &raph_hap_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT,
++	    GID_WHEEL, 0666, "hakios-haptic") == NULL) {
++		printf("PM8150B HAPTIC: failed to create /dev/hakios-haptic\n");
++		rh_restore();
++		(void)thread_terminate(current_thread());
++		return;
++	}
++	rh_ready = true;
++	printf("PM8150B HAPTIC: /dev/hakios-haptic ready (ERM click 13.3ms, 1972..2552mV, watchdog=80ms)\n");
++
++	while (state != RH_DEAD) {
++		uint64_t now = rh_now_us();
++		uint64_t heard = rh_heard_us, quiet = rh_quiet_us;
++		uint64_t onset = rh_onset_us;
++		uint32_t peak = rh_heard_peak;
++		bool active = heard != 0 && quiet <= heard && (now - heard) < RH_ACTIVE_US;
++
++		if (state == RH_COOLDOWN && now >= rest_until) {
++			state = RH_IDLE;
++		}
++		if (state == RH_IDLE && peak > RH_SILENT_PEAK &&
++		    (active || (onset > rh_played_onset && (now - onset) < 100000ull))) {
++			if (rh_bad) {
++				state = RH_DEAD;
++				break;
++			}
++			if (now >= rest_until && rh_start(peak)) {
++				state = RH_PLAYING;
++				since = now;
++				rh_played_onset = onset;
++			} else if (rh_bad) {
++				state = RH_DEAD;
++				break;
++			}
++		} else if (state == RH_PLAYING) {
++			bool capped = (now - since) >= RH_MAX_US;
++			bool quiet_done = !active && (now - since) >= 20000ull;
++			if (capped || quiet_done) {
++				rh_stop();
++				if (capped) {
++					rh_capped++;
++				}
++				rest_until = now + RH_REST_US;
++				state = rh_bad ? RH_DEAD : RH_COOLDOWN;
++			} else if ((now - since) >= RH_SETTLE_US) {
++				uint8_t st = 0xff;
++				if (!rh_get(0x0a, &st) || (st & 8)) {
++					printf("PM8150B HAPTIC: fault during pulse STATUS1=%#x\n", st);
++					rh_stop();
++					rh_bad = true;
++					state = RH_DEAD;
++				}
++			}
++		}
++		rh_wait_ms(5);
++	}
++	printf("PM8150B HAPTIC: driver stopped (events=%u capped=%u bad=%u)\n",
++	    rh_events, rh_capped, rh_bad ? 1u : 0u);
++	(void)thread_terminate(current_thread());
++}
++
++static void
++raphael_haptic_init(void)
++{
++	thread_t thread;
++	int enabled = 1;
++	kern_return_t kr;
++
++	if (rh_started) {
++		return;
++	}
++	rh_started = true;
++	(void)PE_parse_boot_argn("raphhaptic", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("PM8150B HAPTIC: disabled (raphhaptic=0)\n");
++		return;
++	}
++	kr = kernel_thread_start(rh_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("PM8150B HAPTIC: kernel_thread_start failed kr=%d\n", kr);
++	}
++}
++
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
