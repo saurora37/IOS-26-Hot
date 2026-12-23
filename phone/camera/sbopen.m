@@ -1,4 +1,4 @@
-/* v22: unlock, scan SBIconView list, find Camera icon, real touch tap center */
+/* v23: unlock, open Control Center, scan visible CC Camera tile, real tap with 2.88 panel scale */
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -21,8 +21,7 @@ static void sblog(const char *fmt, ...) {
     if (fd >= 0) { dprintf(fd, "sbopen[%d]: %s\n", getpid(), buf); fsync(fd); close(fd); }
 }
 static id sb_shared_from(const char *clsname, const char *n1, const char *n2) {
-    Class c = objc_getClass(clsname);
-    if (c == Nil) return nil;
+    Class c = objc_getClass(clsname); if (c == Nil) return nil;
     const char *names[] = { n1, n2, NULL };
     for (int i = 0; names[i]; i++) {
         SEL s = sel_registerName(names[i]);
@@ -42,8 +41,7 @@ static int is_locked(void) {
     return -2;
 }
 static int udp_send_cmd(const char *cmd) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return -1;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0); if (fd < 0) return -1;
     struct sockaddr_in dst; memset(&dst, 0, sizeof(dst));
     dst.sin_len = sizeof(dst); dst.sin_family = AF_INET; dst.sin_port = htons(5141); dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     ssize_t n = sendto(fd, cmd, strlen(cmd), 0, (struct sockaddr *)&dst, sizeof(dst));
@@ -61,25 +59,24 @@ static NSString *icon_str(id icon, const char *selname) {
     return nil;
 }
 static int g_nodes;
-static void scan_icons(UIView *v, int depth, CGFloat scale, int *found) {
-    if (v == nil || depth > 26 || g_nodes > 2500 || *found) return;
+static const CGFloat kPanelScale = 2.88;
+static void scan_icons(UIView *v, int depth, int *found) {
+    if (v == nil || depth > 26 || g_nodes > 3000 || *found) return;
     g_nodes++;
     if ([v isKindOfClass:objc_getClass("SBIconView")]) {
         id icon = nil;
         @try { icon = [v valueForKey:@"icon"]; } @catch (id e) {}
         NSString *dn = icon_str(icon, "displayName");
-        NSString *bid = icon_str(icon, "applicationBundleIdentifier");
         NSString *ident = icon_str(icon, "uniqueIdentifier");
-        NSString *al = [v accessibilityLabel];
         CGRect f = [v convertRect:v.bounds toView:nil];
-        sblog("ICON f=%.1f,%.1f %.1fx%.1f dn='%s' bid='%s' al='%s' id='%s'", f.origin.x, f.origin.y, f.size.width, f.size.height, dn ? [dn UTF8String] : "", bid ? [bid UTF8String] : "", al ? [al UTF8String] : "", ident ? [ident UTF8String] : "");
-        BOOL isCam = (dn && [dn rangeOfString:@"Camera" options:NSCaseInsensitiveSearch].location != NSNotFound) || (al && [al rangeOfString:@"Camera" options:NSCaseInsensitiveSearch].location != NSNotFound);
-        if (isCam) {
-            CGFloat cx = (f.origin.x + f.size.width * 0.5) * scale;
-            CGFloat cy = (f.origin.y + f.size.height * 0.5) * scale;
+        if (dn && [dn rangeOfString:@"Camera" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            CGFloat cxp = f.origin.x + f.size.width * 0.5;
+            CGFloat cyp = f.origin.y + f.size.height * 0.5;
+            CGFloat cx = cxp * kPanelScale;
+            CGFloat cy = cyp * kPanelScale;
             char cmd[64];
             snprintf(cmd, sizeof(cmd), "tap %.0f %.0f", cx, cy);
-            sblog("ICON CAMERA center pt=(%.1f,%.1f) px=(%.0f,%.0f)", f.origin.x + f.size.width * 0.5, f.origin.y + f.size.height * 0.5, cx, cy);
+            sblog("CAMTILE f=%.1f,%.1f %.1fx%.1f dn='%s' id='%s' center pt=(%.1f,%.1f) px=(%.0f,%.0f)", f.origin.x, f.origin.y, f.size.width, f.size.height, [dn UTF8String], ident ? [ident UTF8String] : "", cxp, cyp, cx, cy);
             udp_send_cmd(cmd);
             *found = 1;
             return;
@@ -87,30 +84,35 @@ static void scan_icons(UIView *v, int depth, CGFloat scale, int *found) {
     }
     NSArray *subs = [v subviews];
     for (UIView *s in subs) {
-        scan_icons(s, depth + 1, scale, found);
+        scan_icons(s, depth + 1, found);
         if (*found) return;
     }
 }
-static void tap_camera_icon(void) {
+static void tap_cc_camera(void) {
     @try {
         @autoreleasepool {
             UIApplication *app = [UIApplication sharedApplication];
-            CGFloat scale = 1.0;
-            @try {
-                UIScreen *scr = [UIScreen mainScreen];
-                if (scr.bounds.size.width > 0) scale = scr.nativeBounds.size.width / scr.bounds.size.width;
-            } @catch (id e) {}
-            sblog("SCAN begin windows=%lu scale=%.3f locked=%d", (unsigned long)[app.windows count], scale, is_locked());
+            sblog("CCTAP begin windows=%lu locked=%d", (unsigned long)[app.windows count], is_locked());
             int found = 0;
             for (UIWindow *w in app.windows) {
-                sblog("SCAN window %s hid=%d", [NSStringFromClass([w class]) UTF8String] ?: "?", w.hidden ? 1 : 0);
-                scan_icons(w, 0, scale, &found);
+                NSString *wc = NSStringFromClass([w class]);
+                if (w.hidden || ![wc containsString:@"ControlCenter"]) continue;
+                sblog("CCTAP CC window %s f=%.0f,%.0f %.0fx%.0f", [wc UTF8String] ?: "?", w.frame.origin.x, w.frame.origin.y, w.frame.size.width, w.frame.size.height);
+                scan_icons(w, 0, &found);
                 if (found) break;
             }
-            sblog("SCAN end found=%d nodes=%d", found, g_nodes);
+            sblog("CCTAP CC result found=%d nodes=%d", found, g_nodes);
+            if (!found) {
+                for (UIWindow *w in app.windows) {
+                    if (w.hidden) continue;
+                    scan_icons(w, 0, &found);
+                    if (found) break;
+                }
+                sblog("CCTAP all result found=%d nodes=%d", found, g_nodes);
+            }
         }
     } @catch (id e) {
-        sblog("SCAN EXC %s", [[e description] UTF8String]);
+        sblog("CCTAP EXC %s", [[e description] UTF8String]);
     }
 }
 static void dump_wins(void) {
@@ -143,7 +145,7 @@ static void on_main(const char *tag, void (^blk)(void)) {
 }
 __attribute__((constructor)) static void sbopen_init(void) {
     const char *prog = getprogname() ? getprogname() : "?";
-    sblog("ctor v22 pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
+    sblog("ctor v23 pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         on_main("t150-unlock", ^{
             sblog("LOCK t150=%d", is_locked());
@@ -158,15 +160,21 @@ __attribute__((constructor)) static void sbopen_init(void) {
         });
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(158 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        on_main("t158-scan-tap", ^{
+        on_main("t158-open-cc", ^{
             sblog("LOCK t158=%d", is_locked());
-            if (is_locked() == 0) tap_camera_icon(); else sblog("SCAN skipped locked");
+            if (is_locked() == 0) udp_send_cmd("swipe 820 105 876 648 300");
         });
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(164 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        on_main("t164-scan-tap2", ^{
-            sblog("LOCK t164=%d", is_locked());
-            if (is_locked() == 0) tap_camera_icon();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(162 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        on_main("t162-tap-camera-tile", ^{
+            sblog("LOCK t162=%d", is_locked());
+            tap_cc_camera();
+        });
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(166 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        on_main("t166-retry-tile", ^{
+            sblog("LOCK t166=%d", is_locked());
+            tap_cc_camera();
         });
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
