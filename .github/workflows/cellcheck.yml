@@ -1,6 +1,9 @@
 name: cellcheck
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/cellcheck.yml'
 permissions:
   contents: read
 jobs:
