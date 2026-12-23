@@ -9,4 +9,9 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 5
     steps:
-      - run: uname -m; sw_vers; xcodebuild -version
+      - run: |
+          uname -m; sw_vers; xcodebuild -version
+          echo "xcrun llvm-as: $(xcrun -f llvm-as 2>&1 || true)"
+          ls -l /usr/local/opt/llvm*/bin/llvm-as /opt/homebrew/opt/llvm*/bin/llvm-as 2>&1 || true
+          find "$(xcode-select -p)/Toolchains" -name llvm-as 2>/dev/null | head || true
+          ls /usr/local/opt 2>/dev/null | grep -i llvm || true
