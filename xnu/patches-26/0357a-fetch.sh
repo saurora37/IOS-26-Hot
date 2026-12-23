@@ -26,4 +26,4 @@ if [ "$M" != "63745e061ff14fcb37e95fc612ca9404" ]; then
     exit 1
 fi
 echo "0357: patch fetched, $N bytes md5 $M"
-# CI retry trigger 2026-12-24T07:20Z (pool below 4GB)
+# CI retry trigger 2026-12-24T07:20Z (fresh queue branch)
