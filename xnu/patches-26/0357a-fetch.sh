@@ -26,3 +26,4 @@ if [ "$M" != "b0f74c2d2436d83107e2a93d793f566e" ]; then
     exit 1
 fi
 echo "0357: patch fetched, $N bytes md5 $M"
+# CI retry trigger 2026-12-23T23:01Z
