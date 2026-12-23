@@ -40,9 +40,6 @@ if [ -f ios26-inject-media-probes.patch.gz.b64 ]; then
 	openssl base64 -d -A -in ios26-inject-media-probes.patch.gz.b64 | gzip -dc > ios26-inject-media-probes.patch
 	git apply --unidiff-zero --verbose ios26-inject-media-probes.patch
 fi
-# shim-343: metadataSinkOutput hook can receive nil self; guard before dereferencing
-perl -0pi -e 's/(hook_preview_metadata_sink_output\(id self, SEL selector\)\n\{\n    static unsigned said;\n    id value;\n    unsigned idx = 0;\n)/$1    if (self == NULL) return nil;\n/' src/inject_media.c
-grep -q 'if (self == NULL) return nil;' src/inject_media.c || { echo 'metadataSinkOutput nil guard missing'; exit 1; }
 if [ -f ios26-inject-media-status.patch.gz.b64 ]; then
 	openssl base64 -d -A -in ios26-inject-media-status.patch.gz.b64 | gzip -dc > ios26-inject-media-status.patch
 	git apply --unidiff-zero --verbose ios26-inject-media-status.patch
@@ -77,6 +74,9 @@ fi
 if [ -f ios26-block-handler.patch ] && ! grep -q '_Block_copy' src/camera_device.c; then
 	apply_patch ios26-block-handler.patch
 fi
+# shim-343: metadataSinkOutput hook can receive nil self; guard before dereferencing
+perl -0pi -e 's/(hook_preview_metadata_sink_output\(id self, SEL selector\)\n\{\n    static unsigned said;\n    id value;\n    unsigned idx = 0;\n)/$1    if (self == NULL) return nil;\n/' src/inject_media.c
+grep -q 'if (self == NULL) return nil;' src/inject_media.c || { echo 'metadataSinkOutput nil guard missing'; exit 1; }
 echo "=== inject_media probe diagnostics ==="
 md5sum src/inject_media.c
 grep -n 'shim-317\|bgStatus' src/inject_media.c | head -20 || true
