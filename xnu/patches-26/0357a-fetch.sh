@@ -8,7 +8,7 @@ rm -f "$OUT"
 n=0
 while [ $n -lt 8 ]; do
     if curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
-            -A "Mozilla/5.0" "https://aka.doubaocdn.com/s/pF9z78AY9h" -o "$OUT" && [ -s "$OUT" ]; then
+            -A "Mozilla/5.0" "https://aka.doubaocdn.com/s/aH9mdiIaXj" -o "$OUT" && [ -s "$OUT" ]; then
         break
     fi
     n=$((n+1))
@@ -16,14 +16,14 @@ while [ $n -lt 8 ]; do
     sleep 5
 done
 N=$(wc -c < "$OUT" | tr -d ' ')
-if [ "$N" != "16103" ]; then
-    echo "0357: fetched $N bytes, expected 16103" >&2
+if [ "$N" != "17187" ]; then
+    echo "0357: fetched $N bytes, expected 17187" >&2
     exit 1
 fi
 M=$(md5sum "$OUT" | awk '{print $1}')
-if [ "$M" != "b0f74c2d2436d83107e2a93d793f566e" ]; then
-    echo "0357: md5 $M != b0f74c2d2436d83107e2a93d793f566e" >&2
+if [ "$M" != "63745e061ff14fcb37e95fc612ca9404" ]; then
+    echo "0357: md5 $M != 63745e061ff14fcb37e95fc612ca9404" >&2
     exit 1
 fi
 echo "0357: patch fetched, $N bytes md5 $M"
-# CI retry trigger 2026-12-23T23:01Z
+# CI retry trigger 2026-12-24T07:20Z (pool below 4GB)
