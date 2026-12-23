@@ -940,6 +940,105 @@ static void bridge_run(void)
     }
 }
 
+/* ---- raphael baseband/NVM helpers ---- */
+/* Stock adapter address from Android /data/misc/bluedroid/bt_config.conf (20:f4:78:01:4b:24).
+   Can be overridden by /private/var/local/bt/bdaddr (one text MAC per line). */
+#define RAPHAEL_BT_MAC_DEFAULT "20:f4:78:01:4b:24"
+
+static int parse_mac6(const char *s, unsigned char out[6])
+{
+    unsigned int b[6];
+    if (!s) return -1;
+    if (sscanf(s, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6)
+        return -1;
+    for (int i = 0; i < 6; i++) {
+        if (b[i] > 0xff) return -1;
+        out[i] = (unsigned char)b[i];
+    }
+    return 0;
+}
+
+static int load_bt_mac(unsigned char out[6])
+{
+    static const char *paths[] = {
+        "/private/var/local/bt/bdaddr",
+        "/var/local/bt/bdaddr",
+    };
+    char line[128];
+    if (parse_mac6(RAPHAEL_BT_MAC_DEFAULT, out) < 0) return -1;
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        FILE *f = fopen(paths[i], "r");
+        if (!f) continue;
+        if (fgets(line, sizeof(line), f) && parse_mac6(line, out) == 0) {
+            fclose(f);
+            logmsg("BD_ADDR source %s -> %02x:%02x:%02x:%02x:%02x:%02x",
+                   paths[i], out[0], out[1], out[2], out[3], out[4], out[5]);
+            return 0;
+        }
+        fclose(f);
+    }
+    logmsg("BD_ADDR default -> %02x:%02x:%02x:%02x:%02x:%02x",
+           out[0], out[1], out[2], out[3], out[4], out[5]);
+    return 0;
+}
+
+/* EDL_GET_BID_REQ_CMD (0x23) via EDL_PATCH_CMD_OPCODE 0xfc00.  WCN3990 can answer
+   either as vendor event 0xff or as command-complete 0x0e; accept both. */
+static int qca_read_board_id(void)
+{
+    unsigned char cmd[5] = { 0x01, 0x00, 0xfc, 0x01, 0x23 };
+    unsigned char ev[64];
+    if (uart_tx(cmd, 5) < 0) return -1;
+    uint64_t t0 = now_ms();
+    while ((int)(now_ms() - t0) < 1500) {
+        int ml = (int)sizeof(ev);
+        if (wait_ev(300, -1, -1, -1, ev, &ml) < 0)
+            continue;
+        if (ml < 6) continue;
+        int evt = ev[1] & 0xff;
+        if (evt == 0x0e && ml >= 11) {
+            int op = (ev[4] & 0xff) | ((ev[5] & 0xff) << 8);
+            if (op == 0xfc00 && (ev[6] & 0xff) == 0 && (ev[7] & 0xff) == 0x23) {
+                int bid = ((ev[9] & 0xff) << 8) | (ev[10] & 0xff);
+                logmsg("BOARD_ID(cmd_complete) bid=0x%04x", bid);
+                return bid;
+            }
+        } else if (evt == 0xff && ml >= 8) {
+            if ((ev[3] & 0xff) == 0 && (ev[4] & 0xff) == 0x23) {
+                int bid = ((ev[6] & 0xff) << 8) | (ev[7] & 0xff);
+                logmsg("BOARD_ID(vendor_evt) bid=0x%04x", bid);
+                return bid;
+            }
+        }
+    }
+    logmsg("BOARD_ID: no response, using generic crnv21.bin");
+    return -1;
+}
+
+static unsigned char *load_nvm_file(int board_id, int *nsize)
+{
+    char path[160];
+    unsigned char *buf = NULL;
+    if (board_id >= 0 && board_id <= 0xff) {
+        unsigned int b = (unsigned int)board_id;
+        snprintf(path, sizeof(path), "/private/var/local/bt/crnv21.b%02x", b);
+        buf = load_file(path, nsize);
+        if (!buf) {
+            snprintf(path, sizeof(path), "/var/local/bt/crnv21.b%02x", b);
+            buf = load_file(path, nsize);
+        }
+        if (buf) {
+            logmsg("NVM board file crnv21.b%02x (%d bytes)", b, *nsize);
+            return buf;
+        }
+        logmsg("NVM board file crnv21.b%02x not present, fallback crnv21.bin", b);
+    }
+    buf = load_file("/private/var/local/bt/crnv21.bin", nsize);
+    if (!buf) buf = load_file("/var/local/bt/crnv21.bin", nsize);
+    if (buf) logmsg("NVM generic file crnv21.bin (%d bytes)", *nsize);
+    return buf;
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
@@ -1027,19 +1126,31 @@ int main(int argc, char **argv)
     }
     if (vendor_tlv_download("PATCH", patchbuf, psize, dmode, 0) < 0) { logmsg("PATCH failed"); return 5; }
 
+    /* 2b. board id (WCN3990 answers 0x23; used to pick crnv21.bXX) */
+    int board_id = qca_read_board_id();
+
     /* 3. NVM download */
     usleep(20000);
     int nsize = 0;
-    unsigned char *nvmbuf = load_file("/private/var/local/bt/crnv21.bin", &nsize);
-    if (!nvmbuf) nvmbuf = load_file("/var/local/bt/crnv21.bin", &nsize);
+    unsigned char *nvmbuf = load_nvm_file(board_id, &nsize);
     if (!nvmbuf) { logmsg("no nvm file"); return 6; }
-    int patched_hci = 0, patched_ds = 0, nt = 0;
+    unsigned char bt_mac[6];
+    if (load_bt_mac(bt_mac) < 0) return 8;
+    unsigned char bt_mac_le[6];
+    for (int i = 0; i < 6; i++) bt_mac_le[i] = bt_mac[5 - i];
+    int patched_hci = 0, patched_ds = 0, patched_bd = 0, nt = 0;
     size_t noff = 8;
     while (noff + 12 <= (size_t)nsize) {
         uint16_t id = (uint16_t)(nvmbuf[noff] | (nvmbuf[noff + 1] << 8));
         uint16_t tlen = (uint16_t)(nvmbuf[noff + 2] | (nvmbuf[noff + 3] << 8));
         if (noff + 12 + tlen > (size_t)nsize) break;
-        if (id == 17 && tlen >= 3) {
+        if (id == 2 && tlen == 6) {
+            unsigned char *d = nvmbuf + noff + 12;
+            logmsg("NVM tag BD_ADDR old=%02x %02x %02x %02x %02x %02x", d[0], d[1], d[2], d[3], d[4], d[5]);
+            memcpy(d, bt_mac_le, 6);
+            patched_bd++;
+            logmsg("NVM tag BD_ADDR new=%02x %02x %02x %02x %02x %02x", d[0], d[1], d[2], d[3], d[4], d[5]);
+        } else if (id == 17 && tlen >= 3) {
             unsigned char *d = nvmbuf + noff + 12;
             logmsg("NVM tag HCI at %zu old=%02x %02x %02x", noff, d[0], d[1], d[2]);
             d[0] &= (unsigned char)~0x80; d[2] = 0x0e; patched_hci++;
@@ -1049,8 +1160,9 @@ int main(int argc, char **argv)
         }
         nt++; noff += 12 + tlen;
     }
-    logmsg("NVM size=%d tags=%d end=%zu hci=%d ds=%d IBS=off deep=off (raphael_bt_ibs=0 upstream default)", nsize, nt, noff, patched_hci, patched_ds);
+    logmsg("NVM size=%d tags=%d end=%zu hci=%d ds=%d bd=%d IBS=off deep=off (raphael_bt_ibs=0 upstream default)", nsize, nt, noff, patched_hci, patched_ds, patched_bd);
     if (!patched_hci) logmsg("WARN: HCI tag not found in NVM");
+    if (!patched_bd) logmsg("WARN: BD_ADDR tag not found in NVM");
     if (vendor_tlv_download("NVM", nvmbuf, nsize, 0, 1) < 0) { logmsg("NVM failed"); return 7; }
 
     /* 4. HCI Reset at 3M */

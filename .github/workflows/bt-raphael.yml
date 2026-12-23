@@ -1,0 +1,63 @@
+name: bt-raphael
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ci/bt-raphael']
+    paths:
+      - "phone/bt/btbridge.c"
+      - "phone/bt/btvirt.c"
+      - ".github/workflows/bt-raphael.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bt-raphael-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build btbridge (arm64 iOS 16)
+        run: |
+          set -e
+          mkdir -p phone/bt/out
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -o phone/bt/out/btbridge phone/bt/btbridge.c
+          codesign -f -s - phone/bt/out/btbridge
+          file phone/bt/out/btbridge
+          ls -la phone/bt/out/btbridge
+
+      - name: Build libbtvirt (arm64e iOS 16)
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -dynamiclib -install_name /usr/local/lib/libbtvirt.dylib -o phone/bt/out/libbtvirt.dylib phone/bt/btvirt.c
+          codesign -f -s - phone/bt/out/libbtvirt.dylib
+          file phone/bt/out/libbtvirt.dylib
+          ls -la phone/bt/out/libbtvirt.dylib
+
+      - name: Checksums
+        run: |
+          shasum -a 256 phone/bt/out/btbridge phone/bt/out/libbtvirt.dylib | tee phone/bt/out/SHA256SUMS
+
+      - name: Publish bt-raphael release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          cd phone/bt/out
+          gh release create "bt-raphael-${GITHUB_RUN_NUMBER}" btbridge libbtvirt.dylib SHA256SUMS \
+            --title "bt-raphael-${GITHUB_RUN_NUMBER}" \
+            --notes "raphael BT bridge: board-id NVM selection (crnv21.bXX), real BD_ADDR tag 2 patch, IBS/deep-sleep off"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bt-raphael
+          path: phone/bt/out/
+          if-no-files-found: error
