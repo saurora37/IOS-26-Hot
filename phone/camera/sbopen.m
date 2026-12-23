@@ -1,17 +1,13 @@
 /*
- * libsbopen.dylib v9:
- * 339s showed that the 339g synthetic sequence fails in the first ~100s of
- * boot (SpringBoard main thread busy/stalled) but succeeds when replayed at
- * system uptime ~194s (PID 362 round): longpress 895,1417 started camera
- * prewarm and tap 649,1278 ran Camera, which then opened a capture graph.
- * v9 therefore does NOT call dismissSearchView / UI APIs (off-main UIKit
- * calls crashed SpringBoard) and replays the exact 339g gesture timeline at
- * SpringBoard ctor +160s (kernel uptime ~195s):
- *   +160.0s swipe up   451,2339 -> 532,698  300ms
- *   +162.5s swipe down 820,105  -> 876,648  300ms
- *   +165.7s longpress  895,1417 held 630ms
- *   +169.7s tap        649,1278 (Camera)
- *   +176s / +184s main-queue camera isRunning check; retry tap if not running.
+ * libsbopen.dylib v12:
+ *  - +160s: unlock swipe 451,2339 -> 532,698 (proven isUILocked=0 in 342d/342e)
+ *  - +166s (main queue): SBApplicationController.cameraApplication ->
+ *    launchFromIcon:location:context: with the Camera icon from SBIconModel
+ *    (normal SpringBoard launch, no control-center movie shortcut)
+ *  - +171s: retry launch if still not running
+ *  - +178s: report isRunning/isFrontmost
+ * All UIKit/SpringBoard work runs on the main queue (v8's off-main UIKit
+ * calls crashed SpringBoard).
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -44,22 +40,62 @@ sblog(const char *fmt, ...)
 	}
 }
 
+static id
+sb_msg0(id obj, const char *selname)
+{
+	if (obj == nil)
+		return nil;
+	SEL s = sel_registerName(selname);
+	if (![obj respondsToSelector:s])
+		return nil;
+	return ((id (*)(id, SEL))objc_msgSend)(obj, s);
+}
+
+static id
+sb_shared_from(const char *clsname, const char *n1, const char *n2)
+{
+	Class c = objc_getClass(clsname);
+	if (c == Nil)
+		return nil;
+	const char *names[] = { n1, n2, NULL };
+	for (int i = 0; names[i]; i++) {
+		SEL s = sel_registerName(names[i]);
+		if (class_getClassMethod(c, s) != NULL) {
+			id r = ((id (*)(id, SEL))objc_msgSend)((id)c, s);
+			if (r != nil)
+				return r;
+		}
+	}
+	return nil;
+}
+
+static void
+dump_sels(const char *clsname, const char *filter)
+{
+	Class c = objc_getClass(clsname);
+	if (c == Nil) {
+		sblog("SELS %s not found", clsname);
+		return;
+	}
+	unsigned int n = 0;
+	Method *list = class_copyMethodList(c, &n);
+	int shown = 0;
+	for (unsigned int i = 0; i < n && shown < 80; i++) {
+		const char *nm = sel_getName(method_getName(list[i]));
+		if (filter == NULL || strstr(nm, filter) != NULL) {
+			sblog("SELS %s %s", clsname, nm);
+			shown++;
+		}
+	}
+	if (list != NULL)
+		free(list);
+	sblog("SELS %s total=%u shown=%d", clsname, n, shown);
+}
+
 static void
 log_lock_state(const char *tag)
 {
-	Class cls = objc_getClass("SBLockScreenManager");
-	id mgr = nil;
-	if (cls != Nil) {
-		const char *names[] = { "sharedInstance", "sharedInstanceIfExists", NULL };
-		for (int i = 0; names[i]; i++) {
-			SEL s = sel_registerName(names[i]);
-			if (class_getClassMethod(cls, s) != NULL) {
-				mgr = ((id (*)(id, SEL))objc_msgSend)((id)cls, s);
-				if (mgr != nil)
-					break;
-			}
-		}
-	}
+	id mgr = sb_shared_from("SBLockScreenManager", "sharedInstance", "sharedInstanceIfExists");
 	int uilocked = -2;
 	if (mgr != nil) {
 		SEL s2 = sel_registerName("isUILocked");
@@ -67,6 +103,23 @@ log_lock_state(const char *tag)
 			uilocked = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, s2) ? 1 : 0;
 	}
 	sblog("LOCK %s mgr=%p isUILocked=%d", tag, mgr, uilocked);
+}
+
+static int
+camera_running(void)
+{
+	id ctrl = sb_shared_from("SBApplicationController", "sharedInstance", "sharedInstanceIfExists");
+	id cam = ctrl ? sb_msg0(ctrl, "cameraApplication") : nil;
+	int running = -2, front = -2;
+	if (cam != nil) {
+		SEL sr = sel_registerName("isRunning"), sf = sel_registerName("isFrontmost");
+		if ([cam respondsToSelector:sr])
+			running = ((BOOL (*)(id, SEL))objc_msgSend)(cam, sr) ? 1 : 0;
+		if ([cam respondsToSelector:sf])
+			front = ((BOOL (*)(id, SEL))objc_msgSend)(cam, sf) ? 1 : 0;
+	}
+	sblog("CHECK cam=%p running=%d frontmost=%d", cam, running, front);
+	return running;
 }
 
 static int
@@ -88,60 +141,90 @@ udp_send_cmd(const char *cmd)
 	return (int)n;
 }
 
-static id
-sb_msg0(id obj, const char *selname)
+static void
+try_launch_on_main(const char *tag)
 {
-	if (obj == nil)
-		return nil;
-	SEL s = sel_registerName(selname);
-	if (![obj respondsToSelector:s])
-		return nil;
-	return ((id (*)(id, SEL))objc_msgSend)(obj, s);
-}
-
-static int
-camera_running(void)
-{
-	id ctrl = nil;
-	Class cls = objc_getClass("SBApplicationController");
-	if (cls != Nil) {
-		const char *names[] = { "sharedInstance", "sharedInstanceIfExists", NULL };
-		for (int i = 0; names[i]; i++) {
-			SEL s = sel_registerName(names[i]);
-			if (class_getClassMethod(cls, s) != NULL) {
-				ctrl = ((id (*)(id, SEL))objc_msgSend)((id)cls, s);
-				if (ctrl != nil)
-					break;
+	@try {
+		@autoreleasepool {
+			log_lock_state(tag);
+			int running = camera_running();
+			if (running == 1) {
+				sblog("LAUNCH %s camera already running -> no launch", tag);
+				return;
+			}
+			id ctrl = sb_shared_from("SBApplicationController", "sharedInstance", "sharedInstanceIfExists");
+			id cam = ctrl ? sb_msg0(ctrl, "cameraApplication") : nil;
+			id iconCtrl = sb_shared_from("SBIconController", "sharedInstance", "sharedInstanceIfExists");
+			id model = iconCtrl ? sb_msg0(iconCtrl, "iconModel") : nil;
+			sblog("LAUNCH %s ctrl=%p cam=%p iconCtrl=%p model=%p", tag, ctrl, cam, iconCtrl, model);
+			id icon = nil;
+			if (model != nil) {
+				const char *sels[] = {
+					"applicationIconForBundleIdentifier:createIfNeeded:",
+					"applicationIconForBundleIdentifier:",
+					"leafIconForIdentifier:",
+					"iconWithIdentifier:",
+					NULL
+				};
+				for (int k = 0; sels[k]; k++) {
+					SEL s = sel_registerName(sels[k]);
+					if (![model respondsToSelector:s])
+						continue;
+					if (strstr(sels[k], "createIfNeeded"))
+						icon = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(model, s, @"com.apple.camera", YES);
+					else
+						icon = ((id (*)(id, SEL, id))objc_msgSend)(model, s, @"com.apple.camera");
+					sblog("LAUNCH %s lookup %s -> %p class=%s", tag, sels[k], icon,
+					    icon ? class_getName(object_getClass(icon)) : "nil");
+					if (icon != nil)
+						break;
+				}
+			}
+			if (cam == nil) {
+				sblog("LAUNCH %s no cameraApplication", tag);
+				return;
+			}
+			BOOL ok = NO;
+			SEL s1 = sel_registerName("launchFromIcon:location:context:");
+			if ([cam respondsToSelector:s1]) {
+				@try {
+					ok = ((BOOL (*)(id, SEL, id, long, id))objc_msgSend)(cam, s1, icon, (long)0, nil);
+				} @catch (id e) {
+					sblog("LAUNCH %s launchFromIcon EXC %s", tag, [[e description] UTF8String]);
+				}
+				sblog("LAUNCH %s launchFromIcon icon=%p ok=%d", tag, icon, ok);
+			} else {
+				sblog("LAUNCH %s no launchFromIcon selector", tag);
+			}
+			if (!ok) {
+				SEL s2 = sel_registerName("icon:launchFromLocation:context:");
+				if ([cam respondsToSelector:s2]) {
+					@try {
+						ok = ((BOOL (*)(id, SEL, id, long, id))objc_msgSend)(cam, s2, icon, (long)0, nil);
+					} @catch (id e) {
+						sblog("LAUNCH %s icon:launchFromLocation EXC %s", tag, [[e description] UTF8String]);
+					}
+					sblog("LAUNCH %s icon:launchFromLocation ok=%d", tag, ok);
+				}
 			}
 		}
+	} @catch (id e) {
+		sblog("LAUNCH %s outer EXC %s", tag, [[e description] UTF8String]);
 	}
-	id cam = ctrl ? sb_msg0(ctrl, "cameraApplication") : nil;
-	int running = -2, front = -2;
-	if (cam != nil) {
-		SEL sr = sel_registerName("isRunning"), sf = sel_registerName("isFrontmost");
-		if ([cam respondsToSelector:sr])
-			running = ((BOOL (*)(id, SEL))objc_msgSend)(cam, sr) ? 1 : 0;
-		if ([cam respondsToSelector:sf])
-			front = ((BOOL (*)(id, SEL))objc_msgSend)(cam, sf) ? 1 : 0;
-	}
-	sblog("CHECK cam=%p running=%d frontmost=%d", cam, running, front);
-	return running;
 }
 
 static void
-check_or_retry(const char *tag)
+on_main(const char *tag, void (^blk)(void))
 {
 	dispatch_async(dispatch_get_main_queue(), ^{
 		@try {
 			@autoreleasepool {
-				int r = camera_running();
-				if (r != 1) {
-					sblog("CHECK %s not running -> retry tap 649,1278", tag);
-					udp_send_cmd("tap 649 1278");
-				}
+				sblog("MAIN enter %s", tag);
+				blk();
+				sblog("MAIN exit %s", tag);
 			}
 		} @catch (id e) {
-			sblog("CHECK %s EXC %s", tag, [[e description] UTF8String]);
+			sblog("MAIN %s EXC %s", tag, [[e description] UTF8String]);
 		}
 	});
 }
@@ -150,7 +233,8 @@ __attribute__((constructor)) static void
 sbopen_init(void)
 {
 	const char *prog = getprogname() ? getprogname() : "?";
-	sblog("ctor pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
+	sblog("ctor v12 pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
+
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		@autoreleasepool {
@@ -158,40 +242,26 @@ sbopen_init(void)
 			udp_send_cmd("swipe 451 2339 532 698 300");
 		}
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(162.5 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(166 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-		@autoreleasepool {
-			log_lock_state("before-swipe-down");
-			udp_send_cmd("swipe 820 105 876 648 300");
-		}
+		on_main("t166", ^{
+			dump_sels("SBIconModel", "Icon");
+			dump_sels("SBIconModel", "icon");
+			dump_sels("SBIconController", "launch");
+			try_launch_on_main("t166");
+		});
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(165.7 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(171 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-		@autoreleasepool {
-			log_lock_state("before-longpress");
-			udp_send_cmd("swipe 895 1417 895 1417 630");
-		}
+		on_main("t171", ^{
+			try_launch_on_main("t171");
+		});
 	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(169.7 * NSEC_PER_SEC)),
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(178 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-		@autoreleasepool {
-			log_lock_state("before-tap-camera");
-			udp_send_cmd("tap 649 1278");
-		}
-	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(176 * NSEC_PER_SEC)),
-	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-		check_or_retry("t176");
-	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(184 * NSEC_PER_SEC)),
-	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-		dispatch_async(dispatch_get_main_queue(), ^{
-			@try {
-				@autoreleasepool {
-					camera_running();
-				}
-			} @catch (id e) {
-			}
+		on_main("t178", ^{
+			log_lock_state("t178");
+			camera_running();
 		});
 	});
 }
