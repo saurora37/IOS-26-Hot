@@ -1,10 +1,6 @@
 /*
- * libsbopen.dylib v16 (Camera-launch exploration):
- *  - +150s: unlock swipe 451,2339 -> 532,698
- *  - +156s: swipe down to open Control Center
- *  - +159s: long-press CC camera tile 895,1417 (630ms) to show its menu
- *  - +162s (main): dump SBControlCenterWindow full view tree (class/frame/label/id/ctl)
- *  - +180s: report lock state
+ * libsbopen.dylib v18: unlock; open CC; longpress camera tile; dump CC tree;
+ * try LSApplicationWorkspace openApplicationWithBundleID and UIApplication openURL camera://
  */
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -64,7 +60,7 @@ log_lock_state(const char *tag)
 	if (mgr != nil) {
 		SEL s2 = sel_registerName("isUILocked");
 		if ([mgr respondsToSelector:s2])
-			tuilocked = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, s2) ? 1 : 0;
+			uilocked = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, s2) ? 1 : 0;
 	}
 	sblog("LOCK %s mgr=%p isUILocked=%d", tag, mgr, uilocked);
 }
@@ -104,7 +100,7 @@ walk_cc(UIView *v, int depth, int is_cc)
 	const char *lb_s = [label UTF8String] ?: "";
 	const char *id_s = [ident UTF8String] ?: "";
 	const char *val_s = [val UTF8String] ?: "";
-	BOOL camish = [lb_s length] || [id_s length] || ctl;
+	BOOL camish = (lb_s[0] != 0) || (id_s[0] != 0) || ctl;
 	if (is_cc || camish) {
 		g_cc_count++;
 		CGRect f = [v convertRect:v.bounds toView:nil];
@@ -142,6 +138,38 @@ dump_cc_ui(void)
 }
 
 static void
+try_launch_camera(void)
+{
+	Class wscls = objc_getClass("LSApplicationWorkspace");
+	sblog("LAUNCH LSApplicationWorkspace=%p", wscls);
+	if (wscls != Nil) {
+		id ws = sb_shared_from("LSApplicationWorkspace", "defaultWorkspace", "sharedInstance");
+		sblog("LAUNCH defaultWorkspace=%p", ws);
+		if (ws != nil) {
+			SEL s = sel_registerName("openApplicationWithBundleID:");
+			if ([ws respondsToSelector:s]) {
+				BOOL ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, s, @"com.apple.camera");
+				sblog("LAUNCH openApplicationWithBundleID ok=%d", ok ? 1 : 0);
+			} else {
+				sblog("LAUNCH no openApplicationWithBundleID: selector");
+			}
+			SEL s2 = sel_registerName("openSensitiveURL:withOptions:");
+			if ([ws respondsToSelector:s2]) {
+				BOOL ok2 = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(ws, s2,
+				    [NSURL URLWithString:@"camera://"], nil);
+				sblog("LAUNCH openSensitiveURL camera:// ok=%d", ok2 ? 1 : 0);
+			}
+		}
+	}
+	UIApplication *app = [UIApplication sharedApplication];
+	SEL ou = sel_registerName("openURL:");
+	if ([app respondsToSelector:ou]) {
+		BOOL ok3 = ((BOOL (*)(id, SEL, id))objc_msgSend)(app, ou, [NSURL URLWithString:@"camera://"]);
+		sblog("LAUNCH UIApplication openURL ok=%d", ok3 ? 1 : 0);
+	}
+}
+
+static void
 on_main(const char *tag, void (^blk)(void))
 {
 	dispatch_async(dispatch_get_main_queue(), ^{
@@ -161,7 +189,7 @@ __attribute__((constructor)) static void
 sbopen_init(void)
 {
 	const char *prog = getprogname() ? getprogname() : "?";
-	sblog("ctor v16 pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
+	sblog("ctor v18 pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
 
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_SEC)),
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -188,6 +216,7 @@ sbopen_init(void)
 	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
 		on_main("t162-ccdump", ^{
 			dump_cc_ui();
+			try_launch_camera();
 		});
 	});
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_SEC)),
