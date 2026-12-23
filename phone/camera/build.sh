@@ -166,6 +166,13 @@ PYEOF
 python3 fix_346.py
 rm -f fix_346.py
 grep -q 'find_spare_source_output' src/inject_media.c || { echo 'shim-346 spare source missing'; exit 1; }
+# shim-347/348/349: retry late category methods, hook shared nextVideo, log nil connects, protect previewOutput
+python3 fix_347.py
+python3 fix_348.py
+python3 fix_349.py
+grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
+grep -q 'probe connect out=' src/inject_media.c || { echo 'shim-348 connect probe missing'; exit 1; }
+grep -q 'spare source picks non-preview output' src/inject_media.c || { echo 'shim-349 spare pick missing'; exit 1; }
 echo "=== inject_media probe diagnostics ==="
 md5sum src/inject_media.c
 grep -n 'shim-317\|bgStatus' src/inject_media.c | head -20 || true
