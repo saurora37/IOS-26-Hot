@@ -119,6 +119,53 @@ PYEOF
 python3 fix_345.py
 rm -f fix_345.py
 grep -q 'nextVideo fallback source videoCaptureOutput' src/inject_media.c || { echo 'shim-345 fallback missing'; exit 1; }
+# shim-346: reuse an unconsumed source node output when the first videoCaptureOutput is already consumed (movie pipeline)
+cat > fix_346.py <<'PYEOF'
+p = 'src/inject_media.c'
+s = open(p, 'r').read()
+anchor = 'static id\nhooked_next_video_output(id self, int device_type)'
+helper = '''static id
+find_spare_source_output(id self, id current)
+{
+    id source = *(id *)((char *)self + 0x48);
+    id outputs;
+    CFIndex n, i;
+
+    if (source == NULL) {
+        return nil;
+    }
+    outputs = ((id (*)(id, SEL))objc_msgSend)(source, sel_registerName("outputs"));
+    if (outputs == NULL || CFGetTypeID((CFTypeRef)outputs) != CFArrayGetTypeID()) {
+        say("hakios: mediaserverd: probe source outputs missing class=%s\\n",
+            outputs != NULL ? object_getClassName(outputs) : "(null)");
+        return nil;
+    }
+    n = CFArrayGetCount((CFArrayRef)outputs);
+    say("hakios: mediaserverd: probe source outputs count=%ld current=%p\\n", (long)n, current);
+    for (i = 0; i < n && i < 16; i++) {
+        id o = (id)CFArrayGetValueAtIndex((CFArrayRef)outputs, i);
+        id oc = bwoutput_consumer(o);
+        say("hakios: mediaserverd: probe   srcout[%ld] output=%p class=%s consumer=%p\\n", (long)i, o,
+            o != NULL ? object_getClassName(o) : "(null)", oc);
+        if (o != NULL && o != current && oc == NULL) {
+            return o;
+        }
+    }
+    return nil;
+}
+
+'''
+tail_old = '        if (spare != nil) {\n            say("hakios: mediaserverd: probe nextVideo dev=%d returns spare fanout output=%p instead of %p caller=%#lx\\n",\n                device_type, spare, output, (unsigned long)((uintptr_t)__builtin_return_address(0) - slide));\n            return spare;\n        }\n        return output;'
+tail_new = '        if (spare != nil) {\n            say("hakios: mediaserverd: probe nextVideo dev=%d returns spare fanout output=%p instead of %p caller=%#lx\\n",\n                device_type, spare, output, (unsigned long)((uintptr_t)__builtin_return_address(0) - slide));\n            return spare;\n        }\n        if (bwoutput_consumer(output) != NULL) {\n            spare = find_spare_source_output(self, output);\n            if (spare != nil) {\n                say("hakios: mediaserverd: probe nextVideo dev=%d returns spare source output=%p instead of %p caller=%#lx\\n",\n                    device_type, spare, output, (unsigned long)((uintptr_t)__builtin_return_address(0) - slide));\n                return spare;\n            }\n        }\n        return output;'
+if 'find_spare_source_output' not in s:
+    i = s.index(anchor)
+    s = s[:i] + helper + s[i:]
+    s = s.replace(tail_old, tail_new, 1)
+    open(p, 'w').write(s)
+PYEOF
+python3 fix_346.py
+rm -f fix_346.py
+grep -q 'find_spare_source_output' src/inject_media.c || { echo 'shim-346 spare source missing'; exit 1; }
 echo "=== inject_media probe diagnostics ==="
 md5sum src/inject_media.c
 grep -n 'shim-317\|bgStatus' src/inject_media.c | head -20 || true
