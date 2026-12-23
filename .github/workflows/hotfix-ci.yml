@@ -31,11 +31,21 @@ jobs:
           echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-          if [ ! -d "$(brew --prefix llvm 2>/dev/null)/bin" ]; then
+          LLVM_AS=""
+          for c in "$(xcrun -f llvm-as 2>/dev/null || true)" /usr/local/opt/llvm/bin/llvm-as /opt/homebrew/opt/llvm/bin/llvm-as; do
+            if [ -n "$c" ] && [ -x "$c" ]; then LLVM_AS="$c"; break; fi
+          done
+          if [ -z "$LLVM_AS" ]; then
+            LLVM_AS=$(find "$DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin" -name llvm-as -print -quit 2>/dev/null || true)
+          fi
+          if [ -z "$LLVM_AS" ]; then
+            echo "llvm-as not found; installing llvm"
             brew install llvm
+            LLVM_AS="$(brew --prefix llvm)/bin/llvm-as"
           fi
           sudo mkdir -p /opt/homebrew/opt/llvm/bin
-          sudo ln -sf "$(brew --prefix llvm)/bin/llvm-as" /opt/homebrew/opt/llvm/bin/llvm-as
+          sudo ln -sf "$LLVM_AS" /opt/homebrew/opt/llvm/bin/llvm-as
+          "$LLVM_AS" --version | head -2
           chmod +x work/userland/bin/ios-cc phone/metal2/build.sh phone/cellular/build.sh
       - name: Build metal2vulkan bridge
         run: |
