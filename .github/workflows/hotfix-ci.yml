@@ -32,16 +32,15 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           LLVM_AS=""
-          for c in "$(xcrun -f llvm-as 2>/dev/null || true)" /usr/local/opt/llvm/bin/llvm-as /opt/homebrew/opt/llvm/bin/llvm-as; do
+          for c in "$(xcrun -f llvm-as 2>/dev/null || true)" /usr/local/opt/llvm@22/bin/llvm-as /usr/local/opt/llvm@18/bin/llvm-as /usr/local/opt/llvm/bin/llvm-as /opt/homebrew/opt/llvm/bin/llvm-as; do
             if [ -n "$c" ] && [ -x "$c" ]; then LLVM_AS="$c"; break; fi
           done
           if [ -z "$LLVM_AS" ]; then
-            LLVM_AS=$(find "$DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin" -name llvm-as -print -quit 2>/dev/null || true)
+            LLVM_AS=$(find /usr/local/Cellar /usr/local/opt /Applications/Xcode_*.app/Contents/Developer/Toolchains -name llvm-as -type f 2>/dev/null | head -1 || true)
           fi
           if [ -z "$LLVM_AS" ]; then
-            echo "llvm-as not found; installing llvm"
-            brew install llvm
-            LLVM_AS="$(brew --prefix llvm)/bin/llvm-as"
+            echo "llvm-as not found"
+            exit 1
           fi
           sudo mkdir -p /opt/homebrew/opt/llvm/bin
           sudo ln -sf "$LLVM_AS" /opt/homebrew/opt/llvm/bin/llvm-as
