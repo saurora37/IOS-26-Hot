@@ -1,0 +1,26 @@
+name: cellcheck
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build cellular + gnssd
+        run: |
+          set -o pipefail
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          chmod +x work/userland/bin/ios-cc phone/cellular/build.sh
+          sh phone/cellular/build.sh
+      - name: Upload
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cellular-341
+          path: |
+            phone/cellular/out/gnssd
+            phone/cellular/out/cellulard
+            phone/cellular/out/qmicli
