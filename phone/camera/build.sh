@@ -174,6 +174,8 @@ python3 fix_350.py
 python3 fix_351.py
 python3 fix_352.py
 python3 fix_353.py
+python3 fix_354.py
+grep -q 'skipping PrimaryScaler' src/camera_device.c || { echo 'fix_354 fps skip missing'; exit 1; }
 grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
 grep -q 'probe connect out=' src/inject_media.c || { echo 'shim-348 connect probe missing'; exit 1; }
 grep -q 'spare source picks preview output' src/inject_media.c || { echo 'shim-350 preview spare pick missing'; exit 1; }
