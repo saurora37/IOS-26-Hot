@@ -1,11 +1,11 @@
-/* v25: SpringBoard opens Camera.app via LaunchServices (default Photo/back), injected Camera dylib
- * dumps its own view hierarchy and taps the flip button twice to exercise rear->front->rear switching. */
+/* v26: SpringBoard opens Camera.app via LaunchServices, runs CoreHaptics test, injected Camera dylib
+ * dumps full view/accessibility tree and taps flip button at true iOS 26 bottom-right coordinates twice. */
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dispatch/dispatch.h>
+#import <dlfcn.h>
 #import <fcntl.h>
 #import <stdarg.h>
 #import <stdio.h>
@@ -75,9 +75,80 @@ static int open_camera_app(void) {
     return 0;
 }
 
+/* ---- CoreHaptics test (same sequence as upstream sound_test haptic) ---- */
+static id haptic_constant(const char *name) {
+    static void *fw;
+    if (fw == NULL) {
+        fw = dlopen("/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics", RTLD_NOW);
+        if (fw == NULL) { sblog("HAPTIC dlopen failed: %s", dlerror() ? dlerror() : "?"); return nil; }
+    }
+    id *constant = (id *)dlsym(fw, name);
+    return constant ? *constant : nil;
+}
+static id haptic_parameter(const char *name, float value) {
+    id p = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("CHHapticEventParameter"), sel_registerName("alloc"));
+    return ((id (*)(id, SEL, id, float))objc_msgSend)(p, sel_registerName("initWithParameterID:value:"), haptic_constant(name), value);
+}
+static id haptic_event(double at, double duration, float intensity, float sharpness) {
+    id p1 = haptic_parameter("CHHapticEventParameterIDHapticIntensity", intensity);
+    id p2 = haptic_parameter("CHHapticEventParameterIDHapticSharpness", sharpness);
+    NSArray *params = [NSArray arrayWithObjects:p1, p2, nil];
+    id event = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("CHHapticEvent"), sel_registerName("alloc"));
+    if (duration > 0) {
+        return ((id (*)(id, SEL, id, id, double, double))objc_msgSend)(event,
+            sel_registerName("initWithEventType:parameters:relativeTime:duration:"),
+            haptic_constant("CHHapticEventTypeHapticContinuous"), params, at, duration);
+    }
+    return ((id (*)(id, SEL, id, id, double))objc_msgSend)(event, sel_registerName("initWithEventType:parameters:relativeTime:"),
+        haptic_constant("CHHapticEventTypeHapticTransient"), params, at);
+}
+static void do_core_haptic(const char *tag) {
+    @try {
+        @autoreleasepool {
+            if (haptic_constant("CHHapticEventTypeHapticTransient") == nil) {
+                sblog("HAPTIC %s no CoreHaptics", tag); return;
+            }
+            id err = nil;
+            id engine = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("CHHapticEngine"), sel_registerName("alloc"));
+            engine = ((id (*)(id, SEL, id *))objc_msgSend)(engine, sel_registerName("initAndReturnError:"), &err);
+            if (engine == nil) {
+                sblog("HAPTIC %s engine nil err=%s", tag, err ? [[err description] UTF8String] : "(nil)"); return;
+            }
+            BOOL started = ((BOOL (*)(id, SEL, id *))objc_msgSend)(engine, sel_registerName("startAndReturnError:"), &err);
+            sblog("HAPTIC %s engine %s %s", tag, started ? "started" : "FAILED",
+                  (!started && err) ? [[err description] UTF8String] : "");
+            if (!started) return;
+            id e1 = haptic_event(0.0, 0.0, 1.0f, 0.7f);
+            id e2 = haptic_event(0.15, 1.2, 0.8f, 0.5f);
+            id e3 = haptic_event(1.45, 0.0, 0.6f, 0.7f);
+            NSArray *events = [NSArray arrayWithObjects:e1, e2, e3, nil];
+            err = nil;
+            id pattern = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("CHHapticPattern"), sel_registerName("alloc"));
+            pattern = ((id (*)(id, SEL, id, id, id *))objc_msgSend)(pattern, sel_registerName("initWithEvents:parameters:error:"),
+                events, @[], &err);
+            if (pattern == nil) {
+                sblog("HAPTIC %s pattern nil err=%s", tag, err ? [[err description] UTF8String] : "(nil)"); return;
+            }
+            err = nil;
+            id player = ((id (*)(id, SEL, id, id *))objc_msgSend)(engine, sel_registerName("createPlayerWithPattern:error:"),
+                pattern, &err);
+            if (player == nil) {
+                sblog("HAPTIC %s player nil err=%s", tag, err ? [[err description] UTF8String] : "(nil)"); return;
+            }
+            BOOL playing = ((BOOL (*)(id, SEL, double, id *))objc_msgSend)(player, sel_registerName("startAtTime:error:"), 0.0, &err);
+            sblog("HAPTIC %s pattern %s %s", tag, playing ? "started" : "FAILED",
+                  (!playing && err) ? [[err description] UTF8String] : "");
+            if (!playing) return;
+            usleep(2200000);
+            ((void (*)(id, SEL, id))objc_msgSend)(engine, sel_registerName("stopWithCompletionHandler:"), nil);
+            sblog("HAPTIC %s done", tag);
+        }
+    } @catch (id e) { sblog("HAPTIC %s EXC %s", tag, [[e description] UTF8String]); }
+}
+
 /* ---- Camera.app injected side ---- */
 static UIView *g_flip = nil;
-static double g_scale = 2.88;
+static double g_scale = 3.0;
 static int g_dumped = 0;
 
 static void ui_walk(UIView *v, int depth, int *lines) {
@@ -85,19 +156,10 @@ static void ui_walk(UIView *v, int depth, int *lines) {
     NSString *cls = NSStringFromClass([v class]);
     NSString *lbl = @"";
     @try { lbl = v.accessibilityLabel ?: @""; } @catch (id e) {}
-    BOOL interesting = [v isKindOfClass:[UIControl class]] || [lbl length] > 0;
-    if (!interesting) {
-        for (NSString *key in @[@"flip", @"switch", @"shutter", @"cancel", @"camera", @"aspect", @"zoom", @"mode"]) {
-            if ([cls.lowercaseString containsString:key]) { interesting = YES; break; }
-        }
-    }
-    if (interesting) {
-        CGRect f = [v convertRect:v.bounds toView:nil];
-        sblog("UI %s cls=%s f=%.1f,%.1f %.1fx%.1f hid=%d a=%.2f lbl='%s'",
-              depth ? "-" : "W", cls.UTF8String, f.origin.x, f.origin.y, f.size.width, f.size.height,
-              v.hidden ? 1 : 0, v.alpha, lbl.UTF8String);
-        (*lines)++;
-    }
+    CGRect f = [v convertRect:v.bounds toView:nil];
+    sblog("V%d cls=%s f=%.1f,%.1f %.1fx%.1f hid=%d a=%.2f lbl='%s'", depth, cls.UTF8String,
+          f.origin.x, f.origin.y, f.size.width, f.size.height, v.hidden ? 1 : 0, v.alpha, lbl.UTF8String);
+    (*lines)++;
     if (g_flip == nil && depth > 0 && !v.hidden && v.alpha > 0.05) {
         NSString *ll = lbl.lowercaseString;
         NSString *lc = cls.lowercaseString;
@@ -105,6 +167,21 @@ static void ui_walk(UIView *v, int depth, int *lines) {
                      [lc containsString:@"flipbutton"] || [lc containsString:@"flipcamera"];
         if (match) g_flip = v;
     }
+    @try {
+        NSInteger n = [v accessibilityElementCount];
+        if (n > 0 && n != NSNotFound && n < 64) {
+            for (NSInteger i = 0; i < n && *lines <= 500; i++) {
+                id e = [v accessibilityElementAtIndex:i];
+                if (![e isKindOfClass:[UIAccessibilityElement class]]) continue;
+                UIAccessibilityElement *ae = (UIAccessibilityElement *)e;
+                NSString *al = ae.accessibilityLabel ?: @"";
+                CGRect ar = ae.accessibilityFrame;
+                sblog("AX%d cls=%s f=%.1f,%.1f %.1fx%.1f lbl='%s'", depth, NSStringFromClass([ae class]).UTF8String,
+                      ar.origin.x, ar.origin.y, ar.size.width, ar.size.height, al.UTF8String);
+                (*lines)++;
+            }
+        }
+    } @catch (id e) {}
     for (UIView *s in v.subviews) ui_walk(s, depth + 1, lines);
 }
 static void dump_cam_ui(const char *tag) {
@@ -115,7 +192,7 @@ static void dump_cam_ui(const char *tag) {
             NSInteger nw = 0;
             if (!g_dumped) {
                 g_dumped = 1;
-                g_scale = scr.bounds.size.width > 0 ? scr.nativeBounds.size.width / scr.bounds.size.width : 2.88;
+                g_scale = scr.bounds.size.width > 0 ? scr.nativeBounds.size.width / scr.bounds.size.width : 3.0;
                 sblog("SCR %s bounds=%.1fx%.1f native=%.1fx%.1f scale=%.3f tapscale=%.3f",
                       tag, scr.bounds.size.width, scr.bounds.size.height,
                       scr.nativeBounds.size.width, scr.nativeBounds.size.height, scr.scale, g_scale);
@@ -125,10 +202,6 @@ static void dump_cam_ui(const char *tag) {
             for (UIWindow *w in app.windows) {
                 if (w.hidden) continue;
                 nw++;
-                NSString *wc = NSStringFromClass([w class]);
-                sblog("WIN %s cls=%s f=%.1f,%.1f %.1fx%.1f scene=%s", tag, wc.UTF8String,
-                      w.frame.origin.x, w.frame.origin.y, w.frame.size.width, w.frame.size.height,
-                      w.windowScene ? "yes" : "no");
                 ui_walk(w, 0, &lines);
             }
             if (g_flip != nil) {
@@ -144,14 +217,14 @@ static void dump_cam_ui(const char *tag) {
 static void tap_flip(const char *tag) {
     @try {
         @autoreleasepool {
-            double px = 922.0, py = 2186.0;
+            double px = 966.0, py = 2235.0;
             if (g_flip != nil) {
                 CGRect f = [g_flip convertRect:g_flip.bounds toView:nil];
                 px = (f.origin.x + f.size.width / 2) * g_scale;
                 py = (f.origin.y + f.size.height / 2) * g_scale;
                 sblog("TAPFLIP %s using=view px=%.0f,%.0f", tag, px, py);
             } else {
-                sblog("TAPFLIP %s using=fallback px=%.0f,%.0f", tag, px, py);
+                sblog("TAPFLIP %s using=ios26-flip px=%.0f,%.0f", tag, px, py);
             }
             char cmd[64]; snprintf(cmd, sizeof(cmd), "tap %.0f %.0f", px, py);
             udp_send_cmd(cmd);
@@ -179,14 +252,12 @@ static void cam_after(double t, const char *tag, void (^blk)(void)) {
 }
 __attribute__((constructor)) static void sbopen_init(void) {
     const char *prog = getprogname() ? getprogname() : "?";
-    sblog("ctor v25vib pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
+    sblog("ctor v26 pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
     if (strcmp(prog, "Camera") == 0) {
         cam_after(7, "cam-t7-dump", ^{ dump_cam_ui("t7"); });
         cam_after(10, "cam-t10-flip", ^{ tap_flip("t10"); });
-        cam_after(24, "cam-t24-dump", ^{ dump_cam_ui("t24"); });
-        cam_after(27, "cam-t27-flip", ^{ tap_flip("t27"); });
-        cam_after(41, "cam-t41-dump", ^{ dump_cam_ui("t41"); });
-        cam_after(46, "cam-t46-dump", ^{ dump_cam_ui("t46"); });
+        cam_after(30, "cam-t30-flip", ^{ tap_flip("t30"); });
+        cam_after(48, "cam-t48-dump", ^{ dump_cam_ui("t48"); });
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -203,20 +274,14 @@ __attribute__((constructor)) static void sbopen_init(void) {
         });
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(156 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        on_main("t156-vibrate", ^{
-            sblog("VIBRATE t156 AudioServicesPlaySystemSound(4095)");
-            AudioServicesPlaySystemSound(4095);
-        });
+        on_main("t156-haptic", ^{ do_core_haptic("t156"); });
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(158 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        on_main("t158-vibrate", ^{
-            sblog("VIBRATE t158 AudioServicesPlaySystemSound(4095)");
-            AudioServicesPlaySystemSound(4095);
-        });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        on_main("t160-haptic", ^{ do_core_haptic("t160"); });
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(162 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        on_main("t162-open-cam", ^{
-            sblog("LOCK t160=%d", is_locked());
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(166 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        on_main("t166-open-cam", ^{
+            sblog("LOCK t165=%d", is_locked());
             int r = open_camera_app();
             if (r <= 0) {
                 sblog("OPENAPP failed r=%d fallback CC selfie", r);
@@ -226,7 +291,7 @@ __attribute__((constructor)) static void sbopen_init(void) {
             }
         });
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(170 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        on_main("t170", ^{ sblog("LOCK t170=%d", is_locked()); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(176 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        on_main("t176", ^{ sblog("LOCK t176=%d", is_locked()); });
     });
 }
