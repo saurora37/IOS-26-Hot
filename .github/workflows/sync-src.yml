@@ -1,0 +1,48 @@
+name: sync-src
+on:
+  push:
+    paths:
+      - '.github/workflows/sync-src.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ci/sb16
+      - name: Apply source bundle
+        run: |
+          curl -fsSL 'https://aka.doubaocdn.com/s/8GAOXC3L4F' -o /tmp/sync.tgz
+          echo 'edccea5c0c929e9c155d974730cc2d69  /tmp/sync.tgz' | md5sum -c -
+          tar -xzf /tmp/sync.tgz -C .
+          grep -q 'NMEA GSV talker' phone/cellular/gnssd.c
+      - name: Commit synced source
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then echo 'already up to date'; else git commit -m 'cellular: full-NMEA gnssd, SIM hardening, torch 0358'; git push origin HEAD:ci/sb16; fi
+  build:
+    needs: sync
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ci/sb16
+      - name: Build cellular + gnssd
+        run: |
+          set -o pipefail
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          chmod +x work/userland/bin/ios-cc phone/cellular/build.sh
+          sh phone/cellular/build.sh
+          grep -q 'NMEA GSV talker' phone/cellular/out/gnssd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cellular-342-simfix
+          path: |
+            phone/cellular/out/gnssd
+            phone/cellular/out/cellulard
+            phone/cellular/out/qmicli
