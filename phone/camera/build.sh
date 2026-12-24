@@ -199,7 +199,7 @@ codesign -f -s - out/camera_session
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -o out/open_camera open_camera.m
 strip -x out/open_camera
 codesign -f -s - out/open_camera
-"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen.m
+"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen.m
 strip -x out/libsbopen.dylib
 codesign -f -s - out/libsbopen.dylib
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework ImageIO -framework CoreGraphics -o out/heic_probe src/camera_heictest.m

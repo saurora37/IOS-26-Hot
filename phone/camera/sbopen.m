@@ -2,6 +2,7 @@
  * dumps its own view hierarchy and taps the flip button twice to exercise rear->front->rear switching. */
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dispatch/dispatch.h>
@@ -178,7 +179,7 @@ static void cam_after(double t, const char *tag, void (^blk)(void)) {
 }
 __attribute__((constructor)) static void sbopen_init(void) {
     const char *prog = getprogname() ? getprogname() : "?";
-    sblog("ctor v25 pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
+    sblog("ctor v25vib pid=%d uid=%d prog=%s", getpid(), getuid(), prog);
     if (strcmp(prog, "Camera") == 0) {
         cam_after(7, "cam-t7-dump", ^{ dump_cam_ui("t7"); });
         cam_after(10, "cam-t10-flip", ^{ tap_flip("t10"); });
@@ -201,8 +202,20 @@ __attribute__((constructor)) static void sbopen_init(void) {
             if (lk != 0) udp_send_cmd("swipe 540 2200 540 650 350");
         });
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        on_main("t160-open-cam", ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(156 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        on_main("t156-vibrate", ^{
+            sblog("VIBRATE t156 AudioServicesPlaySystemSound(4095)");
+            AudioServicesPlaySystemSound(4095);
+        });
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(158 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        on_main("t158-vibrate", ^{
+            sblog("VIBRATE t158 AudioServicesPlaySystemSound(4095)");
+            AudioServicesPlaySystemSound(4095);
+        });
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(162 * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        on_main("t162-open-cam", ^{
             sblog("LOCK t160=%d", is_locked());
             int r = open_camera_app();
             if (r <= 0) {
