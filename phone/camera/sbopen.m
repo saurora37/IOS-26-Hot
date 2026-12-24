@@ -82,8 +82,10 @@ static id haptic_constant(const char *name) {
         fw = dlopen("/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics", RTLD_NOW);
         if (fw == NULL) { sblog("HAPTIC dlopen failed: %s", dlerror() ? dlerror() : "?"); return nil; }
     }
-    id *constant = (id *)dlsym(fw, name);
-    return constant ? *constant : nil;
+    void *sym = dlsym(fw, name);
+    if (sym == NULL) return nil;
+    __unsafe_unretained id *constant = (__unsafe_unretained id *)sym;
+    return *constant;
 }
 static id haptic_parameter(const char *name, float value) {
     id p = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("CHHapticEventParameter"), sel_registerName("alloc"));
@@ -295,3 +297,4 @@ __attribute__((constructor)) static void sbopen_init(void) {
         on_main("t176", ^{ sblog("LOCK t176=%d", is_locked()); });
     });
 }
+
