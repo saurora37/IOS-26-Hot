@@ -4,11 +4,14 @@ on:
     paths:
       - '.github/workflows/sync-src.yml'
   workflow_dispatch:
+concurrency:
+  group: sync-src
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
