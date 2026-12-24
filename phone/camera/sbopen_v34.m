@@ -432,15 +432,16 @@ __attribute__((constructor)) static void sbopen_init(void) {
         int t;
         static const int ticks[] = { 60, 66, 74, 82, 90, 98, 106, 114, 122, 130, 138, 146, 154, 160 };
         for (t = 0; t < (int)(sizeof(ticks) / sizeof(ticks[0])); t++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(ticks[t] * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                char tag[24];
-                snprintf(tag, sizeof(tag), "t%d-keepalive", ticks[t]);
-                on_main(tag, ^{
+            const int tt = ticks[t];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(tt * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                on_main("keepalive", ^{
+                    char tag[24];
+                    snprintf(tag, sizeof(tag), "t%d-keepalive", tt);
                     int lk = is_locked();
                     sblog("LOCK %s=%d", tag, lk);
                     if (lk != 0) {
                         udp_send_cmd("swipe 451 2339 532 698 300");
-                    } else if (ticks[t] > 60) {
+                    } else if (tt > 60) {
                         udp_send_cmd("tap 540 30");
                     }
                 });
