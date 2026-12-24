@@ -13,3 +13,4 @@ N=$(wc -c < "$OUT" | tr -d ' ')
 M=$(md5sum "$OUT" | awk '{print $1}')
 [ "$M" = "a3767e719cd7d5b84c7327b4598fe837" ] || { echo "0360 bad md5 $M" >&2; exit 1; }
 echo "0360: fetched $N bytes md5 $M"
+# retrigger 2
