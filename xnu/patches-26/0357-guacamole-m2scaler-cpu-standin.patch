@@ -15,7 +15,7 @@ diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
 --- a/iokit/conf/files.arm64
 +++ b/iokit/conf/files.arm64
-@@ -19,5 +19,6 @@ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+@@ -19,4 +19,5 @@ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
  iokit/Kernel/arm/SweetAccelerator.cpp                            optional iokitcpp
  iokit/Kernel/arm/SweetAMFI.cpp                                   optional iokitcpp
 +iokit/Kernel/arm/SweetM2Scaler.cpp                               optional iokitcpp
