@@ -179,6 +179,8 @@ python3 fix_355.py
 grep -q 'firstFrame DEFERRED' src/inject_media.c || { echo 'fix_355 firstFrame deferral missing'; exit 1; }
 python3 fix_356.py
 grep -q 'Raphael audio skip' src/inject_media.c || { echo 'fix_356 audio skip missing'; exit 1; }
+python3 fix_357.py
+grep -q 'rear_as_front' src/camera_device.c || { echo 'fix_357 rear_as_front missing'; exit 1; }
 grep -q 'skipping PrimaryScaler' src/camera_device.c || { echo 'fix_354 fps skip missing'; exit 1; }
 grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
 grep -q 'probe connect out=' src/inject_media.c || { echo 'shim-348 connect probe missing'; exit 1; }
@@ -205,7 +207,7 @@ codesign -f -s - out/camera_session
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -o out/open_camera open_camera.m
 strip -x out/open_camera
 codesign -f -s - out/open_camera
-"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen.m
+"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen_v31.m
 strip -x out/libsbopen.dylib
 codesign -f -s - out/libsbopen.dylib
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework ImageIO -framework CoreGraphics -o out/heic_probe src/camera_heictest.m
