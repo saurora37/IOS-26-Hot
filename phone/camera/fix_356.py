@@ -134,5 +134,9 @@ cnew = '''	BOOL result;
 
 		if (output != NULL && *(id *)((char *)output + 0x10) != NULL) {'''
 s = s.replace(canchor, cnew, 1)
+fwd = 'static IMP original_bwgraph_connect;'
+if 'static bool raphael_output_is_skipped(id output);' not in s:
+    assert fwd in s, 'fix_356: fwd anchor missing'
+    s = s.replace(fwd, 'static bool raphael_output_is_skipped(id output);\nstatic bool raphael_is_audio_skipped(id node);\n\n' + fwd, 1)
 open(p, 'w', encoding='utf-8').write(s)
 print('fix_356 applied')
