@@ -184,6 +184,9 @@ grep -q 'fix_359: big picture out' src/inject_media.c || { echo 'fix_359 photo t
 grep -q 'fix_359: still metadata' src/camera_device.c || { echo 'fix_359 still metadata missing'; exit 1; }
 python3 fix_360.py
 grep -q 'fix_360: frames of the photograph' src/camera_device.c || { echo 'fix_360 still frames missing'; exit 1; }
+python3 fix_361.py
+grep -q 'fix_361: SensorID' src/camera_device.c || { echo 'fix_361 sensor id metadata missing'; exit 1; }
+grep -q 'fix361_say_render' src/inject_media.c || { echo 'fix_361 BWUBNode probe missing'; exit 1; }
 grep -q 'skipping PrimaryScaler' src/camera_device.c || { echo 'fix_354 fps skip missing'; exit 1; }
 grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
 grep -q 'probe connect out=' src/inject_media.c || { echo 'shim-348 connect probe missing'; exit 1; }
