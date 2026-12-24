@@ -177,6 +177,8 @@ python3 fix_353.py
 python3 fix_354.py
 python3 fix_355.py
 grep -q 'firstFrame DEFERRED' src/inject_media.c || { echo 'fix_355 firstFrame deferral missing'; exit 1; }
+python3 fix_356.py
+grep -q 'Raphael audio skip' src/inject_media.c || { echo 'fix_356 audio skip missing'; exit 1; }
 grep -q 'skipping PrimaryScaler' src/camera_device.c || { echo 'fix_354 fps skip missing'; exit 1; }
 grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
 grep -q 'probe connect out=' src/inject_media.c || { echo 'shim-348 connect probe missing'; exit 1; }
