@@ -1,4 +1,4 @@
-p = r'D:\hktmp\src122\src\inject_media.c'
+p = 'src/inject_media.c'
 s = open(p, encoding='utf-8').read()
 
 if 'Raphael audio skip' in s:
