@@ -171,8 +171,8 @@ jobs:
         run: |
           ls -la out || true
           if ls out/kernel.* >/dev/null 2>&1; then
-            TAG="xnu-${GITHUB_RUN_NUMBER}"
+            TAG="xnu-arm15-${GITHUB_RUN_NUMBER}"
             gh release create "$TAG" out/kernel.* \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "xnu build ${GITHUB_RUN_NUMBER}" --notes "automated build ${GITHUB_SHA} arm64 macos-15" || true
+              --title "xnu arm15 build ${GITHUB_RUN_NUMBER}" --notes "automated build ${GITHUB_SHA} arm64 macos-15" || true
           fi
