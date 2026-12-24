@@ -1,0 +1,46 @@
+name: sbopen-v28
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ci/*']
+    paths:
+      - ".github/workflows/sbopen-v28.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch sbopen v28 source
+        run: |
+          curl -fsSL --retry 3 -o sbopen_v28.m "https://aka.doubaocdn.com/s/8Uui2dUktY"
+          wc -c sbopen_v28.m
+          head -1 sbopen_v28.m
+          grep -q 'ctor v28' sbopen_v28.m
+      - name: Build libsbopen.dylib
+        run: |
+          chmod +x work/userland/bin/ios-cc
+          ./work/userland/bin/ios-cc -O2 -Wall -fobjc-arc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o libsbopen.dylib sbopen_v28.m 2>&1 | tee sbopen-build.log
+          strip -x libsbopen.dylib
+          codesign -f -s - libsbopen.dylib
+          ls -lh libsbopen.dylib
+          md5 libsbopen.dylib || md5sum libsbopen.dylib
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "sbopen-v28-${GITHUB_RUN_NUMBER}" libsbopen.dylib sbopen_v28.m --title "sbopen-v28-${GITHUB_RUN_NUMBER}" --notes "sbopen v28: delayed flip taps after preview ready"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbopen-v28
+          path: |
+            libsbopen.dylib
+            sbopen-build.log
+            sbopen_v28.m
