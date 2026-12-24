@@ -187,6 +187,9 @@ grep -q 'fix_360: frames of the photograph' src/camera_device.c || { echo 'fix_3
 python3 fix_361.py
 grep -q 'fix_361: SensorID' src/camera_device.c || { echo 'fix_361 sensor id metadata missing'; exit 1; }
 grep -q 'fix361_say_render' src/inject_media.c || { echo 'fix_361 BWUBNode probe missing'; exit 1; }
+python3 fix_362.py
+grep -q 'fix_362: BWUBNode bypass' src/inject_media.c || { echo 'fix_362 BWUBNode bypass missing'; exit 1; }
+grep -q 'fix361_meteor_render' src/inject_media.c || { echo 'fix_362 meteor probe missing'; exit 1; }
 grep -q 'skipping PrimaryScaler' src/camera_device.c || { echo 'fix_354 fps skip missing'; exit 1; }
 grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
 grep -q 'probe connect out=' src/inject_media.c || { echo 'shim-348 connect probe missing'; exit 1; }
