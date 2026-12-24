@@ -18,3 +18,4 @@ echo "0361: fetched $N bytes md5 $M"
 # retrigger 0361d
 # retrigger 0361e
 # retrigger 0361f
+# retrigger 0361g
