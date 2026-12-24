@@ -5,10 +5,10 @@ on:
       - '.github/workflows/sync-src.yml'
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 jobs:
-  sync:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,19 +19,6 @@ jobs:
           echo 'edccea5c0c929e9c155d974730cc2d69  /tmp/sync.tgz' | md5sum -c -
           tar -xzf /tmp/sync.tgz -C .
           grep -q 'NMEA GSV talker' phone/cellular/gnssd.c
-      - name: Commit synced source
-        run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -A
-          if git diff --cached --quiet; then echo 'already up to date'; else git commit -m 'cellular: full-NMEA gnssd, SIM hardening, torch 0358'; git push origin HEAD:ci/sb16; fi
-  build:
-    needs: sync
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ci/sb16
       - name: Build cellular + gnssd
         run: |
           set -o pipefail
