@@ -742,6 +742,81 @@ fix364_ctrl_reset_fn(id self, SEL selector)
 	if (fix364_ctrl_reset != NULL) ((void (*)(id, SEL))fix364_ctrl_reset)(self, selector);
 }
 
+/* fix_366: BWUBNode rejects captureType 10 (UnifiedBracketing) in its prewarm/settings setup because
+ * -[BWUBNodeConfiguration unifiedBracketingFusionSupportEnabled] comes back NO on this port.  Force it
+ * YES (raphael has no UB ISP, fix_362 already bypasses BWUBNode frame handling) and add diagnostics
+ * around the encoder controller input path. */
+static IMP fix366_ub_fusion_original, fix366_input_still_original, fix366_request_input_original, fix366_bwub_error_original;
+
+static BOOL
+fix366_ub_fusion_support(id self, SEL selector)
+{
+	static unsigned said;
+	BOOL old = NO;
+
+	if (fix366_ub_fusion_original != NULL) {
+		old = ((BOOL (*)(id, SEL))fix366_ub_fusion_original)(self, selector);
+	}
+	if (++said <= 8) {
+		say("hakios: mediaserverd: fix_366: BWUBNodeConfiguration unifiedBracketingFusionSupportEnabled was %d -> YES #%u\n", old ? 1 : 0, said);
+	}
+	return YES;
+}
+
+static id
+fix366_input_for_still(id self, SEL selector, id settings, id port_type, BOOL portrait_adjusted, void *sample_buffer, BOOL early)
+{
+	static unsigned said;
+	id result;
+
+	result = fix366_input_still_original != NULL
+	    ? ((id (*)(id, SEL, id, id, BOOL, void *, BOOL))fix366_input_still_original)(self, selector, settings, port_type, portrait_adjusted, sample_buffer, early)
+	    : nil;
+	if (++said <= 12) {
+		const char *pt = "?";
+		if (port_type != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(port_type, sel_registerName("respondsToSelector:"), sel_registerName("UTF8String"))) {
+			const char *p = ((const char *(*)(id, SEL))objc_msgSend)(port_type, sel_registerName("UTF8String"));
+			if (p != NULL) pt = p;
+		}
+		say("hakios: mediaserverd: fix_366: controller inputForStill #%u self=%p settings=%p port=%s adjusted=%d sbuf=%p early=%d -> %p\n",
+		    said, self, settings, pt, portrait_adjusted ? 1 : 0, sample_buffer, early ? 1 : 0, result);
+	}
+	return result;
+}
+
+static id
+fix366_request_for_input(id self, SEL selector, id input, id delegate, int *err_out)
+{
+	static unsigned said;
+	id result;
+	int err = 0;
+
+	result = fix366_request_input_original != NULL
+	    ? ((id (*)(id, SEL, id, id, int *))fix366_request_input_original)(self, selector, input, delegate, err_out)
+	    : nil;
+	if (err_out != NULL) err = *err_out;
+	if (++said <= 16) {
+		say("hakios: mediaserverd: fix_366: controller requestForInput #%u self=%p input=%p delegate=%p -> %p err=%d\n",
+		    said, self, input, delegate, result, err);
+	}
+	return result;
+}
+
+static void
+fix366_bwub_error(id self, SEL selector, id error, id input)
+{
+	char text[384];
+	static unsigned said;
+
+	if (++said <= 8) {
+		say("hakios: mediaserverd: fix_366: BWUBNode handleNodeError %s input=%p\n",
+		    fix365_err_summary(error, text, sizeof(text)), input);
+	}
+	if (fix366_bwub_error_original != NULL) {
+		((void (*)(id, SEL, id, id))fix366_bwub_error_original)(self, selector, error, input);
+	}
+}
+
 static void
 fix364_hook_method(Class cls, const char *name, SEL sel, IMP *original, IMP replacement)
 {
@@ -801,6 +876,17 @@ install_bw_diag(void)
 	done = true;
 	fix361_say_methods("BWUBNode", ub);
 	fix361_hook_render(ub, "BWUBNode", &fix361_bwub_original, (IMP)fix361_bwub_render);
+	fix364_hook_method(ub, "BWUBNode", sel_registerName("handleNodeError:forInput:"),
+	    &fix366_bwub_error_original, (IMP)fix366_bwub_error);
+	{
+		Class ubcfg = objc_getClass("BWUBNodeConfiguration");
+		if (ubcfg != Nil) {
+			fix364_hook_method(ubcfg, "BWUBNodeConfiguration", sel_registerName("unifiedBracketingFusionSupportEnabled"),
+			    &fix366_ub_fusion_original, (IMP)fix366_ub_fusion_support);
+		} else {
+			say("hakios: mediaserverd: fix_366: BWUBNodeConfiguration class missing\n");
+		}
+	}
 	flt = objc_getClass("BWStillImageFilterNode");
 	if (flt != Nil) {
 		fix361_hook_render(flt, "BWStillImageFilterNode", &fix361_filter_original, (IMP)fix361_filter_render);
@@ -850,6 +936,10 @@ install_bw_diag(void)
 			    &fix364_ctrl_cancel, (IMP)fix364_ctrl_cancel_fn);
 			fix364_hook_method(ctrl, "BWPhotoEncoderController", sel_registerName("reset"),
 			    &fix364_ctrl_reset, (IMP)fix364_ctrl_reset_fn);
+			fix364_hook_method(ctrl, "BWPhotoEncoderController", sel_registerName("inputForStillImageSettings:portType:portraitAdjustedImage:optionalSampleBuffer:forEarlyEncoding:"),
+			    &fix366_input_still_original, (IMP)fix366_input_for_still);
+			fix364_hook_method(ctrl, "BWPhotoEncoderController", sel_registerName("requestForInput:delegate:errOut:"),
+			    &fix366_request_input_original, (IMP)fix366_request_for_input);
 		}
 	}
 	{
