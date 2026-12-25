@@ -817,6 +817,34 @@ fix366_bwub_error(id self, SEL selector, id error, id input)
 	}
 }
 
+/* fix_367: the -16808 comes from BWUBNode's still-image prewarm block calling
+ * _setupProcessingStateWithSettings: with captureType 10 (UnifiedBracketing) while its config says
+ * unifiedBracketingFusionSupportEnabled=NO.  fix_362 bypasses all BWUBNode frames anyway, so skip its
+ * prewarm and let the rest of the graph (photo encoder prewarm included) run. */
+static IMP fix367_encoder_prewarm_original;
+
+static void
+fix367_bwub_prewarm(id self, SEL selector, id settings, id resource_config, id input)
+{
+	static unsigned said;
+	if (++said <= 8) {
+		say("hakios: mediaserverd: fix_367: BWUBNode prewarm skipped #%u self=%p settings=%p\n", said, self, settings);
+	}
+	(void)selector; (void)resource_config; (void)input;
+}
+
+static void
+fix367_encoder_prewarm(id self, SEL selector, id settings, id resource_config, id input)
+{
+	static unsigned said;
+	unsigned n = ++said;
+	if (n <= 8) say("hakios: mediaserverd: fix_367: BWPhotoEncoderNode prewarm enter #%u self=%p settings=%p\n", n, self, settings);
+	if (fix367_encoder_prewarm_original != NULL) {
+		((void (*)(id, SEL, id, id, id))fix367_encoder_prewarm_original)(self, selector, settings, resource_config, input);
+	}
+	if (n <= 8) say("hakios: mediaserverd: fix_367: BWPhotoEncoderNode prewarm exit #%u\n", n);
+}
+
 static void
 fix364_hook_method(Class cls, const char *name, SEL sel, IMP *original, IMP replacement)
 {
@@ -825,9 +853,11 @@ fix364_hook_method(Class cls, const char *name, SEL sel, IMP *original, IMP repl
 		say("hakios: mediaserverd: fix_364: %s has no %s\n", name, sel_getName(sel));
 		return;
 	}
-	*original = method_getImplementation(m);
+	if (original != NULL) {
+		*original = method_getImplementation(m);
+	}
 	class_replaceMethod(cls, sel, replacement, method_getTypeEncoding(m));
-	say("hakios: mediaserverd: fix_364: %s %s replaced original=%p\n", name, sel_getName(sel), *original);
+	say("hakios: mediaserverd: fix_364: %s %s replaced original=%p\n", name, sel_getName(sel), original != NULL ? *original : NULL);
 }
 
 static void
@@ -878,6 +908,8 @@ install_bw_diag(void)
 	fix361_hook_render(ub, "BWUBNode", &fix361_bwub_original, (IMP)fix361_bwub_render);
 	fix364_hook_method(ub, "BWUBNode", sel_registerName("handleNodeError:forInput:"),
 	    &fix366_bwub_error_original, (IMP)fix366_bwub_error);
+	fix364_hook_method(ub, "BWUBNode", sel_registerName("handleStillImagePrewarmWithSettings:resourceConfig:forInput:"),
+	    NULL, (IMP)fix367_bwub_prewarm);
 	{
 		Class ubcfg = objc_getClass("BWUBNodeConfiguration");
 		if (ubcfg != Nil) {
@@ -915,6 +947,8 @@ install_bw_diag(void)
 		}
 		fix364_hook_method(enc, "BWPhotoEncoderNode", sel_registerName("processorController:newOutputPixelBufferForProcessorInput:type:"),
 		    &fix364_delegate_buffer, (IMP)fix364_delegate_buffer_fn);
+		fix364_hook_method(enc, "BWPhotoEncoderNode", sel_registerName("handleStillImagePrewarmWithSettings:resourceConfig:forInput:"),
+		    &fix367_encoder_prewarm_original, (IMP)fix367_encoder_prewarm);
 	}
 	{
 		Class hr = objc_getClass("BWMeteorHeadroomNode");
