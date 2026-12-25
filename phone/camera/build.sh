@@ -36,11 +36,11 @@ apply_patch() {
 if [ -f ios26-inject-media.patch ] && ! grep -q "initWithDefaultDeviceCreateFunction" src/inject_media.c; then
 	apply_patch ios26-inject-media.patch
 fi
-if [ -f ios26-inject-media-probes.patch.gz.b64 ]; then
+if [ -f ios26-inject-media-probes.patch.gz.b64 ] && ! grep -q 'short_description' src/inject_media.c; then
 	openssl base64 -d -A -in ios26-inject-media-probes.patch.gz.b64 | gzip -dc > ios26-inject-media-probes.patch
 	git apply --unidiff-zero --verbose ios26-inject-media-probes.patch
 fi
-if [ -f ios26-inject-media-status.patch.gz.b64 ]; then
+if [ -f ios26-inject-media-status.patch.gz.b64 ] && ! grep -q 'shim-317' src/inject_media.c; then
 	openssl base64 -d -A -in ios26-inject-media-status.patch.gz.b64 | gzip -dc > ios26-inject-media-status.patch
 	git apply --unidiff-zero --verbose ios26-inject-media-status.patch
 fi
