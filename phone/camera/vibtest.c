@@ -105,8 +105,28 @@ main(int argc, char **argv)
 	if (svc != IO_OBJECT_NULL && set_props != NULL) {
 		CFDictionaryRef d = make_pattern(30, 100);
 		kern_return_t kr = set_props(svc, d);
-		say("VIBTEST direct io request kr=0x%x\n", kr);
+		say("VIBTEST direct 30ms click kr=0x%x\n", kr);
 		CFRelease(d);
+		sleep(1);
+		d = make_pattern(180, 80);
+		kr = set_props(svc, d);
+		say("VIBTEST direct 180ms buzz kr=0x%x\n", kr);
+		CFRelease(d);
+		sleep(1);
+		d = make_pattern(500, 100);
+		kr = set_props(svc, d);
+		say("VIBTEST direct 500ms start kr=0x%x\n", kr);
+		usleep(120000);
+		SInt32 zeroVal = 0;
+		CFNumberRef zero = CFNumberCreate(NULL, kCFNumberIntType, &zeroVal);
+		kr = set_props(svc, zero);
+		say("VIBTEST direct stop kr=0x%x\n", kr);
+		CFRelease(zero);
+		CFRelease(d);
+	} else if (svc == IO_OBJECT_NULL) {
+		say("VIBTEST vibrator IOKit service missing\n");
+	}
+	if (svc != IO_OBJECT_NULL) {
 		IOObjectRelease(svc);
 	}
 	sleep(2);
