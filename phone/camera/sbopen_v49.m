@@ -805,6 +805,7 @@ static void sb_probe_backlight_idle(const char *tag) {
         SEL sAcq = sel_registerName("acquireIdleTimerDisableAssertionForReason:");
         if (coord != nil && [coord respondsToSelector:sAcq] && sb_idle_assertion == nil) {
             sb_idle_assertion = ((id (*)(id, SEL, id))objc_msgSend)(coord, sAcq, @"com.apple.camera.auto");
+            sblog("SBIDLE acquire assertion=%p cls=%s", sb_idle_assertion, sb_idle_assertion ? object_getClassName(sb_idle_assertion) : "nil");
         }
         int idis = -1;
         SEL sIs = sel_registerName("isIdleTimerDisabled");
