@@ -197,6 +197,7 @@ grep -q 'fix364_ctrl_process' src/inject_media.c || { echo 'fix_364 controller h
 grep -q 'fix363_say_attachments' src/inject_media.c || { echo 'fix_363 encoder diagnostics missing'; exit 1; }
 grep -q 'fix363_encoder_error_original' src/inject_media.c || { echo 'fix_363 encoder error hook missing'; exit 1; }
 grep -q 'fix_368: no stream settings' src/inject_media.c || { echo 'fix_368 stream settings fallback missing'; exit 1; }
+grep -q 'fix_369: inputForStill' src/inject_media.c || { echo 'fix_369 inputForStill diagnostics missing'; exit 1; }
 grep -q 'skipping PrimaryScaler' src/camera_device.c || { echo 'fix_354 fps skip missing'; exit 1; }
 grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
 grep -q 'probe connect out=' src/inject_media.c || { echo 'shim-348 connect probe missing'; exit 1; }

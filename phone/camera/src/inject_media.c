@@ -764,22 +764,36 @@ fix366_ub_fusion_support(id self, SEL selector)
 }
 
 static id
-fix366_input_for_still(id self, SEL selector, id settings, id port_type, BOOL portrait_adjusted, void *sample_buffer, BOOL early)
+fix366_input_for_still(id self, SEL selector, id settings, id port_type, void *portrait_adjusted, void *sample_buffer, BOOL early)
 {
 	static unsigned said;
 	id result;
 
 	result = fix366_input_still_original != NULL
-	    ? ((id (*)(id, SEL, id, id, BOOL, void *, BOOL))fix366_input_still_original)(self, selector, settings, port_type, portrait_adjusted, sample_buffer, early)
+	    ? ((id (*)(id, SEL, id, id, void *, void *, BOOL))fix366_input_still_original)(self, selector, settings, port_type, portrait_adjusted, sample_buffer, early)
 	    : nil;
-	if (++said <= 12) {
+	if (++said <= 24) {
 		const char *pt = "?";
+		id cap = nil;
+		id stream = nil;
+		const char *scls = "(nil)";
+		const char *ccls = "(nil)";
 		if (port_type != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(port_type, sel_registerName("respondsToSelector:"), sel_registerName("UTF8String"))) {
 			const char *p = ((const char *(*)(id, SEL))objc_msgSend)(port_type, sel_registerName("UTF8String"));
 			if (p != NULL) pt = p;
 		}
-		say("hakios: mediaserverd: fix_366: controller inputForStill #%u self=%p settings=%p port=%s adjusted=%d sbuf=%p early=%d -> %p\n",
-		    said, self, settings, pt, portrait_adjusted ? 1 : 0, sample_buffer, early ? 1 : 0, result);
+		if (settings != nil) {
+			scls = object_getClassName(settings);
+			cap = ((id (*)(id, SEL))objc_msgSend)(settings, sel_registerName("captureSettings"));
+			if (cap != nil) {
+				ccls = object_getClassName(cap);
+				if (port_type != nil) {
+					stream = ((id (*)(id, SEL, id))objc_msgSend)(cap, sel_registerName("captureStreamSettingsForPortType:"), port_type);
+				}
+			}
+		}
+		say("hakios: mediaserverd: fix_369: inputForStill #%u self=%p settings=%p cls=%s cap=%p capCls=%s port=%s stream=%p -> %p\n",
+		    said, self, settings, scls, cap, ccls, pt, stream, result);
 	}
 	return result;
 }
@@ -872,7 +886,7 @@ fix368_stream_settings_for_port(id self, SEL selector, id port_type)
 	if (result == nil) {
 		id array = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("captureStreamSettings"));
 		unsigned long n = array != NULL ? ((unsigned long (*)(id, SEL))objc_msgSend)(array, sel_registerName("count")) : 0;
-		if (++said <= 12) {
+		if (++said <= 40) {
 			say("hakios: mediaserverd: fix_368: no stream settings for portType=%s self=%p array=%p n=%lu\n",
 			    fix368_cstr(port_type), self, array, n);
 			for (unsigned long i = 0; i < n && i < 8; i++) {
@@ -884,7 +898,7 @@ fix368_stream_settings_for_port(id self, SEL selector, id port_type)
 		}
 		if (n > 0) {
 			result = ((id (*)(id, SEL, unsigned long))objc_msgSend)(array, sel_registerName("objectAtIndex:"), 0);
-			if (said <= 12 && result != nil) {
+			if (said <= 40 && result != nil) {
 				id pt = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("portType"));
 				say("hakios: mediaserverd: fix_368: fallback -> [0] cls=%s port=%s\n",
 				    object_getClassName(result), fix368_cstr(pt));
