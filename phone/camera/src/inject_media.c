@@ -845,6 +845,55 @@ fix367_encoder_prewarm(id self, SEL selector, id settings, id resource_config, i
 	if (n <= 8) say("hakios: mediaserverd: fix_367: BWPhotoEncoderNode prewarm exit #%u\n", n);
 }
 
+/* fix_368: BWStillImageProcessorControllerInput's -initWithSettings:portType: returns nil when
+ * -[BWStillImageCaptureSettings captureStreamSettingsForPortType:] finds no stream whose portType
+ * equals the one asked for: inputForStillImageSettings then returns nil and the photograph dies with
+ * BWNodeError -16800 before the encoder ever runs.  Log what stream settings the capture settings do
+ * hold, and fall back to the first one so the encoder input can be made and the photograph encoded. */
+static IMP fix368_stream_original;
+static const char *
+fix368_cstr(id object)
+{
+	SEL sel = sel_registerName("UTF8String");
+	if (object == nil) return "(nil)";
+	if (((bool (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), sel)) {
+		const char *s = ((const char *(*)(id, SEL))objc_msgSend)(object, sel);
+		if (s != NULL) return s;
+	}
+	return "(obj)";
+}
+static id
+fix368_stream_settings_for_port(id self, SEL selector, id port_type)
+{
+	static unsigned said;
+	id result = fix368_stream_original != NULL
+	    ? ((id (*)(id, SEL, id))fix368_stream_original)(self, selector, port_type)
+	    : nil;
+	if (result == nil) {
+		id array = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("captureStreamSettings"));
+		unsigned long n = array != NULL ? ((unsigned long (*)(id, SEL))objc_msgSend)(array, sel_registerName("count")) : 0;
+		if (++said <= 12) {
+			say("hakios: mediaserverd: fix_368: no stream settings for portType=%s self=%p array=%p n=%lu\n",
+			    fix368_cstr(port_type), self, array, n);
+			for (unsigned long i = 0; i < n && i < 8; i++) {
+				id stream = ((id (*)(id, SEL, unsigned long))objc_msgSend)(array, sel_registerName("objectAtIndex:"), i);
+				id pt = stream != NULL ? ((id (*)(id, SEL))objc_msgSend)(stream, sel_registerName("portType")) : nil;
+				say("hakios: mediaserverd: fix_368:   [%lu] cls=%s port=%s\n", i,
+				    stream != NULL ? object_getClassName(stream) : "(nil)", fix368_cstr(pt));
+			}
+		}
+		if (n > 0) {
+			result = ((id (*)(id, SEL, unsigned long))objc_msgSend)(array, sel_registerName("objectAtIndex:"), 0);
+			if (said <= 12 && result != nil) {
+				id pt = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("portType"));
+				say("hakios: mediaserverd: fix_368: fallback -> [0] cls=%s port=%s\n",
+				    object_getClassName(result), fix368_cstr(pt));
+			}
+		}
+	}
+	return result;
+}
+
 static void
 fix364_hook_method(Class cls, const char *name, SEL sel, IMP *original, IMP replacement)
 {
@@ -974,6 +1023,13 @@ install_bw_diag(void)
 			    &fix366_input_still_original, (IMP)fix366_input_for_still);
 			fix364_hook_method(ctrl, "BWPhotoEncoderController", sel_registerName("requestForInput:delegate:errOut:"),
 			    &fix366_request_input_original, (IMP)fix366_request_for_input);
+		}
+	}
+	{
+		Class captureSettings = objc_getClass("BWStillImageCaptureSettings");
+		if (captureSettings != Nil) {
+			fix364_hook_method(captureSettings, "BWStillImageCaptureSettings", sel_registerName("captureStreamSettingsForPortType:"),
+			    &fix368_stream_original, (IMP)fix368_stream_settings_for_port);
 		}
 	}
 	{

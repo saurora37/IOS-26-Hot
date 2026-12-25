@@ -196,6 +196,7 @@ grep -q 'fix364_delegate_sbuf' src/inject_media.c || { echo 'fix_364 encoder del
 grep -q 'fix364_ctrl_process' src/inject_media.c || { echo 'fix_364 controller hooks missing'; exit 1; }
 grep -q 'fix363_say_attachments' src/inject_media.c || { echo 'fix_363 encoder diagnostics missing'; exit 1; }
 grep -q 'fix363_encoder_error_original' src/inject_media.c || { echo 'fix_363 encoder error hook missing'; exit 1; }
+grep -q 'fix_368: no stream settings' src/inject_media.c || { echo 'fix_368 stream settings fallback missing'; exit 1; }
 grep -q 'skipping PrimaryScaler' src/camera_device.c || { echo 'fix_354 fps skip missing'; exit 1; }
 grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
 grep -q 'probe connect out=' src/inject_media.c || { echo 'shim-348 connect probe missing'; exit 1; }
@@ -222,7 +223,7 @@ codesign -f -s - out/camera_session
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -o out/open_camera open_camera.m
 strip -x out/open_camera
 codesign -f -s - out/open_camera
-"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen_v42.m
+"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen_v43.m
 strip -x out/libsbopen.dylib
 codesign -f -s - out/libsbopen.dylib
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework ImageIO -framework CoreGraphics -o out/heic_probe src/camera_heictest.m
