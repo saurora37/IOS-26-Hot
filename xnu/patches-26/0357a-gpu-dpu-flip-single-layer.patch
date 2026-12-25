@@ -1,0 +1,415 @@
+diff --git a/bsd/dev/sweet_a6xx.h b/bsd/dev/sweet_a6xx.h
+--- a/bsd/dev/sweet_a6xx.h
++++ b/bsd/dev/sweet_a6xx.h
+@@ -32,7 +32,7 @@
+ #include <stdbool.h>
+ #endif
+ 
+-#define A6_POOL_SIZE		0x2000000ull
++#define A6_POOL_SIZE		0x3000000ull
+ #define A6_POOL_ALIGN		0x200000ull
+ #define A6_OFF_ZAP_META		0x0a0000ull
+ #define A6_OFF_GT_L1		0x100000ull
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -56,8 +56,10 @@
+ void sweet_gpu_panel_stride(uint32_t stride);
+ void sweet_gpu_panel_size(uint32_t w, uint32_t h);
+ int sweet_gpu_stage_enabled(void);
+-void sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride);
++void sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride, int at_vsync);
+ void sweet_gpu_stage_cancel(void);
++void sweet_gpu_panel_anchor(uint64_t fb_pa, uint32_t fb_pitch);
++int sweet_gpu_gpuflip_enabled(void);
+ int sweet_gpu_map_user(uint64_t *iova_out, const uint64_t *pages, uint32_t npages, uint32_t page_size);
+ int sweet_gpu_submit_user(uint64_t ib_iova, uint32_t dwords, uint32_t timeout_ms, uint32_t *fence_out);
+ 
+@@ -292,10 +294,19 @@
+ 		return;
+ 	}
+ 	vm_offset_t va = 0;
+-	if (kmem_alloc_contig(kernel_map, &va, A6_POOL_SIZE, PAGE_MASK, 0, (ppnum_t)(atop_64(A6_POOL_ALIGN) - 1),
++	/* 0357: DPU scanout addresses are 32-bit.  Prefer a pool below 4 GB so the
++	 * staging slots can be flipped directly; fall back to an unrestricted pool
++	 * (sweet_gpu_panel_anchor then refuses the flip and the copy path remains). */
++	if (kmem_alloc_contig(kernel_map, &va, A6_POOL_SIZE, PAGE_MASK, (ppnum_t)0xfffff,
++	    (ppnum_t)(atop_64(A6_POOL_ALIGN) - 1),
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		a6_log("no contiguous pool\n");
+-		return;
++		a6_log("no contiguous pool below 4GB; retrying unrestricted\n");
++		if (kmem_alloc_contig(kernel_map, &va, A6_POOL_SIZE, PAGE_MASK, 0,
++		    (ppnum_t)(atop_64(A6_POOL_ALIGN) - 1),
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			a6_log("no contiguous pool\n");
++			return;
++		}
+ 	}
+ 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
+ 	a6_init_state(&gpu, ptoa_64(pn));
+@@ -624,7 +635,7 @@
+ #define DISPLAY_MASK_PITCH	(DISPLAY_MASK_DIM * 4)
+ #define DISPLAY_STAGE_OFF	0x600000ULL	/* panel-sized staging image, slot 0 */
+ #define DISPLAY_STAGE_STRIDE	0xA00000ULL	/* ~10 MB per staging slot (64 KB aligned) */
+-#define DISPLAY_STAGE_SLOTS	2u
++#define DISPLAY_STAGE_SLOTS	4u
+ #define DISPLAY_STAGE_OFF1	(DISPLAY_STAGE_OFF + DISPLAY_STAGE_STRIDE)	/* slot 1 = 0x1000000 */
+ 
+ /* 0333: the GPU writes one staging slot while the CPU copies the previous finished frame from the
+@@ -810,6 +821,115 @@
+ 	return n;
+ }
+ 
++static void stage_copy_one(uint32_t si, const struct sweet_stage_pending *sp,
++	uintptr_t dst, uint32_t dst_stride, uint32_t src_stride);
++
++/* 0357: zero-copy DPU scanout of the GPU staging buffers (default on; sweetfb_gpuflip=0 disables).
++ *
++ * The Adreno 2D engine already scales each frame into one of four full-panel staging
++ * slots in the contiguous GPU pool.  Instead of cleaning the cache and memcpy-ing
++ * ~10 MB into fPixels at every vsync, point the two MDP VIG pipes directly at the
++ * finished staging slot (same split-pipe displacement ABL programmed) and flush
++ * both pipes.  The DPU then scans the GPU-written buffer on the next frame; the
++ * other slot is free for the next blit.  The anchor reads the live VIG addresses
++ * once so the board's split (VIG0/VIG1) is preserved; any unexpected value or
++ * non-32-bit pool address leaves the existing copy path untouched. */
++static int gpuflip_arg = -1;
++static bool panel_flip_ready;
++static bool panel_flip_failed;
++static bool panel_scan_stage;
++static uint32_t panel_scan_slot;
++static uint32_t panel_scan_stride;
++static uint64_t panel_fb_pa;
++static uint32_t panel_fb_pitch;
++static int32_t panel_vig_disp[2];
++static uint32_t flip_frames, flip_failures;
++static uint64_t flip_interval_abs, flip_last_abs;
++
++int
++sweet_gpu_gpuflip_enabled(void)
++{
++	if (gpuflip_arg < 0) {
++		uint32_t v = 1;	/* default on; sweetfb_gpuflip=0 restores the copy-only path */
++		(void)PE_parse_boot_argn("sweetfb_gpuflip", &v, sizeof(v));
++		gpuflip_arg = v ? 1 : 0;
++		a6_log("GPUFLIP arg=%d (default 1, opt-out sweetfb_gpuflip=0)\n", gpuflip_arg);
++	}
++	return gpuflip_arg;
++}
++
++static bool
++panel_flip_set_locked(uint64_t pa, uint32_t stride)
++{
++	if (!panel_flip_ready || pa == 0 || (pa & 3) || (stride & 3) ||
++	    stride < panel_w * 4) {
++		return false;
++	}
++	uint64_t p0 = pa + (uint64_t)(int64_t)panel_vig_disp[0];
++	uint64_t p1 = pa + (uint64_t)(int64_t)panel_vig_disp[1];
++	if (p0 > 0xffffffffULL || p1 > 0xffffffffULL) {
++		return false;
++	}
++	/* Keep ABL's source X/Y, format, unpack, scaling and routing; move only the
++	 * two split pipes to the new buffer and set both strides before the flush. */
++	a6_wr(SSPP_VIG(0) + SSPP_YSTRIDE0, stride);
++	a6_wr(SSPP_VIG(1) + SSPP_YSTRIDE0, stride);
++	a6_wr(SSPP_VIG(0) + 0x14, (uint32_t)p0);
++	a6_wr(SSPP_VIG(1) + 0x14, (uint32_t)p1);
++	a6_wr(CTL0_FLUSH, 0x3);
++	return true;
++}
++
++/* Copy the currently scanned staging slot back into fPixels and return the DPU to it.
++ * Only used on the rare partial-frame / CPU-fallback path so nothing stale flashes. */
++static void
++panel_flip_leave_locked(uintptr_t dst, uint32_t dst_stride)
++{
++	if (!panel_flip_ready || !panel_scan_stage) {
++		return;
++	}
++	struct sweet_stage_pending sync = {
++		.dx = 0, .dy = 0, .dw = panel_w, .dh = panel_h,
++		.src_stride = panel_scan_stride,
++	};
++	stage_copy_one(panel_scan_slot, &sync, dst, dst_stride, panel_scan_stride);
++	bool restored = panel_flip_set_locked(panel_fb_pa, panel_fb_pitch);
++	panel_scan_stage = false;
++	a6_log("GPUFLIP leave: synced slot=%u to fb, restore=%d\n", panel_scan_slot, restored ? 1 : 0);
++}
++
++void
++sweet_gpu_panel_anchor(uint64_t fb_pa, uint32_t fb_pitch)
++{
++	if (!sweet_gpu_gpuflip_enabled() || panel_flip_ready || panel_flip_failed) {
++		return;
++	}
++	uint32_t v0 = a6_rd(SSPP_VIG(0) + 0x14);
++	uint32_t v1 = a6_rd(SSPP_VIG(1) + 0x14);
++	uint32_t s0 = a6_rd(SSPP_VIG(0) + SSPP_YSTRIDE0);
++	uint32_t s1 = a6_rd(SSPP_VIG(1) + SSPP_YSTRIDE0);
++	int64_t fb = (int64_t)(uint32_t)fb_pa;
++	int64_t d0 = (int64_t)v0 - fb;
++	int64_t d1 = (int64_t)v1 - fb;
++	int64_t lim = (int64_t)panel_w * 4 + 64;
++	bool ok = fb_pa != 0 && fb_pa + (uint64_t)fb_pitch * panel_h <= 0x100000000ULL &&
++	    v0 != 0 && v1 != 0 && (v0 & 3) == 0 && (v1 & 3) == 0 &&
++	    d0 >= -lim && d0 <= lim && d1 >= -lim && d1 <= lim;
++	if (!ok) {
++		panel_flip_failed = true;
++		a6_log("GPUFLIP anchor refused fb=%08x pitch=%u vig0=%08x/%u vig1=%08x/%u d=%lld/%lld\n",
++		    (uint32_t)fb_pa, fb_pitch, v0, s0, v1, s1, d0, d1);
++		return;
++	}
++	panel_fb_pa = fb_pa;
++	panel_fb_pitch = fb_pitch;
++	panel_vig_disp[0] = (int32_t)d0;
++	panel_vig_disp[1] = (int32_t)d1;
++	panel_flip_ready = true;
++	a6_log("GPUFLIP anchor ok fb=%08x pitch=%u vig0=%08x/%u(+%d) vig1=%08x/%u(+%d)\n",
++	    (uint32_t)fb_pa, fb_pitch, v0, s0, (int)d0, v1, s1, (int)d1);
++}
++
+ /*
+  * Blit the mapped surface's rectangle (sx, sy, sw, sh) scaled onto the
+  * destination rectangle (dx, dy, dw, dh) of the panel (rows of fb_pitch
+@@ -895,6 +1015,17 @@
+ 	if (stage) {
+ 		uint32_t si = stage_next & (DISPLAY_STAGE_SLOTS - 1u);
+ 		stage_si = si;
++		if (sweet_gpu_gpuflip_enabled() && panel_flip_ready && panel_scan_stage && si == panel_scan_slot) {
++			/* The DPU is scanning this slot; drop this present rather than tear it.
++			 * The previous frame stays on screen and the next present uses the other slot. */
++			stage_dropped++;
++			lck_mtx_unlock(&sweet_gpu_lock);
++			*out_dx = frame.dx;
++			*out_dy = frame.dy;
++			*out_dw = frame.dw;
++			*out_dh = frame.dh;
++			return 0;
++		}
+ 		if (stage_pend[si].valid) {
+ 			/* The slot is still in flight (or not flushed yet): never overwrite it. Usually this is
+ 			 * the frame from two presents ago and its fence has long landed; wait for it only then. */
+@@ -1098,16 +1229,105 @@
+ 
+ /* 0333: called every vsync tick (non-blocking): copy any staging frame whose fence has landed into
+  * the panel buffer, in submission order. If the newest frame is not done yet it stays pending and
+- * is picked up on a later tick; a new present only waits for a slot two frames old. */
++ * is picked up on a later tick; a new present only waits for a slot two frames old.
++ * 0357: with sweetfb_gpuflip=1 and a valid anchor, a finished full-panel frame is instead scanned
++ * out directly from its staging slot (no cache clean, no 10 MB memcpy); partial frames or any
++ * refused flip fall back to the copy path after syncing the displayed slot into fPixels. */
+ void
+-sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride)
++sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride, int at_vsync)
+ {
+ 	if (!dst || !sweet_gpu_stage_enabled() || !pool_kva || dst_stride < panel_w * 4) {
+ 		return;
+ 	}
++	if (sweet_gpu_gpuflip_enabled() && panel_flip_ready && !at_vsync) {
++		return;	/* DPU address changes happen only at the vsync tick */
++	}
+ 	uint64_t t0 = mach_absolute_time();
+-	uint32_t did = 0;
++	uint32_t copied = 0;
++	bool allow_flip = at_vsync && panel_flip_ready && sweet_gpu_gpuflip_enabled();
+ 	lck_mtx_lock(&sweet_gpu_lock);
++	if (allow_flip) {
++		int pick = -1;
++		for (uint32_t i = 0; i < DISPLAY_STAGE_SLOTS; i++) {
++			if (!stage_pend[i].valid) {
++				continue;
++			}
++			struct sweet_stage_pending *q = &stage_pend[i];
++			if (q->dx == 0 && q->dy == 0 && q->dw == panel_w && q->dh == panel_h &&
++			    (q->fence == 0 || a6_fence_done(&gpu, q->fence)) &&
++			    (pick < 0 || q->seq > stage_pend[pick].seq)) {
++				pick = (int)i;
++			}
++		}
++		if (pick >= 0) {
++			struct sweet_stage_pending sp = stage_pend[pick];
++			for (uint32_t i = 0; i < DISPLAY_STAGE_SLOTS; i++) {
++				if (stage_pend[i].valid && stage_pend[i].seq <= sp.seq) {
++					stage_pend[i].valid = false;
++					if ((int)i != pick) {
++						stage_dropped++;
++					}
++				}
++			}
++			uint64_t pa = gpu.pool_pa + DISPLAY_STAGE_OFF + (uint64_t)pick * DISPLAY_STAGE_STRIDE;
++			if (panel_flip_set_locked(pa, sp.src_stride)) {
++				panel_scan_stage = true;
++				panel_scan_slot = (uint32_t)pick;
++				panel_scan_stride = sp.src_stride;
++				uint64_t now = mach_absolute_time();
++				if (flip_last_abs) {
++					flip_interval_abs += now - flip_last_abs;
++				}
++				flip_last_abs = now;
++				flip_frames++;
++				if (flip_frames <= 4) {
++					a6_log("GPUFLIP flip %u slot=%u pa=%08x stride=%u seq=%u\n",
++					    flip_frames, pick, (uint32_t)pa, sp.src_stride, sp.seq);
++				}
++				if ((flip_frames % 300) == 0) {
++					uint64_t ns = 0;
++					absolutetime_to_nanoseconds(flip_interval_abs, &ns);
++					uint64_t us = flip_frames > 1 ? ns / 1000 / (flip_frames - 1) : 0;
++					a6_log("GPUFLIP: %u flips, avg %llu us/frame (%llu.%02llu fps), dropped %u, fail %u\n",
++					    flip_frames, us, us ? 1000000ULL / us : 0,
++					    us ? (100000000ULL / us) % 100 : 0, stage_dropped, flip_failures);
++					flip_interval_abs = 0;
++					flip_last_abs = now;
++				}
++				lck_mtx_unlock(&sweet_gpu_lock);
++				return;
++			}
++			flip_failures++;
++			/* Bounds refused before any register write; sync the currently scanned slot
++			 * back into fPixels (if any) and continue on the copy path. */
++			panel_flip_leave_locked(dst, dst_stride);
++			panel_flip_ready = false;
++			a6_log("GPUFLIP set refused slot=%u pa=%08llx stride=%u; copy path\n",
++			    pick, pa, sp.src_stride);
++		}
++		if (panel_flip_ready) {
++			/* Flip mode is healthy and no full frame is ready yet: keep the current staging
++			 * scanout untouched instead of syncing 10 MB back to fPixels. Fall through only
++			 * when some pending frame is actually ready to copy (a partial frame). */
++			bool any_done = false;
++			for (uint32_t i = 0; i < DISPLAY_STAGE_SLOTS; i++) {
++				if (stage_pend[i].valid &&
++				    (stage_pend[i].fence == 0 || a6_fence_done(&gpu, stage_pend[i].fence))) {
++					any_done = true;
++					break;
++				}
++			}
++			if (!any_done) {
++				lck_mtx_unlock(&sweet_gpu_lock);
++				return;
++			}
++		}
++	}
++	/* Copy mode: before the first write into fPixels, move scanout back there if a
++	 * flipped staging frame was on screen. */
++	if (panel_flip_ready && panel_scan_stage) {
++		panel_flip_leave_locked(dst, dst_stride);
++	}
+ 	for (;;) {
+ 		int pick = -1;
+ 		for (uint32_t i = 0; i < DISPLAY_STAGE_SLOTS; i++) {
+@@ -1128,14 +1348,14 @@
+ 		 * submissions are not blocked behind it. present/flush are serialized by fPresentLock. */
+ 		lck_mtx_unlock(&sweet_gpu_lock);
+ 		stage_copy_one((uint32_t)pick, &sp, dst, dst_stride, sp.src_stride);
+-		did++;
++		copied++;
+ 		lck_mtx_lock(&sweet_gpu_lock);
+ 	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ 	uint64_t t1 = mach_absolute_time();
+-	if (did) {
++	if (copied) {
+ 		stage_stat_abs += t1 - t0;
+-		stage_stat_n += did;
++		stage_stat_n += copied;
+ 		if (stage_stat_n >= 300) {
+ 			uint64_t total_ns;
+ 			absolutetime_to_nanoseconds(stage_stat_abs, &total_ns);
+@@ -1153,6 +1373,12 @@
+ {
+ 	lck_mtx_lock(&sweet_gpu_lock);
+ 	sweet_stage_cancel_locked();
++	if (panel_flip_ready && panel_scan_stage) {
++		bool restored = panel_flip_set_locked(panel_fb_pa, panel_fb_pitch);
++		panel_scan_stage = false;
++		a6_log("GPUFLIP restore CPU panel fb=%08x pitch=%u ok=%d\n",
++		    (uint32_t)panel_fb_pa, panel_fb_pitch, restored ? 1 : 0);
++	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -53,8 +53,9 @@
+ 	uint32_t *out_dx, uint32_t *out_dy, uint32_t *out_dw, uint32_t *out_dh);
+ void sweet_gpu_panel_stride(uint32_t stride);
+ int sweet_gpu_stage_enabled(void);
+-void sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride);
++void sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride, int at_vsync);
+ void sweet_gpu_stage_cancel(void);
++void sweet_gpu_panel_anchor(uint64_t fb_pa, uint32_t fb_pitch);
+ void sweet_gpu_panel_size(uint32_t w, uint32_t h);
+ extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+ extern volatile uint32_t sweet_backlight_alpha;
+@@ -2871,6 +2872,38 @@
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/*
++	 * 0357: one full-panel hardware plane (same contract as the SM8150 nabu driver).
++	 * QuartzCore's AppleDisplay setup reads these two properties and flattens the scene
++	 * with its Metal renderer into one full-panel IOSurface, instead of sending multi-layer
++	 * swaps our single-plane presenter has to reject and CPU-compose.  sweetfb_single=0
++	 * restores the old advertisement for A/B testing.
++	 */
++	{
++		int single = 1;
++		PE_parse_boot_argn("sweetfb_single", &single, sizeof(single));
++		if (single) {
++			OSDictionary *planes = OSDictionary::withCapacity(2);
++			OSNumber *maxLayers = OSNumber::withNumber((uint64_t)1, 32);
++			OSNumber *fullFrame = OSNumber::withNumber((uint64_t)1, 32);
++			if (planes != NULL && maxLayers != NULL && fullFrame != NULL) {
++				planes->setObject("MaxNumLayers", maxLayers);
++				planes->setObject("FullFrameRequired", fullFrame);
++				setProperty("IOMFBNumLayers", planes);
++				setProperty("IOMFBRGBMultiPlaneSupportKey", kOSBooleanFalse);
++				IOLog("SWEET FB: single-plane advertisement (MaxNumLayers=1 FullFrameRequired=1)\n");
++			}
++			if (maxLayers != NULL) {
++				maxLayers->release();
++			}
++			if (fullFrame != NULL) {
++				fullFrame->release();
++			}
++			if (planes != NULL) {
++				planes->release();
++			}
++		}
++	}
+ 	gMainFB = this;
+ 	gFBPixels = fPixels;
+ 	gFBStride = fRowBytes;
+@@ -8767,10 +8800,11 @@
+ 		}
+ 	}
+ 	IOLockUnlock(fb->fLock);
+-	/* 0333: flush any finished staging frame from the GPU before submitting this tick's present. */
++	/* 0333: flush any finished staging frame from the GPU before submitting this tick's present.
++	 * 0357: at the vsync tick this may flip the DPU to the staging slot (sweetfb_gpuflip=1). */
+ 	if (sweet_gpu_stage_enabled()) {
+ 		IOLockLock(fb->fPresentLock);
+-		sweet_gpu_stage_flush((uintptr_t)fb->fPixels, fb->fRowBytes);
++		sweet_gpu_stage_flush((uintptr_t)fb->fPixels, fb->fRowBytes, 1);
+ 		IOLockUnlock(fb->fPresentLock);
+ 	}
+ 	if (rec != NULL) {
+@@ -9146,8 +9180,12 @@
+ 	bool stage = sweet_gpu_stage_enabled() != 0;
+ 	uint32_t gpu_stride = sweet_fb_gpustride ? sweet_fb_gpustride : SWEET_FB_GPU_ROWBYTES;
+ 	if (stage) {
+-		/* 0334: drain any staging frame that completed since the last vsync before queuing a new one. */
+-		sweet_gpu_stage_flush((uintptr_t)fPixels, fRowBytes);
++		/* 0334: drain any staging frame that completed since the last vsync before queuing a new one.
++		 * 0357: capture ABL's live VIG0/VIG1 displacement once before any DPU scanout change; this is
++		 * also called on every present and is a no-op once anchored. The pre-present drain never
++		 * flips (at_vsync=0), so a scanout address only changes inside vsyncFired. */
++		sweet_gpu_panel_anchor((uint64_t)fPhys, fRowBytes);
++		sweet_gpu_stage_flush((uintptr_t)fPixels, fRowBytes, 0);
+ 	}
+ 	if (!fGPU) {
+ 		IOLockLock(fLock);
