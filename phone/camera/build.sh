@@ -234,6 +234,9 @@ codesign -f -s - out/camera_session
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -o out/open_camera open_camera.m
 strip -x out/open_camera
 codesign -f -s - out/open_camera
+"$CC" -O2 -Wall -Isrc -framework Foundation -framework AudioToolbox -framework IOKit -o out/vibtest vibtest.c
+strip -x out/vibtest
+codesign -f -s - out/vibtest
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen_v49.m
 strip -x out/libsbopen.dylib
 codesign -f -s - out/libsbopen.dylib
