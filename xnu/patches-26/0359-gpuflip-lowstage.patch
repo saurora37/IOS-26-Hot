@@ -1,0 +1,248 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -70,6 +70,17 @@
+ 
+ static struct a6_gpu gpu;
+ static vm_offset_t pool_kva;
++/* 0359: when the 48 MB pool lands above 4 GB, the DPU cannot scan its staging slots
++ * (32-bit source address).  Allocate two separate ~10 MB staging slots below 4 GB,
++ * map them into the GPU at a free GPU VA range, and use them instead of pool slots. */
++#define LOW_STAGE_SIZE		0xA00000ULL
++#define LOW_STAGE_SLOTS		2u
++#define LOW_STAGE_GVA_BASE	0x30000000ULL
++static vm_offset_t low_stage_kva[LOW_STAGE_SLOTS];
++static uint64_t low_stage_pa[LOW_STAGE_SLOTS];
++static uint64_t low_stage_iova[LOW_STAGE_SLOTS];
++static uint32_t low_stage_alloc_n;
++static bool low_stage_ok;
+ /* More GPU page tables than the pool's arena (~250 tables = 500 MB mapped): 2048 more (4 GB) */
+ #define PT_EXTRA_SIZE   0x800000ULL
+ static vm_offset_t pt_kva;
+@@ -274,6 +285,25 @@
+ 	int rc = a6_power_up(&gpu);
+ 	if (!rc) {
+ 		a6_unmap_high(&gpu);
++		if (low_stage_alloc_n == LOW_STAGE_SLOTS) {
++			bool mok = true;
++			for (uint32_t i = 0; i < LOW_STAGE_SLOTS; i++) {
++				uint64_t iova = LOW_STAGE_GVA_BASE + (uint64_t)i * LOW_STAGE_SIZE;
++				int mrc = a6_map(&gpu, iova, low_stage_pa[i], LOW_STAGE_SIZE);
++				a6_log("GPUFLIP lowstage map%u iova=0x%llx pa=0x%llx rc=%d\n",
++				    i, iova, low_stage_pa[i], mrc);
++				if (mrc != 0) {
++					mok = false;
++					break;
++				}
++				low_stage_iova[i] = iova;
++			}
++			if (mok) {
++				low_stage_ok = true;
++			} else {
++				a6_log("GPUFLIP lowstage map failed; using pool stage\n");
++			}
++		}
+ 		gpu_ready = true;
+ 	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+@@ -324,6 +354,42 @@
+ 		a6_log("no contiguous memory for more page tables\n");
+ 	}
+ 	flush_dcache64((addr64_t)va, (unsigned)A6_POOL_SIZE, FALSE);
++	/* 0359: separate low-4GB staging slots for DPU scanout (see LOW_STAGE_* comments). */
++	for (uint32_t i = 0; i < LOW_STAGE_SLOTS; i++) {
++		vm_offset_t lva = 0;
++		ppnum_t maxp = (ppnum_t)(atop_64(0x100000000ULL) - 1);
++		ppnum_t mask64 = (ppnum_t)(atop_64(0x10000ULL) - 1);
++		kern_return_t kr = kmem_alloc_contig(kernel_map, &lva, LOW_STAGE_SIZE, PAGE_MASK, maxp, mask64,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++		if (kr != KERN_SUCCESS) {
++			a6_log("GPUFLIP lowstage[%u] 64K align failed rc=%d; retry 16K\n", i, kr);
++			kr = kmem_alloc_contig(kernel_map, &lva, LOW_STAGE_SIZE, PAGE_MASK, maxp, 0,
++			    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++		}
++		if (kr != KERN_SUCCESS) {
++			a6_log("GPUFLIP lowstage[%u] alloc failed rc=%d size=0x%llx\n", i, kr, LOW_STAGE_SIZE);
++			break;
++		}
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)lva);
++		uint64_t lpa = ptoa_64(pn);
++		if (!pn || lpa == 0 || lpa + LOW_STAGE_SIZE > 0x100000000ULL) {
++			a6_log("GPUFLIP lowstage[%u] bad pa=0x%llx kva=0x%llx\n", i, lpa, (uint64_t)lva);
++			break;
++		}
++		low_stage_kva[i] = lva;
++		low_stage_pa[i] = lpa;
++		low_stage_alloc_n++;
++		a6_log("GPUFLIP lowstage[%u] ok pa=0x%llx kva=0x%llx size=0x%llx\n",
++		    i, lpa, (uint64_t)lva, LOW_STAGE_SIZE);
++		flush_dcache64((addr64_t)lva, (unsigned)LOW_STAGE_SIZE, FALSE);
++	}
++	if (low_stage_alloc_n != LOW_STAGE_SLOTS) {
++		if (low_stage_alloc_n) {
++			a6_log("GPUFLIP lowstage incomplete %u/%u; disabling low stage\n",
++			    low_stage_alloc_n, LOW_STAGE_SLOTS);
++		}
++		low_stage_alloc_n = 0;
++	}
+ 	thread_t thread;
+ 	if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+@@ -639,6 +705,38 @@
+ #define DISPLAY_STAGE_SLOTS	4u
+ #define DISPLAY_STAGE_OFF1	(DISPLAY_STAGE_OFF + DISPLAY_STAGE_STRIDE)	/* slot 1 = 0x1000000 */
+ 
++/* 0359: stage slot geometry helpers.  With low_stage_ok, slots 0..1 live in the separate
++ * low-4GB buffers (GPU VA 0x30000000 + n * 0xA00000, physical < 4 GB for the DPU). */
++static uint32_t
++stage_slot_count(void)
++{
++	return low_stage_ok ? LOW_STAGE_SLOTS : DISPLAY_STAGE_SLOTS;
++}
++
++static uint64_t
++stage_slot_pa(uint32_t si)
++{
++	if (low_stage_ok)
++		return low_stage_pa[si & (LOW_STAGE_SLOTS - 1u)];
++	return gpu.pool_pa + DISPLAY_STAGE_OFF + (uint64_t)si * DISPLAY_STAGE_STRIDE;
++}
++
++static uint64_t
++stage_slot_iova(uint32_t si)
++{
++	if (low_stage_ok)
++		return low_stage_iova[si & (LOW_STAGE_SLOTS - 1u)];
++	return A6_GVA_POOL + DISPLAY_STAGE_OFF + (uint64_t)si * DISPLAY_STAGE_STRIDE;
++}
++
++static vm_offset_t
++stage_slot_kva(uint32_t si)
++{
++	if (low_stage_ok)
++		return low_stage_kva[si & (LOW_STAGE_SLOTS - 1u)];
++	return pool_kva + DISPLAY_STAGE_OFF + (uint64_t)si * DISPLAY_STAGE_STRIDE;
++}
++
+ /* 0333: the GPU writes one staging slot while the CPU copies the previous finished frame from the
+  * other slot at the next vsync. The pending frame's fence is checked, never waited on, in the flush. */
+ struct sweet_stage_pending {
+@@ -657,7 +755,7 @@
+ static void
+ sweet_stage_cancel_locked(void)
+ {
+-	for (uint32_t i = 0; i < DISPLAY_STAGE_SLOTS; i++) {
++	for (uint32_t i = 0; i < stage_slot_count(); i++) {
+ 		stage_pend[i].valid = false;
+ 	}
+ 	stage_next = 0;
+@@ -989,7 +1087,7 @@
+ 	struct a6_blit frame = {
+ 		.src_iova = SLOT_IOVA(s) + offset, .src_w = w, .src_h = h, .src_pitch = pitch,
+ 		.sx = sx, .sy = sy, .sw = sw, .sh = sh,
+-		.dst_iova = sweet_gpu_stage_enabled() ? (A6_GVA_POOL + DISPLAY_STAGE_OFF) : A6_GVA_FB,
++		.dst_iova = sweet_gpu_stage_enabled() ? (stage_slot_iova(0)) : A6_GVA_FB,
+ 		.dst_pitch = fb_pitch,
+ 		.dx = dx, .dy = dy, .dw = dw, .dh = dh, .filter = !(diag & 1u),
+ 	};
+@@ -1017,9 +1115,9 @@
+ 	uint32_t n = 0;
+ 	bool stage = sweet_gpu_stage_enabled() != 0;
+ 	uint32_t stage_si = 0;
+-	uint64_t stage_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF;
++	uint64_t stage_iova = stage_slot_iova(0);
+ 	if (stage) {
+-		uint32_t si = stage_next & (DISPLAY_STAGE_SLOTS - 1u);
++		uint32_t si = stage_next & (stage_slot_count() - 1u);
+ 		stage_si = si;
+ 		if (sweet_gpu_gpuflip_enabled() && panel_flip_ready && panel_scan_stage && si == panel_scan_slot) {
+ 			/* The DPU is scanning this slot; drop this present rather than tear it.
+@@ -1043,7 +1141,7 @@
+ 			stage_pend[si].valid = false;
+ 			stage_dropped++;
+ 		}
+-		stage_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF + (uint64_t)si * DISPLAY_STAGE_STRIDE;
++		stage_iova = stage_slot_iova(si);
+ 	}
+ 	if (dim > 0 || stage) {
+ 		/*
+@@ -1090,7 +1188,7 @@
+ 		}
+ 		if (!stage) {
+ 			struct a6_blit copy_all = {
+-				.src_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF,
++				.src_iova = stage_slot_iova(0),
+ 				.src_w = panel_w, .src_h = panel_h, .src_pitch = fb_pitch,
+ 				.sx = frame.dx, .sy = frame.dy, .sw = frame.dw, .sh = frame.dh,
+ 				.dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch,
+@@ -1113,7 +1211,7 @@
+ 		b.cy1 = bottom - 1;
+ 		n += blit_strips(&gpu, &b, ib + n);
+ 		/* ... the corner rows to the stage ... */
+-		b.dst_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF;
++		b.dst_iova = stage_slot_iova(0);
+ 		b.cy0 = top;
+ 		b.cy1 = top + ext - 1;
+ 		n += blit_strips(&gpu, &b, ib + n);
+@@ -1138,7 +1236,7 @@
+ 		for (uint32_t band = 0; band < 2; band++) {
+ 			uint32_t y = band ? bottom : top;
+ 			struct a6_blit copy = {
+-				.src_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF,
++				.src_iova = stage_slot_iova(0),
+ 				.src_w = panel_w, .src_h = panel_h, .src_pitch = fb_pitch,
+ 				.sx = frame.dx, .sy = y, .sw = frame.dw, .sh = ext,
+ 				.dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch,
+@@ -1208,7 +1306,7 @@
+ 	    dst_stride < panel_w * 4 || src_stride < panel_w * 4) {
+ 		return;
+ 	}
+-	uint8_t *stagep = (uint8_t *)(pool_kva + DISPLAY_STAGE_OFF + (uint64_t)si * DISPLAY_STAGE_STRIDE);
++	uint8_t *stagep = (uint8_t *)stage_slot_kva(si);
+ 	uint8_t *dstp = (uint8_t *)dst;
+ 	if (dx == 0 && dw == panel_w && src_stride == dst_stride) {
+ 		uint64_t off = (uint64_t)dy * src_stride;
+@@ -1255,7 +1353,7 @@
+ 	lck_mtx_lock(&sweet_gpu_lock);
+ 	if (allow_flip) {
+ 		int pick = -1;
+-		for (uint32_t i = 0; i < DISPLAY_STAGE_SLOTS; i++) {
++		for (uint32_t i = 0; i < stage_slot_count(); i++) {
+ 			if (!stage_pend[i].valid) {
+ 				continue;
+ 			}
+@@ -1268,7 +1366,7 @@
+ 		}
+ 		if (pick >= 0) {
+ 			struct sweet_stage_pending sp = stage_pend[pick];
+-			for (uint32_t i = 0; i < DISPLAY_STAGE_SLOTS; i++) {
++			for (uint32_t i = 0; i < stage_slot_count(); i++) {
+ 				if (stage_pend[i].valid && stage_pend[i].seq <= sp.seq) {
+ 					stage_pend[i].valid = false;
+ 					if ((int)i != pick) {
+@@ -1276,7 +1374,7 @@
+ 					}
+ 				}
+ 			}
+-			uint64_t pa = gpu.pool_pa + DISPLAY_STAGE_OFF + (uint64_t)pick * DISPLAY_STAGE_STRIDE;
++			uint64_t pa = stage_slot_pa((uint32_t)pick);
+ 			if (panel_flip_set_locked(pa, sp.src_stride)) {
+ 				panel_scan_stage = true;
+ 				panel_scan_slot = (uint32_t)pick;
+@@ -1317,7 +1415,7 @@
+ 			 * scanout untouched instead of syncing 10 MB back to fPixels. Fall through only
+ 			 * when some pending frame is actually ready to copy (a partial frame). */
+ 			bool any_done = false;
+-			for (uint32_t i = 0; i < DISPLAY_STAGE_SLOTS; i++) {
++			for (uint32_t i = 0; i < stage_slot_count(); i++) {
+ 				if (stage_pend[i].valid &&
+ 				    (stage_pend[i].fence == 0 || a6_fence_done(&gpu, stage_pend[i].fence))) {
+ 					any_done = true;
+@@ -1337,7 +1435,7 @@
+ 	}
+ 	for (;;) {
+ 		int pick = -1;
+-		for (uint32_t i = 0; i < DISPLAY_STAGE_SLOTS; i++) {
++		for (uint32_t i = 0; i < stage_slot_count(); i++) {
+ 			if (stage_pend[i].valid && (pick < 0 || stage_pend[i].seq < stage_pend[pick].seq)) {
+ 				pick = (int)i;
+ 			}

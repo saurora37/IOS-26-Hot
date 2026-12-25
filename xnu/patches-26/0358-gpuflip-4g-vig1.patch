@@ -1,0 +1,86 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -297,7 +297,8 @@
+ 	/* 0357: DPU scanout addresses are 32-bit.  Prefer a pool below 4 GB so the
+ 	 * staging slots can be flipped directly; fall back to an unrestricted pool
+ 	 * (sweet_gpu_panel_anchor then refuses the flip and the copy path remains). */
+-	if (kmem_alloc_contig(kernel_map, &va, A6_POOL_SIZE, PAGE_MASK, (ppnum_t)0xfffff,
++	if (kmem_alloc_contig(kernel_map, &va, A6_POOL_SIZE, PAGE_MASK,
++	    (ppnum_t)(atop_64(0x100000000ULL) - 1),
+ 	    (ppnum_t)(atop_64(A6_POOL_ALIGN) - 1),
+ 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		a6_log("no contiguous pool below 4GB; retrying unrestricted\n");
+@@ -843,6 +844,7 @@
+ static uint64_t panel_fb_pa;
+ static uint32_t panel_fb_pitch;
+ static int32_t panel_vig_disp[2];
++static bool panel_vig1_on;
+ static uint32_t flip_frames, flip_failures;
+ static uint64_t flip_interval_abs, flip_last_abs;
+ 
+@@ -866,16 +868,18 @@
+ 		return false;
+ 	}
+ 	uint64_t p0 = pa + (uint64_t)(int64_t)panel_vig_disp[0];
+-	uint64_t p1 = pa + (uint64_t)(int64_t)panel_vig_disp[1];
+-	if (p0 > 0xffffffffULL || p1 > 0xffffffffULL) {
++	uint64_t p1 = panel_vig1_on ? pa + (uint64_t)(int64_t)panel_vig_disp[1] : 0;
++	if (p0 > 0xffffffffULL || (panel_vig1_on && p1 > 0xffffffffULL)) {
+ 		return false;
+ 	}
+ 	/* Keep ABL's source X/Y, format, unpack, scaling and routing; move only the
+-	 * two split pipes to the new buffer and set both strides before the flush. */
++	 * active scan pipes to the new buffer and set their strides before the flush. */
+ 	a6_wr(SSPP_VIG(0) + SSPP_YSTRIDE0, stride);
+-	a6_wr(SSPP_VIG(1) + SSPP_YSTRIDE0, stride);
+ 	a6_wr(SSPP_VIG(0) + 0x14, (uint32_t)p0);
+-	a6_wr(SSPP_VIG(1) + 0x14, (uint32_t)p1);
++	if (panel_vig1_on) {
++		a6_wr(SSPP_VIG(1) + SSPP_YSTRIDE0, stride);
++		a6_wr(SSPP_VIG(1) + 0x14, (uint32_t)p1);
++	}
+ 	a6_wr(CTL0_FLUSH, 0x3);
+ 	return true;
+ }
+@@ -910,24 +914,26 @@
+ 	uint32_t s1 = a6_rd(SSPP_VIG(1) + SSPP_YSTRIDE0);
+ 	int64_t fb = (int64_t)(uint32_t)fb_pa;
+ 	int64_t d0 = (int64_t)v0 - fb;
+-	int64_t d1 = (int64_t)v1 - fb;
++	bool v1_on = (v1 != 0 || s1 != 0);
++	int64_t d1 = v1_on ? (int64_t)v1 - fb : 0;
+ 	int64_t lim = (int64_t)panel_w * 4 + 64;
+ 	bool ok = fb_pa != 0 && fb_pa + (uint64_t)fb_pitch * panel_h <= 0x100000000ULL &&
+-	    v0 != 0 && v1 != 0 && (v0 & 3) == 0 && (v1 & 3) == 0 &&
+-	    d0 >= -lim && d0 <= lim && d1 >= -lim && d1 <= lim;
++	    v0 != 0 && (v0 & 3) == 0 && d0 >= -lim && d0 <= lim &&
++	    (!v1_on || (v1 != 0 && (v1 & 3) == 0 && d1 >= -lim && d1 <= lim));
+ 	if (!ok) {
+ 		panel_flip_failed = true;
+-		a6_log("GPUFLIP anchor refused fb=%08x pitch=%u vig0=%08x/%u vig1=%08x/%u d=%lld/%lld\n",
+-		    (uint32_t)fb_pa, fb_pitch, v0, s0, v1, s1, d0, d1);
++		a6_log("GPUFLIP anchor refused fb=%08x pitch=%u vig0=%08x/%u vig1=%08x/%u v1on=%d d=%lld/%lld\n",
++		    (uint32_t)fb_pa, fb_pitch, v0, s0, v1, s1, v1_on ? 1 : 0, d0, d1);
+ 		return;
+ 	}
+ 	panel_fb_pa = fb_pa;
+ 	panel_fb_pitch = fb_pitch;
+ 	panel_vig_disp[0] = (int32_t)d0;
+ 	panel_vig_disp[1] = (int32_t)d1;
++	panel_vig1_on = v1_on;
+ 	panel_flip_ready = true;
+-	a6_log("GPUFLIP anchor ok fb=%08x pitch=%u vig0=%08x/%u(+%d) vig1=%08x/%u(+%d)\n",
+-	    (uint32_t)fb_pa, fb_pitch, v0, s0, (int)d0, v1, s1, (int)d1);
++	a6_log("GPUFLIP anchor ok fb=%08x pitch=%u vig0=%08x/%u(+%d) vig1=%08x/%u(+%d) v1on=%d\n",
++	    (uint32_t)fb_pa, fb_pitch, v0, s0, (int)d0, v1, s1, (int)d1, v1_on ? 1 : 0);
+ }
+ 
+ /*
+@@ -1019,6 +1025,7 @@
+ 			/* The DPU is scanning this slot; drop this present rather than tear it.
+ 			 * The previous frame stays on screen and the next present uses the other slot. */
+ 			stage_dropped++;
++			stage_next++;
+ 			lck_mtx_unlock(&sweet_gpu_lock);
+ 			*out_dx = frame.dx;
+ 			*out_dy = frame.dy;

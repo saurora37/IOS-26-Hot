@@ -1,0 +1,76 @@
+--- old/bsd/dev/sweet_gpu.c	2026-12-24 11:02:48.493600881 +0800
++++ new/bsd/dev/sweet_gpu.c	2026-12-24 11:02:48.612598789 +0800
+@@ -70,11 +70,16 @@
+ 
+ static struct a6_gpu gpu;
+ static vm_offset_t pool_kva;
+-/* 0359: when the 48 MB pool lands above 4 GB, the DPU cannot scan its staging slots
+- * (32-bit source address).  Allocate two separate ~10 MB staging slots below 4 GB,
+- * map them into the GPU at a free GPU VA range, and use them instead of pool slots. */
++/* 0360: XNU's ADT RAM base is 0x100000000 (all managed pages are above 4 GB), so
++ * kmem_alloc_contig below 4 GB finds nothing (0359: KERN_NO_SPACE rc=3).  The
++ * raphael cont_splash_region reserved by ABL spans 0x9c000000..0x9e400000
++ * (36 MB); AppleCLCD scans the first 0xA00000 (4352*2340 = 0x9b6400).  Carve
++ * two 10 MB staging slots from its tail (0x9ca00000, 0x9d400000), both below
++ * 4 GB and 2 MB aligned, map them into kernel VA for CPU access, and map them
++ * into the GPU at 0x30000000 so the DPU can scan them out directly. */
+ #define LOW_STAGE_SIZE		0xA00000ULL
+ #define LOW_STAGE_SLOTS		2u
++#define LOW_STAGE_PA_BASE	0x9ca00000ULL
+ #define LOW_STAGE_GVA_BASE	0x30000000ULL
+ static vm_offset_t low_stage_kva[LOW_STAGE_SLOTS];
+ static uint64_t low_stage_pa[LOW_STAGE_SLOTS];
+@@ -354,34 +359,31 @@
+ 		a6_log("no contiguous memory for more page tables\n");
+ 	}
+ 	flush_dcache64((addr64_t)va, (unsigned)A6_POOL_SIZE, FALSE);
+-	/* 0359: separate low-4GB staging slots for DPU scanout (see LOW_STAGE_* comments). */
++	/* 0361: low-4GB staging slots carved from the tail of cont_splash_region
++	 * (see LOW_STAGE_* comments).  Map the RAM through the same ml_io_map path
++	 * the GPU register windows already use, with a cacheable DRAM attribute
++	 * (VM_WIMG_DEFAULT).  Bare VAONLY + pmap_map_block_addr + uncached memset
++	 * died before the first ok log in 0360. */
+ 	for (uint32_t i = 0; i < LOW_STAGE_SLOTS; i++) {
+-		vm_offset_t lva = 0;
+-		ppnum_t maxp = (ppnum_t)(atop_64(0x100000000ULL) - 1);
+-		ppnum_t mask64 = (ppnum_t)(atop_64(0x10000ULL) - 1);
+-		kern_return_t kr = kmem_alloc_contig(kernel_map, &lva, LOW_STAGE_SIZE, PAGE_MASK, maxp, mask64,
+-		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
+-		if (kr != KERN_SUCCESS) {
+-			a6_log("GPUFLIP lowstage[%u] 64K align failed rc=%d; retry 16K\n", i, kr);
+-			kr = kmem_alloc_contig(kernel_map, &lva, LOW_STAGE_SIZE, PAGE_MASK, maxp, 0,
+-			    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
+-		}
+-		if (kr != KERN_SUCCESS) {
+-			a6_log("GPUFLIP lowstage[%u] alloc failed rc=%d size=0x%llx\n", i, kr, LOW_STAGE_SIZE);
+-			break;
+-		}
+-		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)lva);
+-		uint64_t lpa = ptoa_64(pn);
+-		if (!pn || lpa == 0 || lpa + LOW_STAGE_SIZE > 0x100000000ULL) {
+-			a6_log("GPUFLIP lowstage[%u] bad pa=0x%llx kva=0x%llx\n", i, lpa, (uint64_t)lva);
++		uint64_t lpa = LOW_STAGE_PA_BASE + (uint64_t)i * LOW_STAGE_SIZE;
++		vm_offset_t lva = ml_io_map_unmappable((vm_offset_t)lpa, (vm_size_t)LOW_STAGE_SIZE,
++		    VM_WIMG_DEFAULT);
++		if (!lva) {
++			a6_log("GPUFLIP lowstage[%u] map failed pa=0x%llx\n", i, lpa);
+ 			break;
+ 		}
++		volatile uint32_t *lp = (volatile uint32_t *)lva;
++		lp[0] = 0x5a5a5a5a;
++		lp[(LOW_STAGE_SIZE / 4) - 1] = 0xa5a5a5a5;
++		uint32_t rb0 = lp[0];
++		uint32_t rb1 = lp[(LOW_STAGE_SIZE / 4) - 1];
++		memset((void *)lva, 0, (size_t)LOW_STAGE_SIZE);
++		flush_dcache64((addr64_t)lva, (unsigned)LOW_STAGE_SIZE, FALSE);
+ 		low_stage_kva[i] = lva;
+ 		low_stage_pa[i] = lpa;
+ 		low_stage_alloc_n++;
+-		a6_log("GPUFLIP lowstage[%u] ok pa=0x%llx kva=0x%llx size=0x%llx\n",
+-		    i, lpa, (uint64_t)lva, LOW_STAGE_SIZE);
+-		flush_dcache64((addr64_t)lva, (unsigned)LOW_STAGE_SIZE, FALSE);
++		a6_log("GPUFLIP lowstage[%u] ok pa=0x%llx kva=0x%llx size=0x%llx rb=%08x/%08x\n",
++		    i, lpa, (uint64_t)lva, LOW_STAGE_SIZE, rb0, rb1);
+ 	}
+ 	if (low_stage_alloc_n != LOW_STAGE_SLOTS) {
+ 		if (low_stage_alloc_n) {

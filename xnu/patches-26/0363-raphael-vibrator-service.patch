@@ -1,0 +1,309 @@
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -475,4 +475,9 @@
+ static volatile uint32_t rh_heard_peak;
++/* 0363: mailbox for iokit/Kernel/arm/SweetVibrator.cpp (the "vibrator" FigVibrator drives). */
++static volatile uint32_t rh_vib_tap_seq, rh_vib_tap_level;
++static volatile uint32_t rh_vib_buzz_on, rh_vib_buzz_level;
++static uint32_t rh_tap_seen;
++static uint64_t rh_vib_last_us;
+ 
+ static uint64_t
+ rh_now_us(void)
+@@ -770,3 +770,21 @@
+ 		bool active = heard != 0 && quiet <= heard && (now - heard) < RH_ACTIVE_US;
+ 
++		/* 0363: serve SweetVibrator taps/buzz while the PCM path is idle. */
++		uint32_t tap_seq = rh_vib_tap_seq;
++		if (tap_seq != rh_tap_seen) {
++			rh_tap_seen = tap_seq;
++			if (state == RH_IDLE && !rh_bad && now - rh_vib_last_us >= 15000ull &&
++			    rh_start(rh_vib_tap_level ? rh_vib_tap_level : 28000u)) {
++				rh_vib_last_us = now;
++			}
++		}
++		if (rh_vib_buzz_on && state == RH_IDLE) {
++			if (now - rh_vib_last_us >= 25000ull) {
++				if (rh_start(rh_vib_buzz_level ? rh_vib_buzz_level : 28000u)) {
++					rh_vib_last_us = now;
++				} else if (rh_bad) {
++					rh_vib_buzz_on = 0;
++				}
++			}
++		}
+ 		if (state == RH_COOLDOWN && now >= rest_until) {
+@@ -873,4 +873,39 @@
+ 	}
+ }
+ 
++
++int
++raphael_haptic_ready(void)
++{
++	return rh_ready && !rh_bad ? 1 : 0;
++}
++
++int
++raphael_haptic_tap(uint32_t level)
++{
++	if (!rh_ready || rh_bad) {
++		return ENODEV;
++	}
++	rh_vib_tap_level = level > 32767u ? 32767u : level;
++	OSMemoryBarrier();
++	rh_vib_tap_seq = rh_vib_tap_seq + 1;
++	return 0;
++}
++
++int
++raphael_haptic_buzz(int on, uint32_t level)
++{
++	if (!on) {
++		rh_vib_buzz_on = 0;
++		return rh_ready && !rh_bad ? 0 : ENODEV;
++	}
++	if (!rh_ready || rh_bad) {
++		return ENODEV;
++	}
++	rh_vib_buzz_level = level > 32767u ? 32767u : level;
++	OSMemoryBarrier();
++	rh_vib_buzz_on = 1;
++	return 0;
++}
++
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -19,5 +19,6 @@
+ iokit/Kernel/arm/SweetAccelerator.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetAMFI.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/SweetM2Scaler.cpp                               optional iokitcpp
++iokit/Kernel/arm/SweetVibrator.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetBluetooth.cpp                              optional iokitcpp
+ iokit/Kernel/arm/RedwoodWLAN.cpp                                 optional iokitcpp
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -107,4 +107,9 @@
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AppleM2ScalerCSCDriver;"
+     "   },",
++    "   {",
++    "     'IOClass'         = SweetVibrator;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetVibrator;"
++    "   },",
+ #endif
+diff --git a/iokit/Kernel/arm/SweetVibrator.cpp b/iokit/Kernel/arm/SweetVibrator.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetVibrator.cpp
+@@ -0,0 +1,206 @@
++/*
++ * 0363: IOKit "vibrator" service for the legacy FigVibrator path on raphael.
++ *
++ * iOS 26's MobileGestalt has no DeviceSupportsClosedLoopHaptics answer on this
++ * port, so UI feedback and vibration patterns fall back to FigVibrator:
++ * IOServiceGetMatchingService(IOServiceNameMatching("vibrator")) followed by
++ * IORegistryEntrySetCFProperties with:
++ *   start:   { intensity = SInt32 16.16 (0..1), hertz_millisecs = [ on-state, ms, off-state, ms, ... ], repeat = bool }
++ *   pattern: { hertz_millisecs = normalized pattern array, repeat = false }
++ *   stop:    a plain CFNumber 0 (not a dictionary)
++ * The actual motor is PM8150B ERM (bsd/dev/sweet_spmi.c, 0335).  Requests are
++ * queued to its kernel thread; short on-segments become a single ERM click,
++ * longer ones retrigger the finite waveform while the segment is active.
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSCollectionIterator.h>
++#include <kern/thread_call.h>
++
++extern "C" {
++int raphael_haptic_ready(void);
++int raphael_haptic_tap(uint32_t level);
++int raphael_haptic_buzz(int on, uint32_t level);
++}
++
++#define VIB_SEGMENTS    32u
++
++class SweetVibrator : public IOService {
++	OSDeclareDefaultStructors(SweetVibrator);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++private:
++	static void run(thread_call_param_t self, thread_call_param_t);
++	void play(void);
++	bool waitFor(uint32_t gen, uint32_t ms);
++	IOLock *fLock;
++	thread_call_t fCall;
++	volatile uint32_t fGen;
++	struct { bool on; uint32_t level; uint32_t ms; } fSeg[VIB_SEGMENTS];   /* level: 0..65536 */
++	uint32_t fCount;
++	bool fRepeat;
++	uint32_t fRequests;
++};
++OSDefineMetaClassAndStructors(SweetVibrator, IOService);
++
++bool
++SweetVibrator::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fLock = IOLockAlloc();
++	fCall = thread_call_allocate(&SweetVibrator::run, this);
++	if (fLock == NULL || fCall == NULL) {
++		return false;
++	}
++	setName("vibrator");                    /* IOServiceNameMatching("vibrator") */
++	registerService();
++	IOLog("RAPHAEL VIBRATOR: \"vibrator\" registered (FigVibrator -> PM8150B ERM, motor %s)\n",
++	    raphael_haptic_ready() ? "ready" : "pending ERM probe");
++	return true;
++}
++
++static uint32_t
++vib_level(OSObject *o, uint32_t fallback)
++{
++	if (OSNumber *n = OSDynamicCast(OSNumber, o)) {
++		uint64_t v = n->unsigned64BitValue();
++		return v > 65536u ? 65536u : (uint32_t)v;
++	}
++	if (OSDictionary *d = OSDynamicCast(OSDictionary, o)) {
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
++		uint32_t level = fallback;
++		if (it) {
++			while (OSString *k = OSDynamicCast(OSString, it->getNextObject())) {
++				if (OSNumber *n = OSDynamicCast(OSNumber, d->getObject(k))) {
++					uint64_t v = n->unsigned64BitValue();
++					level = v > 65536u ? 65536u : (uint32_t)v;
++					break;
++				}
++			}
++			it->release();
++		}
++		return level;
++	}
++	return fallback;
++}
++
++IOReturn
++SweetVibrator::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	IOLockLock(fLock);
++	fGen++;
++	fCount = 0;
++	fRepeat = false;
++	if (d != NULL) {
++		uint32_t level = vib_level(d->getObject("intensity"), 65536u);
++		OSArray *a = OSDynamicCast(OSArray, d->getObject("hertz_millisecs"));
++		for (unsigned i = 0; a != NULL && i + 1 < a->getCount() && fCount < VIB_SEGMENTS; i += 2) {
++			OSObject *state = a->getObject(i);
++			OSNumber *ms = OSDynamicCast(OSNumber, a->getObject(i + 1));
++			if (ms == NULL) {
++				continue;
++			}
++			bool on = state != kOSBooleanFalse && state != NULL;
++			fSeg[fCount].on = on;
++			fSeg[fCount].level = on ? vib_level(state, level) : 0;
++			uint64_t v = ms->unsigned64BitValue();
++			fSeg[fCount].ms = v > 10000u ? 10000u : (uint32_t)v;
++			fCount++;
++		}
++		fRepeat = d->getObject("repeat") == kOSBooleanTrue;
++	}
++	uint32_t n = ++fRequests, count = fCount;
++	bool repeat = fRepeat;
++	char segs[8 * 18 + 8] = "";
++	for (uint32_t i = 0; i < count && i < 8; i++) {
++		char one[20];
++		snprintf(one, sizeof(one), " %s%u@%u", fSeg[i].on ? "+" : "-", fSeg[i].ms, fSeg[i].level >> 8);
++		strlcat(segs, one, sizeof(segs));
++	}
++	IOLockUnlock(fLock);
++	if (n <= 40 || n % 100 == 0) {
++		if (d == NULL) {
++			OSNumber *num = OSDynamicCast(OSNumber, properties);
++			IOLog("RAPHAEL VIBRATOR: request #%u: stop (%s %llu)\n", n,
++			    properties ? properties->getMetaClass()->getClassName() : "null",
++			    num ? num->unsigned64BitValue() : 0ull);
++		} else {
++			OSObject *hm = d->getObject("hertz_millisecs");
++			IOLog("RAPHAEL VIBRATOR: request #%u: %u segment(s)%s [ms@level/256]%s%s (keys %u, hertz_millisecs %s)\n",
++			    n, count, repeat ? " REPEAT" : "", segs, count > 8 ? " ..." : "",
++			    d->getCount(), hm ? hm->getMetaClass()->getClassName() : "missing");
++		}
++	}
++	(void)raphael_haptic_buzz(0, 0);
++	if (count != 0) {
++		thread_call_enter(fCall);
++	}
++	return kIOReturnSuccess;
++}
++
++/* false: a newer request came in */
++bool
++SweetVibrator::waitFor(uint32_t gen, uint32_t ms)
++{
++	while (ms > 0) {
++		if (fGen != gen) {
++			return false;
++		}
++		uint32_t step = ms > 10 ? 10 : ms;
++		IOSleep(step);
++		ms -= step;
++	}
++	return fGen == gen;
++}
++
++void
++SweetVibrator::run(thread_call_param_t self, thread_call_param_t)
++{
++	((SweetVibrator *)self)->play();
++}
++
++void
++SweetVibrator::play(void)
++{
++	IOLockLock(fLock);
++	uint32_t gen = fGen, count = fCount;
++	bool repeat = fRepeat;
++	decltype(fSeg) seg;
++	memcpy(seg, fSeg, sizeof(seg));
++	IOLockUnlock(fLock);
++	uint32_t total = 0;
++	do {
++		for (uint32_t i = 0; i < count && fGen == gen; i++) {
++			uint32_t ms = seg[i].ms ? seg[i].ms : 1;
++			if (seg[i].on && ms <= 45) {
++				(void)raphael_haptic_tap(seg[i].level);
++				(void)waitFor(gen, ms);
++			} else if (seg[i].on) {
++				(void)raphael_haptic_buzz(1, seg[i].level);
++				bool same = waitFor(gen, ms);
++				if (same) {
++					(void)raphael_haptic_buzz(0, 0);
++				}
++			} else {
++				(void)waitFor(gen, ms);
++			}
++			total += ms;
++		}
++	} while (repeat && fGen == gen && total < 30000u);
++	if (fGen == gen) {
++		(void)raphael_haptic_buzz(0, 0);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

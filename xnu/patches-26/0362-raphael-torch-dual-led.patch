@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seia HackiOS <seia@local>
+Date: Fri, 25 Dec 2026 03:10:00 +0800
+Subject: [PATCH] raphael: PM8150L dual-LED rear torch (flash0+flash1 / torch0+torch1)
+
+raphael led_flash_rear wires both PM8150L flash/torch channels through
+switch2 (led-mask=0x3), while the inherited RMX1931 driver only enabled
+LED1. Enable/disable LED1+LED2, program both current targets and safety
+timers, use full 0x0f IRES field, clear STROBE_CFG/HW strobe select, and
+report LED short/open faults from STATUS1.
+---
+diff --git a/bsd/dev/rmx1931_torch.c b/bsd/dev/rmx1931_torch.c
+--- a/bsd/dev/rmx1931_torch.c
++++ b/bsd/dev/rmx1931_torch.c
+@@ -1,19 +1,24 @@
+ /*
+- * Realme X2 Pro (RMX1931 / samurai, SM8150-AC) rear flashlight driver
+- * (/dev/hakios-torch for Control Center & AVFlashlight via libsweet_media.dylib).
++ * Realme X2 Pro (RMX1931 / samurai) and Redmi K20 Pro (raphael) rear flashlight
++ * driver (/dev/hakios-torch for Control Center & AVFlashlight via
++ * libsweet_media.dylib).
+  *
+- * Hardware facts (from RMX1931 live FDT /soc/qcom,spmi@c440000/qcom,pm8150l@5/
+- * qcom,leds@d300 and leds-qpnp-flash-v2.c):
+- *   - Peripheral: PM8150L SID 5, base 0xd300 (PPID 0x5d3), qpnp-flash-led-v2
+- *   - Channel 0:  led:torch_0 (qcom,id=0, ires-ua=12500, max-current=200 mA)
+- *                 + led:switch_0 (led-mask=0x1). Capped here at 125 mA and
+- *                 at most 30 s continuous on-time per activation.
+- *   - Thermal:    PM8150L temp-alarm (SID 4, 0x2400) + RMX1931 battery temp
+- *                 cutoff (>= 45.0 C) + VPH droop / fault status checks every 100 ms.
++ * Hardware facts (RMX1931 live FDT + raphael Android DTS, both PM8150L SID 5
++ * base 0xd300, PPID 0x5d3, qpnp-flash-led-v2):
++ *   - raphael led_flash_rear uses pm8150l_flash0 + pm8150l_flash1 and
++ *     pm8150l_torch0 + pm8150l_torch1 via switch2 (led-mask=0x3): LED1 and LED2
++ *     are both wired to the rear torch. RMX1931 only populates LED1, which is
++ *     harmless when both channels are enabled.
++ *   - Channel 0/1: torch_0 / torch_1, ires-ua=12500, 300 mA each on raphael.
++ *     Capped here at 125 mA per LED (250 mA total) and at most 30 s continuous
++ *     on-time per activation.
++ *   - Thermal:    PM8150L temp-alarm (SID 4, 0x2400) + battery temp cutoff
++ *                 (>= 45.0 C) + VPH droop / fault status checks every 100 ms.
+  *
+  * Strictly whitelisted SPMI writes ONLY to PPID 0x5d3 regs:
+- *   0x40 SAFETY_TMR(0), 0x43 TGR_CURRENT(0), 0x46 MOD_CTRL,
+- *   0x47 IRES, 0x49 STROBE_CTRL(0), 0x4c EN_LED_CTRL.
++ *   0x40/0x41 SAFETY_TMR(0/1), 0x43/0x44 TGR_CURRENT(0/1), 0x46 MOD_CTRL,
++ *   0x47 IRES (LED1 [1:0], LED2 [3:2]), 0x48 STROBE_CFG,
++ *   0x49/0x4a STROBE_CTRL(0/1), 0x4c EN_LED_CTRL (bit 0 LED1, bit 1 LED2).
+  *
+  * Boot-args:
+  *   rmxtorch=0       disable driver
+@@ -56,17 +61,22 @@
+ 
+ #define FLASH_REG_TYPE          0x04u   /* 0x18 */
+ #define FLASH_REG_SUBTYPE       0x05u   /* >= 0x04 on flash-led-v2 */
+-#define FLASH_REG_STATUS1       0x08u
++#define FLASH_REG_STATUS1       0x08u   /* non-zero = LED short/open fault */
+ #define FLASH_REG_STATUS2       0x09u   /* bit 4 VPH droop, [2:0] thermal */
+ #define FLASH_REG_INT_RT_STS    0x10u   /* bit 0 fault */
+ #define FLASH_REG_SAFETY_TMR0   0x40u   /* 0x13 = safety timer disabled (torch) */
++#define FLASH_REG_SAFETY_TMR1   0x41u
+ #define FLASH_REG_TGR_CURRENT0  0x43u   /* [6:0] current code */
++#define FLASH_REG_TGR_CURRENT1  0x44u
+ #define FLASH_REG_MOD_CTRL      0x46u   /* bit 7 module enable */
+-#define FLASH_REG_IRES          0x47u   /* [1:0] LED1 resolution: 0=12.5mA, 3=5.0mA */
+-#define FLASH_REG_STROBE_CTRL0  0x49u   /* [2:0] 0 = SW strobe */
+-#define FLASH_REG_EN_LED_CTRL   0x4cu   /* bit 0 LED1 enable */
++#define FLASH_REG_IRES          0x47u   /* [1:0] LED1, [3:2] LED2: 0=12.5mA, 3=5.0mA */
++#define FLASH_REG_STROBE_CFG    0x48u   /* [1:0] HW strobe option, 0 = SW */
++#define FLASH_REG_STROBE_CTRL0  0x49u   /* LED1: bit 2 HW/SW select, [2:0] 0 = SW strobe */
++#define FLASH_REG_STROBE_CTRL1  0x4au   /* LED2 */
++#define FLASH_REG_EN_LED_CTRL   0x4cu   /* bit 0 LED1, bit 1 LED2 */
+ 
+-#define TORCH_MAX_MA            125u    /* conservative continuous torch cap */
++#define TORCH_LED_MASK          0x03u   /* raphael: torch0 + torch1 both wired */
++#define TORCH_MAX_MA            125u    /* conservative per-LED continuous torch cap */
+ #define TORCH_DEFAULT_MAX_SECS  30u
+ 
+ static LCK_GRP_DECLARE(rmx_torch_grp, "rmx-torch");
+@@ -147,9 +157,11 @@
+ static bool
+ tr_reg_writable(uint8_t reg)
+ {
+-	return reg == FLASH_REG_SAFETY_TMR0 || reg == FLASH_REG_TGR_CURRENT0 ||
++	return reg == FLASH_REG_SAFETY_TMR0 || reg == FLASH_REG_SAFETY_TMR1 ||
++	       reg == FLASH_REG_TGR_CURRENT0 || reg == FLASH_REG_TGR_CURRENT1 ||
+ 	       reg == FLASH_REG_MOD_CTRL || reg == FLASH_REG_IRES ||
+-	       reg == FLASH_REG_STROBE_CTRL0 || reg == FLASH_REG_EN_LED_CTRL;
++	       reg == FLASH_REG_STROBE_CFG || reg == FLASH_REG_STROBE_CTRL0 ||
++	       reg == FLASH_REG_STROBE_CTRL1 || reg == FLASH_REG_EN_LED_CTRL;
+ }
+ 
+ static bool
+@@ -206,11 +218,14 @@
+ static bool
+ tr_hw_off(void)
+ {
+-	bool a = tr_reg_mask(FLASH_REG_EN_LED_CTRL, 0x01u, 0x00u);
++	/* Kill both LED gates first, then clear current/timers and module enable. */
++	bool a = tr_reg_mask(FLASH_REG_EN_LED_CTRL, TORCH_LED_MASK, 0x00u);
+ 	bool b = tr_reg_mask(FLASH_REG_TGR_CURRENT0, 0x7fu, 0x00u);
+-	bool c = tr_reg_write(FLASH_REG_SAFETY_TMR0, 0x13u);
+-	bool d = tr_reg_write(FLASH_REG_MOD_CTRL, 0x00u);
+-	return a && b && c && d;
++	bool c = tr_reg_mask(FLASH_REG_TGR_CURRENT1, 0x7fu, 0x00u);
++	bool d = tr_reg_write(FLASH_REG_SAFETY_TMR0, 0x13u);
++	bool e = tr_reg_write(FLASH_REG_SAFETY_TMR1, 0x13u);
++	bool f = tr_reg_write(FLASH_REG_MOD_CTRL, 0x00u);
++	return a && b && c && d && e && f;
+ }
+ 
+ static bool
+@@ -222,7 +237,7 @@
+ 	if (level_1000 > 1000u) {
+ 		level_1000 = 1000u;
+ 	}
+-	/* Scale 1..1000 -> 13..125 mA; apply PM8150L_IRES_WA (5 mA step) for <= 20 mA. */
++	/* Scale 1..1000 -> 13..125 mA per LED; apply PM8150L_IRES_WA (5 mA step) for <= 20 mA. */
+ 	uint32_t ma = (TORCH_MAX_MA * level_1000 + 999u) / 1000u;
+ 	if (ma < 10u) {
+ 		ma = 10u;
+@@ -236,15 +251,21 @@
+ 		uint32_t steps = (ma * 1000u) / 12500u;
+ 		code = (uint8_t)((steps > 0 ? steps - 1u : 0u));
+ 		if (code > 9u) {
+-			code = 9u;      /* 125 mA hard ceiling */
++			code = 9u;      /* 125 mA per-LED hard ceiling */
+ 		}
+ 	}
+-	if (!tr_reg_mask(FLASH_REG_STROBE_CTRL0, 0x07u, 0x00u) ||
+-	    !tr_reg_mask(FLASH_REG_IRES, 0x03u, ires_bits) ||
++	/* Duplicate the 2-bit resolution into LED1 [1:0] and LED2 [3:2]. */
++	uint8_t ires_pair = (uint8_t)((ires_bits & 0x03u) | ((ires_bits & 0x03u) << 2));
++	if (!tr_reg_mask(FLASH_REG_STROBE_CFG, 0x03u, 0x00u) ||
++	    !tr_reg_mask(FLASH_REG_STROBE_CTRL0, 0x07u, 0x00u) ||
++	    !tr_reg_mask(FLASH_REG_STROBE_CTRL1, 0x07u, 0x00u) ||
++	    !tr_reg_mask(FLASH_REG_IRES, 0x0fu, ires_pair) ||
+ 	    !tr_reg_mask(FLASH_REG_TGR_CURRENT0, 0x7fu, code) ||
++	    !tr_reg_mask(FLASH_REG_TGR_CURRENT1, 0x7fu, code) ||
+ 	    !tr_reg_write(FLASH_REG_SAFETY_TMR0, 0x13u) ||
++	    !tr_reg_write(FLASH_REG_SAFETY_TMR1, 0x13u) ||
+ 	    !tr_reg_write(FLASH_REG_MOD_CTRL, 0x80u) ||
+-	    !tr_reg_mask(FLASH_REG_EN_LED_CTRL, 0x01u, 0x01u)) {
++	    !tr_reg_mask(FLASH_REG_EN_LED_CTRL, TORCH_LED_MASK, TORCH_LED_MASK)) {
+ 		(void)tr_hw_off();
+ 		return false;
+ 	}
+@@ -254,12 +275,14 @@
+ static const char *
+ tr_check_trouble(void)
+ {
+-	uint8_t rt = 0, s2 = 0;
+-	if (!tr_reg_read(FLASH_REG_INT_RT_STS, &rt) || !tr_reg_read(FLASH_REG_STATUS2, &s2)) {
++	uint8_t rt = 0, s1 = 0, s2 = 0;
++	if (!tr_reg_read(FLASH_REG_INT_RT_STS, &rt) ||
++	    !tr_reg_read(FLASH_REG_STATUS1, &s1) ||
++	    !tr_reg_read(FLASH_REG_STATUS2, &s2)) {
+ 		return "flash status unreadable";
+ 	}
+-	if (rt & 0x01u) {
+-		return "flash fault interrupt";
++	if ((rt & 0x01u) || s1 != 0) {
++		return "LED short/open fault";
+ 	}
+ 	if (s2 & 0x17u) {
+ 		return "VPH droop or LED thermal derate";
+@@ -498,7 +521,7 @@
+ 		printf("RMX TORCH: failed to create /dev/hakios-torch\n");
+ 		return;
+ 	}
+-	printf("RMX TORCH: /dev/hakios-torch ready (PM8150L ppid=%#x apid=%u type=%#x sub=%#x max=%umA/%us)\n",
++	printf("RMX TORCH: /dev/hakios-torch ready (PM8150L ppid=%#x apid=%u type=%#x sub=%#x dual-LED max=2x%umA/%us)\n",
+ 	    TORCH_PPID, found, type, subtype, TORCH_MAX_MA, tr_max_secs);
+ 	if (kernel_thread_start(tr_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+-- 
+2.43.0
