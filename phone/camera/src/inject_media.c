@@ -797,7 +797,13 @@ fix366_input_for_still(id self, SEL selector, id settings, id port_type, void *p
 		id rid = nil;
 		id key = nil;
 		id delegate = nil;
+		id requested_req = nil;
+		id req_queue = nil;
+		id state_machine = nil;
+		int req_err = 0, sm_before = -99, sm_after = -99;
 		int enq = -9999;
+		const char *scfg_cls = "(nil)";
+		const char *scfg_desc = "(nil)";
 		uintptr_t slide = 0;
 		if (fix366_input_still_original != NULL) {
 			slide = (uintptr_t)fix366_input_still_original - (uintptr_t)0x1ae5fac30UL;
@@ -818,6 +824,16 @@ fix366_input_for_still(id self, SEL selector, id settings, id port_type, void *p
 		}
 		if (scfg != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(scfg, sel_registerName("respondsToSelector:"), sel_registerName("objectForKeyedSubscript:"))) {
 			pcfg = ((id (*)(id, SEL, id))objc_msgSend)(scfg, sel_registerName("objectForKeyedSubscript:"), port_type);
+		}
+		if (scfg != nil) {
+			scfg_cls = object_getClassName(scfg);
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(scfg, sel_registerName("respondsToSelector:"), sel_registerName("description"))) {
+				id d = ((id (*)(id, SEL))objc_msgSend)(scfg, sel_registerName("description"));
+				if (d != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(d, sel_registerName("respondsToSelector:"), sel_registerName("UTF8String"))) {
+					const char *p = ((const char *(*)(id, SEL))objc_msgSend)(d, sel_registerName("UTF8String"));
+					if (p != NULL) scfg_desc = p;
+				}
+			}
 		}
 		if (input_cls != Nil && fix370_init != NULL) {
 			allocated = ((id (*)(id, SEL))objc_msgSend)((id)input_cls, sel_registerName("alloc"));
@@ -853,6 +869,37 @@ fix366_input_for_still(id self, SEL selector, id settings, id port_type, void *p
 				delegate = ((id (*)(void *))fix371_weak_load)((char *)self + 0x118);
 			}
 			enq = ((int (*)(id, SEL, id, id))objc_msgSend)(self, sel_registerName("enqueueInputForProcessing:delegate:"), built, delegate);
+			if (enq != 0) {
+				/* fix_372: controller's configuration sensorConfigurationsByPortType lookup
+				 * fails (-12780) on this port.  Replicate what enqueue does after that
+				 * check: call requestForInput:delegate:errOut:, add the request to the
+				 * queue at self+0x28, and wake the state machine (state 1 -> 2) at
+				 * self+0x20. */
+				req_err = 0;
+				requested_req = ((id (*)(id, SEL, id, id, int *))objc_msgSend)(self,
+				    sel_registerName("requestForInput:delegate:errOut:"), built, delegate, &req_err);
+				if (requested_req != nil) {
+					req_queue = *(id *)((char *)self + 0x28);
+					state_machine = *(id *)((char *)self + 0x20);
+					if (req_queue != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(req_queue, sel_registerName("respondsToSelector:"), sel_registerName("addObject:"))) {
+						((void (*)(id, SEL, id))objc_msgSend)(req_queue, sel_registerName("addObject:"), requested_req);
+					}
+					if (state_machine != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(state_machine, sel_registerName("respondsToSelector:"), sel_registerName("currentState"))) {
+						sm_before = ((int (*)(id, SEL))objc_msgSend)(state_machine, sel_registerName("currentState"));
+					}
+					if (state_machine != nil && sm_before == 1 && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(state_machine, sel_registerName("respondsToSelector:"), sel_registerName("transitionToState:"))) {
+						((void (*)(id, SEL, int))objc_msgSend)(state_machine, sel_registerName("transitionToState:"), 2);
+					}
+					if (state_machine != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(state_machine, sel_registerName("respondsToSelector:"), sel_registerName("currentState"))) {
+						sm_after = ((int (*)(id, SEL))objc_msgSend)(state_machine, sel_registerName("currentState"));
+					}
+				}
+				say("hakios: mediaserverd: fix_372: bypass req=%p reqErr=%d queue=%p count=%lu sm=%p state=%d->%d\n",
+				    requested_req, req_err, req_queue,
+				    (unsigned long)(req_queue != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(req_queue, sel_registerName("respondsToSelector:"), sel_registerName("count"))
+				        ? ((unsigned long (*)(id, SEL))objc_msgSend)(req_queue, sel_registerName("count")) : 0),
+				    state_machine, sm_before, sm_after);
+			}
 			((id (*)(id, SEL))objc_msgSend)(built, sel_registerName("autorelease"));
 			result = built;
 		}
@@ -860,6 +907,7 @@ fix366_input_for_still(id self, SEL selector, id settings, id port_type, void *p
 		    (void *)input_cls, (void *)fix370_init, allocated, built, sample_buffer, adjustment ? 1 : 0, result);
 		say("hakios: mediaserverd: fix_371: state=%d custom=%d cfg=%p scfg=%p pcfg=%p dict=%p key=%p delegate=%p enq=%d early=%d\n",
 		    state, custom ? 1 : 0, cfg, scfg, pcfg, dict, key, delegate, enq, early ? 1 : 0);
+		say("hakios: mediaserverd: fix_372: scfg cls=%s desc=%.360s\n", scfg_cls, scfg_desc);
 	}
 	if (++said <= 24) {
 		const char *pt = "?";

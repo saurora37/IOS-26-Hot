@@ -200,6 +200,7 @@ grep -q 'fix_368: no stream settings' src/inject_media.c || { echo 'fix_368 stre
 grep -q 'fix_369: inputForStill' src/inject_media.c || { echo 'fix_369 inputForStill diagnostics missing'; exit 1; }
 grep -q 'fix_370: manual input' src/inject_media.c || { echo 'fix_370 manual encoder input missing'; exit 1; }
 grep -q 'fix_371: state=' src/inject_media.c || { echo 'fix_371 enqueue diagnostics missing'; exit 1; }
+grep -q 'fix_372: bypass' src/inject_media.c || { echo 'fix_372 enqueue bypass missing'; exit 1; }
 grep -q 'ensure_camera_foreground' sbopen_v44.m || { echo 'sbopen v44 foreground retry missing'; exit 1; }
 grep -q 'skipping PrimaryScaler' src/camera_device.c || { echo 'fix_354 fps skip missing'; exit 1; }
 grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
