@@ -836,8 +836,14 @@ fix366_input_for_still(id self, SEL selector, id settings, id port_type, void *p
 				}
 			}
 			if (rid != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(rid, sel_registerName("respondsToSelector:"), sel_registerName("stringByAppendingString:"))) {
-				key = ((id (*)(id, SEL, id))objc_msgSend)(rid, sel_registerName("stringByAppendingString:"),
-				    adjustment ? (id)@"-PortraitAdjusted" : (id)@"-Original");
+				Class nsstr = objc_getClass("NSString");
+				id suffix = nsstr != Nil
+				    ? ((id (*)(id, SEL, const char *))objc_msgSend)((id)nsstr, sel_registerName("stringWithUTF8String:"),
+				        adjustment ? "-PortraitAdjusted" : "-Original")
+				    : nil;
+				if (suffix != nil) {
+					key = ((id (*)(id, SEL, id))objc_msgSend)(rid, sel_registerName("stringByAppendingString:"), suffix);
+				}
 			}
 			dict = *(id *)((char *)self + 0x120);
 			if (dict != nil && key != nil) {
