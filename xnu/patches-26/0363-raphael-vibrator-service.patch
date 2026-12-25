@@ -51,7 +51,7 @@ diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 +		return ENODEV;
 +	}
 +	rh_vib_tap_level = level > 32767u ? 32767u : level;
-+	OSMemoryBarrier();
++	__sync_synchronize();
 +	rh_vib_tap_seq = rh_vib_tap_seq + 1;
 +	return 0;
 +}
@@ -67,7 +67,7 @@ diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 +		return ENODEV;
 +	}
 +	rh_vib_buzz_level = level > 32767u ? 32767u : level;
-+	OSMemoryBarrier();
++	__sync_synchronize();
 +	rh_vib_buzz_on = 1;
 +	return 0;
 +}
@@ -89,18 +89,18 @@ diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 @@ -107,4 +107,9 @@
      "     'IOProviderClass' = IOResources;"
      "     'IOMatchCategory' = AppleM2ScalerCSCDriver;"
-     "   },",
-+    "   {",
+     "   },"
++    "   {"
 +    "     'IOClass'         = SweetVibrator;"
 +    "     'IOProviderClass' = IOResources;"
 +    "     'IOMatchCategory' = SweetVibrator;"
-+    "   },",
++    "   },"
  #endif
 diff --git a/iokit/Kernel/arm/SweetVibrator.cpp b/iokit/Kernel/arm/SweetVibrator.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetVibrator.cpp
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,207 @@
 +/*
 + * 0363: IOKit "vibrator" service for the legacy FigVibrator path on raphael.
 + *
@@ -126,6 +126,7 @@ new file mode 100644
 +#include <libkern/c++/OSBoolean.h>
 +#include <libkern/c++/OSString.h>
 +#include <libkern/c++/OSCollectionIterator.h>
++#include <libkern/libkern.h>
 +#include <kern/thread_call.h>
 +
 +extern "C" {
