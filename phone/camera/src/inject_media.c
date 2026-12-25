@@ -772,6 +772,32 @@ fix366_input_for_still(id self, SEL selector, id settings, id port_type, void *p
 	result = fix366_input_still_original != NULL
 	    ? ((id (*)(id, SEL, id, id, void *, void *, BOOL))fix366_input_still_original)(self, selector, settings, port_type, portrait_adjusted, sample_buffer, early)
 	    : nil;
+	if (result == nil && settings != nil && port_type != nil) {
+		/* fix_370: original inputForStillImageSettings returns nil even though
+		 * captureSettings and captureStreamSettingsForPortType: are both non-nil.
+		 * Build BWPhotoEncoderControllerInput ourselves and attach the sample buffer. */
+		Class input_cls = objc_getClass("BWPhotoEncoderControllerInput");
+		id allocated = nil;
+		id built = nil;
+		BOOL adjustment = (portrait_adjusted != NULL) ? YES : NO;
+		if (input_cls != Nil) {
+			allocated = ((id (*)(id, SEL))objc_msgSend)((id)input_cls, sel_registerName("alloc"));
+			if (allocated != nil) {
+				built = ((id (*)(id, SEL, id, id, BOOL))objc_msgSend)(allocated,
+				    sel_registerName("initWithStillImageSettings:portType:requiresPhotosAdjustment:"),
+				    settings, port_type, adjustment);
+			}
+		}
+		if (built != nil) {
+			if (sample_buffer != NULL) {
+				((void (*)(id, SEL, id))objc_msgSend)(built, sel_registerName("addSampleBuffer:"), (id)sample_buffer);
+			}
+			((id (*)(id, SEL))objc_msgSend)(built, sel_registerName("autorelease"));
+			result = built;
+		}
+		say("hakios: mediaserverd: fix_370: manual input cls=%p alloc=%p built=%p sbuf=%p adjust=%d -> %p\n",
+		    (void *)input_cls, allocated, built, sample_buffer, adjustment ? 1 : 0, result);
+	}
 	if (++said <= 24) {
 		const char *pt = "?";
 		id cap = nil;

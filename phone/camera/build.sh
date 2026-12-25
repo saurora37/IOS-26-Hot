@@ -198,6 +198,8 @@ grep -q 'fix363_say_attachments' src/inject_media.c || { echo 'fix_363 encoder d
 grep -q 'fix363_encoder_error_original' src/inject_media.c || { echo 'fix_363 encoder error hook missing'; exit 1; }
 grep -q 'fix_368: no stream settings' src/inject_media.c || { echo 'fix_368 stream settings fallback missing'; exit 1; }
 grep -q 'fix_369: inputForStill' src/inject_media.c || { echo 'fix_369 inputForStill diagnostics missing'; exit 1; }
+grep -q 'fix_370: manual input' src/inject_media.c || { echo 'fix_370 manual encoder input missing'; exit 1; }
+grep -q 'ensure_camera_foreground' sbopen_v44.m || { echo 'sbopen v44 foreground retry missing'; exit 1; }
 grep -q 'skipping PrimaryScaler' src/camera_device.c || { echo 'fix_354 fps skip missing'; exit 1; }
 grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
 grep -q 'probe connect out=' src/inject_media.c || { echo 'shim-348 connect probe missing'; exit 1; }
@@ -224,7 +226,7 @@ codesign -f -s - out/camera_session
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -o out/open_camera open_camera.m
 strip -x out/open_camera
 codesign -f -s - out/open_camera
-"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen_v43.m
+"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen_v44.m
 strip -x out/libsbopen.dylib
 codesign -f -s - out/libsbopen.dylib
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework ImageIO -framework CoreGraphics -o out/heic_probe src/camera_heictest.m
