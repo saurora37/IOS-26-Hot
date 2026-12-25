@@ -767,26 +767,57 @@ static id
 fix366_input_for_still(id self, SEL selector, id settings, id port_type, void *portrait_adjusted, void *sample_buffer, BOOL early)
 {
 	static unsigned said;
+	id original_result;
 	id result;
 
-	result = fix366_input_still_original != NULL
+	original_result = fix366_input_still_original != NULL
 	    ? ((id (*)(id, SEL, id, id, void *, void *, BOOL))fix366_input_still_original)(self, selector, settings, port_type, portrait_adjusted, sample_buffer, early)
 	    : nil;
+	result = original_result;
 	if (result == nil && settings != nil && port_type != nil) {
-		/* fix_370: original inputForStillImageSettings returns nil even though
-		 * captureSettings and captureStreamSettingsForPortType: are both non-nil.
-		 * Build BWPhotoEncoderControllerInput ourselves by calling its real init
-		 * (direct ABI: self, settings, portType, requiresPhotosAdjustment) and
-		 * attach the sample buffer. The selector name is not exposed in runtime
-		 * metadata reliably, so compute the IMP from the known slide. */
-		static IMP fix370_init;
+		/* fix_370/371: original inputForStillImageSettings returns nil.  Disassembly of
+		 * 0x1ae5fac30 shows it builds BWPhotoEncoderControllerInput and then calls
+		 * enqueueInputForProcessing:delegate: with the weak delegate at self+0x118 and
+		 * the per-request dictionary at self+0x120 (key: captureRequestIdentifier +
+		 * "-Original"/"-PortraitAdjusted"); it returns nil when enqueue returns nonzero.
+		 * Build the input by calling its real init (direct ABI), register it in the
+		 * dictionary, add the sample buffer, then enqueue ourselves with the same
+		 * weak delegate and log the enqueue error/state. */
+		static IMP fix370_init, fix371_weak_load;
 		Class input_cls = objc_getClass("BWPhotoEncoderControllerInput");
 		id allocated = nil;
 		id built = nil;
 		BOOL adjustment = (portrait_adjusted != NULL) ? YES : NO;
-		if (fix370_init == NULL && fix366_input_still_original != NULL) {
-			uintptr_t slide = (uintptr_t)fix366_input_still_original - (uintptr_t)0x1ae5fac30UL;
-			fix370_init = (IMP)((uintptr_t)0x1ae7c23f4UL + slide);
+		int state = -1;
+		BOOL custom = NO;
+		id cfg = nil;
+		id scfg = nil;
+		id pcfg = nil;
+		id dict = nil;
+		id rid = nil;
+		id key = nil;
+		id delegate = nil;
+		int enq = -9999;
+		uintptr_t slide = 0;
+		if (fix366_input_still_original != NULL) {
+			slide = (uintptr_t)fix366_input_still_original - (uintptr_t)0x1ae5fac30UL;
+			if (fix370_init == NULL) fix370_init = (IMP)((uintptr_t)0x1ae7c23f4UL + slide);
+			if (fix371_weak_load == NULL) fix371_weak_load = (IMP)((uintptr_t)0x1b1ee3ad0UL + slide);
+		}
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("currentState"))) {
+			state = ((int (*)(id, SEL))objc_msgSend)(self, sel_registerName("currentState"));
+		}
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("usesCustomProcessingFlow"))) {
+			custom = ((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("usesCustomProcessingFlow"));
+		}
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("configuration"))) {
+			cfg = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("configuration"));
+		}
+		if (cfg != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(cfg, sel_registerName("respondsToSelector:"), sel_registerName("sensorConfigurationsByPortType"))) {
+			scfg = ((id (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("sensorConfigurationsByPortType"));
+		}
+		if (scfg != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(scfg, sel_registerName("respondsToSelector:"), sel_registerName("objectForKeyedSubscript:"))) {
+			pcfg = ((id (*)(id, SEL, id))objc_msgSend)(scfg, sel_registerName("objectForKeyedSubscript:"), port_type);
 		}
 		if (input_cls != Nil && fix370_init != NULL) {
 			allocated = ((id (*)(id, SEL))objc_msgSend)((id)input_cls, sel_registerName("alloc"));
@@ -798,11 +829,31 @@ fix366_input_for_still(id self, SEL selector, id settings, id port_type, void *p
 			if (sample_buffer != NULL) {
 				((void (*)(id, SEL, id))objc_msgSend)(built, sel_registerName("addSampleBuffer:"), (id)sample_buffer);
 			}
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(settings, sel_registerName("respondsToSelector:"), sel_registerName("requestedSettings"))) {
+				id req = ((id (*)(id, SEL))objc_msgSend)(settings, sel_registerName("requestedSettings"));
+				if (req != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(req, sel_registerName("respondsToSelector:"), sel_registerName("captureRequestIdentifier"))) {
+					rid = ((id (*)(id, SEL))objc_msgSend)(req, sel_registerName("captureRequestIdentifier"));
+				}
+			}
+			if (rid != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(rid, sel_registerName("respondsToSelector:"), sel_registerName("stringByAppendingString:"))) {
+				key = ((id (*)(id, SEL, id))objc_msgSend)(rid, sel_registerName("stringByAppendingString:"),
+				    adjustment ? (id)@"-PortraitAdjusted" : (id)@"-Original");
+			}
+			dict = *(id *)((char *)self + 0x120);
+			if (dict != nil && key != nil) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(dict, sel_registerName("setObject:forKeyedSubscript:"), built, key);
+			}
+			if (fix371_weak_load != NULL) {
+				delegate = ((id (*)(void *))fix371_weak_load)((char *)self + 0x118);
+			}
+			enq = ((int (*)(id, SEL, id, id))objc_msgSend)(self, sel_registerName("enqueueInputForProcessing:delegate:"), built, delegate);
 			((id (*)(id, SEL))objc_msgSend)(built, sel_registerName("autorelease"));
 			result = built;
 		}
 		say("hakios: mediaserverd: fix_370: manual input cls=%p initImp=%p alloc=%p built=%p sbuf=%p adjust=%d -> %p\n",
 		    (void *)input_cls, (void *)fix370_init, allocated, built, sample_buffer, adjustment ? 1 : 0, result);
+		say("hakios: mediaserverd: fix_371: state=%d custom=%d cfg=%p scfg=%p pcfg=%p dict=%p key=%p delegate=%p enq=%d early=%d\n",
+		    state, custom ? 1 : 0, cfg, scfg, pcfg, dict, key, delegate, enq, early ? 1 : 0);
 	}
 	if (++said <= 24) {
 		const char *pt = "?";
@@ -824,8 +875,8 @@ fix366_input_for_still(id self, SEL selector, id settings, id port_type, void *p
 				}
 			}
 		}
-		say("hakios: mediaserverd: fix_369: inputForStill #%u self=%p settings=%p cls=%s cap=%p capCls=%s port=%s stream=%p -> %p\n",
-		    said, self, settings, scls, cap, ccls, pt, stream, result);
+		say("hakios: mediaserverd: fix_369: inputForStill #%u self=%p settings=%p cls=%s cap=%p capCls=%s port=%s stream=%p early=%d orig=%p -> %p\n",
+		    said, self, settings, scls, cap, ccls, pt, stream, early ? 1 : 0, original_result, result);
 	}
 	return result;
 }
