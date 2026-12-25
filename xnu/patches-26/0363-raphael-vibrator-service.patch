@@ -100,7 +100,7 @@ diff --git a/iokit/Kernel/arm/SweetVibrator.cpp b/iokit/Kernel/arm/SweetVibrator
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetVibrator.cpp
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,218 @@
 +/*
 + * 0363: IOKit "vibrator" service for the legacy FigVibrator path on raphael.
 + *
@@ -153,6 +153,7 @@ new file mode 100644
 +	uint32_t fCount;
 +	bool fRepeat;
 +	uint32_t fRequests;
++	uint32_t fLastGen;
 +};
 +OSDefineMetaClassAndStructors(SweetVibrator, IOService);
 +
@@ -278,33 +279,43 @@ new file mode 100644
 +void
 +SweetVibrator::play(void)
 +{
-+	IOLockLock(fLock);
-+	uint32_t gen = fGen, count = fCount;
-+	bool repeat = fRepeat;
-+	decltype(fSeg) seg;
-+	memcpy(seg, fSeg, sizeof(seg));
-+	IOLockUnlock(fLock);
-+	uint32_t total = 0;
-+	do {
-+		for (uint32_t i = 0; i < count && fGen == gen; i++) {
-+			uint32_t ms = seg[i].ms ? seg[i].ms : 1;
-+			if (seg[i].on && ms <= 45) {
-+				(void)raphael_haptic_tap(seg[i].level);
-+				(void)waitFor(gen, ms);
-+			} else if (seg[i].on) {
-+				(void)raphael_haptic_buzz(1, seg[i].level);
-+				bool same = waitFor(gen, ms);
-+				if (same) {
-+					(void)raphael_haptic_buzz(0, 0);
-+				}
-+			} else {
-+				(void)waitFor(gen, ms);
-+			}
-+			total += ms;
++	for (;;) {
++		IOLockLock(fLock);
++		uint32_t gen = fGen;
++		if (gen == fLastGen) {
++			IOLockUnlock(fLock);
++			return;
 +		}
-+	} while (repeat && fGen == gen && total < 30000u);
-+	if (fGen == gen) {
++		fLastGen = gen;
++		uint32_t count = fCount;
++		bool repeat = fRepeat;
++		decltype(fSeg) seg;
++		memcpy(seg, fSeg, sizeof(seg));
++		IOLockUnlock(fLock);
++		uint32_t total = 0;
++		do {
++			for (uint32_t i = 0; i < count && fGen == gen; i++) {
++				uint32_t ms = seg[i].ms ? seg[i].ms : 1;
++				if (seg[i].on && ms <= 45) {
++					(void)raphael_haptic_tap(seg[i].level);
++					(void)waitFor(gen, ms);
++				} else if (seg[i].on) {
++					(void)raphael_haptic_buzz(1, seg[i].level);
++					bool same = waitFor(gen, ms);
++					if (same) {
++						(void)raphael_haptic_buzz(0, 0);
++					}
++				} else {
++					(void)waitFor(gen, ms);
++				}
++				total += ms;
++			}
++		} while (repeat && fGen == gen && total < 30000u);
++		if (fGen != gen) {
++			continue;       /* a newer request arrived: replay its pattern */
++		}
 +		(void)raphael_haptic_buzz(0, 0);
++		return;
 +	}
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
