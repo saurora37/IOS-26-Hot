@@ -1,0 +1,4337 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index e083ec3..8dd16d2 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_fts.c			standard
+ bsd/dev/rmx1931_touch.c			standard
++bsd/dev/raphael_touch.c			standard
+ bsd/dev/rmx1931_battery.c		standard
+ bsd/dev/rmx1931_audio.c			standard
+ bsd/dev/rmx1931_torch.c			standard
+diff --git a/bsd/dev/raphael_touch.c b/bsd/dev/raphael_touch.c
+new file mode 100644
+index 0000000..87310af
+--- /dev/null
++++ b/bsd/dev/raphael_touch.c
+@@ -0,0 +1,558 @@
++/*
++ * Redmi K20 Pro / Mi 9T Pro (raphael, SM8150-AC) touchscreen:
++ * Goodix GT9886 / GT9889 (GTX8 "Normandy"), 7-bit I2C address 0x5d.
++ *
++ * Hardware (from the raphael FDT + Xiaomi goodix_gtx8 driver):
++ *   - TLMM SOUTH 0x03d00000; SDA = GPIO57, SCL = GPIO58 (qup19 I2C; bit-banged)
++ *   - reset GPIO54 (active low), IRQ GPIO122 (active low), VDD GPIO98, AVDD GPIO100
++ *   - 16-bit big-endian register addresses, 8-bit register data
++ *   - data: pre-read 12 bytes at 0x4100: [0] event state (0x80 = touch),
++ *     [1] & 0x0f = touch count, point i at 0x4100 + 2 + 8*i:
++ *       [0] id, [1..2] le16 x, [3..4] le16 y, [5] w
++ *     checksum: (u8 sum of touch_num*8 + 4 bytes) == 0
++ *     clear: write one zero byte to 0x4100
++ *
++ * Boot-args:
++ *   raptouch=0        disable driver (default 1)
++ *   raptouchdelay=N   startup delay in seconds (default 10; after rmx1931 probe)
++ *   raptouchlog=1     log every touch event
++ *   raptouchswap=1    force SDA=GPIO58 / SCL=GPIO57
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++void raphael_touch_init(void);
++
++#define RAP_SOUTH_PA    0x03d00000u
++#define RAP_GPIO_CFG(n) ((uint32_t)(n) * 0x1000u)
++#define RAP_GPIO_IO(n)  (RAP_GPIO_CFG(n) + 4u)
++
++#define RAP_PIN_SDA     57u
++#define RAP_PIN_SCL     58u
++#define RAP_PIN_RESET   54u
++#define RAP_PIN_IRQ     122u
++#define RAP_PIN_VDD     98u
++#define RAP_PIN_AVDD    100u
++
++#define RAP_I2C_ADDR    0x5du
++#define RAP_MAX_FINGERS 10u
++#define RAP_PANEL_W     1080
++#define RAP_PANEL_H     2340
++
++#define GT_REG_COOR     0x4100u
++#define GT_PREREAD      12u     /* 2 header + 8 (first point) + 2 */
++
++static struct rap_state {
++	vm_offset_t gpio;
++	int log, delay_s;
++	bool started;
++	unsigned sda, scl;
++	int x[RAP_MAX_FINGERS], y[RAP_MAX_FINGERS];
++	uint32_t active;
++} rp;
++static int rap_sleep_chan;
++static unsigned rap_first_sda = RAP_PIN_SDA, rap_first_scl = RAP_PIN_SCL;
++
++static uint32_t
++rap_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++rap_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++rap_wait(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&rap_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* TLMM: [1:0] pull, [5:2] mux, [8:6] drive (mA/2 - 1), [9] output enable. */
++static void
++rap_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, bool high)
++{
++	uint32_t off = RAP_GPIO_CFG(pin);
++	if (out) {
++		rap_wr(rp.gpio, RAP_GPIO_IO(pin),
++		    (rap_rd(rp.gpio, RAP_GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
++	}
++	uint32_t cfg = rap_rd(rp.gpio, off) & ~0x3ffu;
++	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
++	rap_wr(rp.gpio, off, cfg);
++}
++
++/* ---- open-drain TLMM GPIO I2C (100 kHz-ish) ---- */
++
++static inline void
++rap_bb_delay(void)
++{
++	delay(2);
++}
++
++static inline void
++rap_sda_hi(void)
++{
++	rap_wr(rp.gpio, RAP_GPIO_CFG(rp.sda), 0x003u | (2u << 6));
++}
++
++static inline void
++rap_sda_lo(void)
++{
++	rap_wr(rp.gpio, RAP_GPIO_CFG(rp.sda), 0x203u | (2u << 6));
++}
++
++static inline bool
++rap_sda_in(void)
++{
++	return (rap_rd(rp.gpio, RAP_GPIO_IO(rp.sda)) & 1u) != 0;
++}
++
++static inline void
++rap_scl_lo(void)
++{
++	rap_wr(rp.gpio, RAP_GPIO_CFG(rp.scl), 0x203u | (2u << 6));
++}
++
++static bool
++rap_scl_hi(void)
++{
++	rap_wr(rp.gpio, RAP_GPIO_CFG(rp.scl), 0x003u | (2u << 6));
++	for (unsigned i = 0; i < 4000u; ++i) {
++		if (rap_rd(rp.gpio, RAP_GPIO_IO(rp.scl)) & 1u) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++rap_bb_stop(void)
++{
++	rap_sda_lo();
++	rap_bb_delay();
++	(void)rap_scl_hi();
++	rap_bb_delay();
++	rap_sda_hi();
++	rap_bb_delay();
++}
++
++static bool
++rap_bb_start(void)
++{
++	rap_sda_hi();
++	rap_bb_delay();
++	if (!rap_scl_hi()) {
++		return false;
++	}
++	rap_bb_delay();
++	rap_sda_lo();
++	rap_bb_delay();
++	rap_scl_lo();
++	rap_bb_delay();
++	return true;
++}
++
++static void
++rap_bb_init(void)
++{
++	rap_wr(rp.gpio, RAP_GPIO_IO(rp.sda),
++	    rap_rd(rp.gpio, RAP_GPIO_IO(rp.sda)) & ~2u);
++	rap_wr(rp.gpio, RAP_GPIO_IO(rp.scl),
++	    rap_rd(rp.gpio, RAP_GPIO_IO(rp.scl)) & ~2u);
++	rap_sda_hi();
++	(void)rap_scl_hi();
++	delay(5);
++	if (!rap_sda_in()) {
++		for (unsigned i = 0; i < 9u && !rap_sda_in(); ++i) {
++			rap_scl_lo();
++			delay(5);
++			(void)rap_scl_hi();
++			delay(5);
++		}
++		rap_bb_stop();
++	}
++}
++
++static bool
++rap_bb_tx_byte(uint8_t b, bool *got_ack)
++{
++	*got_ack = false;
++	for (int bit = 7; bit >= 0; --bit) {
++		if ((b >> (unsigned)bit) & 1u) {
++			rap_sda_hi();
++		} else {
++			rap_sda_lo();
++		}
++		rap_bb_delay();
++		if (!rap_scl_hi()) {
++			return false;
++		}
++		rap_bb_delay();
++		rap_scl_lo();
++	}
++	rap_sda_hi();
++	rap_bb_delay();
++	if (!rap_scl_hi()) {
++		return false;
++	}
++	*got_ack = !rap_sda_in();
++	rap_bb_delay();
++	rap_scl_lo();
++	return true;
++}
++
++static bool
++rap_bb_rx_byte(uint8_t *out, bool send_ack)
++{
++	uint8_t val = 0;
++	rap_sda_hi();
++	for (int bit = 7; bit >= 0; --bit) {
++		rap_bb_delay();
++		if (!rap_scl_hi()) {
++			return false;
++		}
++		if (rap_sda_in()) {
++			val |= (uint8_t)(1u << (unsigned)bit);
++		}
++		rap_bb_delay();
++		rap_scl_lo();
++	}
++	if (send_ack) {
++		rap_sda_lo();
++	} else {
++		rap_sda_hi();
++	}
++	rap_bb_delay();
++	if (!rap_scl_hi()) {
++		return false;
++	}
++	rap_bb_delay();
++	rap_scl_lo();
++	rap_sda_hi();
++	*out = val;
++	return true;
++}
++
++/* 16-bit register address (hi byte first), then read. */
++static int
++rap_read16(uint16_t reg, uint8_t *buf, unsigned len)
++{
++	bool ack = false;
++	if (!len) {
++		return 0;
++	}
++	if (!rap_bb_start()) {
++		rap_bb_stop();
++		return EBUSY;
++	}
++	if (!rap_bb_tx_byte((uint8_t)(RAP_I2C_ADDR << 1), &ack) || !ack ||
++	    !rap_bb_tx_byte((uint8_t)(reg >> 8), &ack) || !ack ||
++	    !rap_bb_tx_byte((uint8_t)(reg & 0xffu), &ack) || !ack) {
++		rap_bb_stop();
++		return ack ? ETIMEDOUT : ENXIO;
++	}
++	if (!rap_bb_start() ||
++	    !rap_bb_tx_byte((uint8_t)((RAP_I2C_ADDR << 1) | 1u), &ack) || !ack) {
++		rap_bb_stop();
++		return ack ? ETIMEDOUT : ENXIO;
++	}
++	for (unsigned i = 0; i < len; ++i) {
++		if (!rap_bb_rx_byte(&buf[i], (i + 1u) < len)) {
++			rap_bb_stop();
++			return ETIMEDOUT;
++		}
++	}
++	rap_bb_stop();
++	return 0;
++}
++
++static int
++rap_write16(uint16_t reg, const uint8_t *buf, unsigned len)
++{
++	bool ack = false;
++	if (!rap_bb_start()) {
++		rap_bb_stop();
++		return EBUSY;
++	}
++	if (!rap_bb_tx_byte((uint8_t)(RAP_I2C_ADDR << 1), &ack) || !ack ||
++	    !rap_bb_tx_byte((uint8_t)(reg >> 8), &ack) || !ack ||
++	    !rap_bb_tx_byte((uint8_t)(reg & 0xffu), &ack) || !ack) {
++		rap_bb_stop();
++		return ack ? ETIMEDOUT : ENXIO;
++	}
++	for (unsigned i = 0; i < len; ++i) {
++		if (!rap_bb_tx_byte(buf[i], &ack) || !ack) {
++			rap_bb_stop();
++			return ack ? ETIMEDOUT : ENXIO;
++		}
++	}
++	rap_bb_stop();
++	return 0;
++}
++
++static void
++rap_power_on(void)
++{
++	/* Rail enables: VDD = GPIO98, AVDD = GPIO100 (active high). */
++	rap_gpio(RAP_PIN_VDD, 0, 0, 3, true, true);
++	rap_gpio(RAP_PIN_AVDD, 0, 0, 3, true, true);
++	rap_gpio(RAP_PIN_IRQ, 0, 3, 3, false, false);
++	rap_wait(10);
++	rap_gpio(RAP_PIN_RESET, 0, 0, 3, true, false);
++	rap_wait(20);
++	rap_gpio(RAP_PIN_RESET, 0, 0, 3, true, true);
++	rap_wait(60);
++}
++
++static bool
++rap_reset_and_probe(void)
++{
++	for (unsigned attempt = 1; attempt <= 3; ++attempt) {
++		uint8_t st = 0;
++		rap_gpio(RAP_PIN_RESET, 0, 0, 3, true, false);
++		rap_wait(2);
++		rap_gpio(RAP_PIN_RESET, 0, 0, 3, true, true);
++		rap_wait(5);
++		int err = rap_read16(GT_REG_COOR, &st, 1);
++		printf("RAPHAEL TOUCH: probe sda=%u scl=%u attempt %u err=%d status=%#x\n",
++		    rp.sda, rp.scl, attempt, err, st);
++		if (err == 0) {
++			rap_wait(95);
++			return true;
++		}
++		rap_wait(30);
++	}
++	return false;
++}
++
++static void
++rap_release_all(void)
++{
++	for (unsigned id = 0; id < RAP_MAX_FINGERS; ++id) {
++		if (rp.active & (1u << id)) {
++			sweet_hid_touch((int)id, 0, rp.x[id], rp.y[id]);
++		}
++	}
++	rp.active = 0;
++}
++
++static void
++rap_clear_event(void)
++{
++	uint8_t zero = 0;
++	(void)rap_write16(GT_REG_COOR, &zero, 1);
++}
++
++static int
++rap_poll_once(unsigned *logged)
++{
++	uint8_t buf[GT_PREREAD + RAP_MAX_FINGERS * 8u];
++	int err = rap_read16(GT_REG_COOR, buf, GT_PREREAD);
++	if (err) {
++		return err;
++	}
++	if ((buf[0] & 0x80u) == 0) {
++		return 0;       /* no touch event pending */
++	}
++	unsigned n = buf[1] & 0x0fu;
++	if (n > RAP_MAX_FINGERS) {
++		rap_clear_event();
++		return EINVAL;
++	}
++	if (n > 1u) {
++		err = rap_read16((uint16_t)(GT_REG_COOR + GT_PREREAD), &buf[GT_PREREAD],
++		    (n - 1u) * 8u);
++		if (err) {
++			return err;
++		}
++	}
++	uint8_t sum = 0;
++	for (unsigned i = 0; i < n * 8u + 4u; ++i) {
++		sum = (uint8_t)(sum + buf[i]);
++	}
++	if (sum != 0) {
++		rap_clear_event();
++		return EINVAL;
++	}
++
++	uint32_t new_active = 0;
++	for (unsigned i = 0; i < n; ++i) {
++		const uint8_t *p = &buf[2 + i * 8u];
++		unsigned id = p[0];
++		int x = (int)((unsigned)p[1] | ((unsigned)p[2] << 8));
++		int y = (int)((unsigned)p[3] | ((unsigned)p[4] << 8));
++		if (id >= RAP_MAX_FINGERS) {
++			continue;
++		}
++		if (x < 0 || x >= RAP_PANEL_W || y < 0 || y >= RAP_PANEL_H) {
++			continue;
++		}
++		new_active |= (1u << id);
++		bool was = (rp.active & (1u << id)) != 0;
++		if (rp.log || (!was && *logged < 40u)) {
++			if (!was) {
++				(*logged)++;
++			}
++			printf("RAPHAEL TOUCH: slot=%u %s x=%d y=%d w=%u\n",
++			    id, was ? "move" : "down", x, y, p[5]);
++		}
++		rp.x[id] = x;
++		rp.y[id] = y;
++		sweet_hid_touch((int)id, 1, x, y);
++	}
++	for (unsigned id = 0; id < RAP_MAX_FINGERS; ++id) {
++		if ((rp.active & (1u << id)) && !(new_active & (1u << id))) {
++			if (rp.log || *logged < 40u) {
++				(*logged)++;
++				printf("RAPHAEL TOUCH: slot=%u up x=%d y=%d\n", id, rp.x[id], rp.y[id]);
++			}
++			sweet_hid_touch((int)id, 0, rp.x[id], rp.y[id]);
++		}
++	}
++	rp.active = new_active;
++	rap_clear_event();
++	return 0;
++}
++
++static void
++rap_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	printf("RAPHAEL TOUCH: starting in %d s\n", rp.delay_s);
++	rap_wait((unsigned)rp.delay_s * 1000u);
++
++	rp.gpio = ml_io_map(RAP_SOUTH_PA, 0x81000);
++	if (!rp.gpio) {
++		printf("RAPHAEL TOUCH: MMIO mapping failed\n");
++		goto out;
++	}
++	printf("RAPHAEL TOUCH: TLMM pre sda=%#x/%#x scl=%#x/%#x reset=%#x/%#x vdd=%#x/%#x avdd=%#x/%#x irq=%#x/%#x\n",
++	    rap_rd(rp.gpio, RAP_GPIO_CFG(RAP_PIN_SDA)), rap_rd(rp.gpio, RAP_GPIO_IO(RAP_PIN_SDA)),
++	    rap_rd(rp.gpio, RAP_GPIO_CFG(RAP_PIN_SCL)), rap_rd(rp.gpio, RAP_GPIO_IO(RAP_PIN_SCL)),
++	    rap_rd(rp.gpio, RAP_GPIO_CFG(RAP_PIN_RESET)), rap_rd(rp.gpio, RAP_GPIO_IO(RAP_PIN_RESET)),
++	    rap_rd(rp.gpio, RAP_GPIO_CFG(RAP_PIN_VDD)), rap_rd(rp.gpio, RAP_GPIO_IO(RAP_PIN_VDD)),
++	    rap_rd(rp.gpio, RAP_GPIO_CFG(RAP_PIN_AVDD)), rap_rd(rp.gpio, RAP_GPIO_IO(RAP_PIN_AVDD)),
++	    rap_rd(rp.gpio, RAP_GPIO_CFG(RAP_PIN_IRQ)), rap_rd(rp.gpio, RAP_GPIO_IO(RAP_PIN_IRQ)));
++
++	rap_power_on();
++
++	bool found = false;
++	for (unsigned cfg = 0; cfg < 2 && !found; ++cfg) {
++		if (cfg == 0) {
++			rp.sda = rap_first_sda;
++			rp.scl = rap_first_scl;
++		} else {
++			rp.sda = rap_first_scl;
++			rp.scl = rap_first_sda;
++		}
++		rap_bb_init();
++		printf("RAPHAEL TOUCH: bus sda=%u scl=%u idle sda=%u scl=%u\n",
++		    rp.sda, rp.scl, rap_sda_in() ? 1u : 0u,
++		    (rap_rd(rp.gpio, RAP_GPIO_IO(rp.scl)) & 1u) ? 1u : 0u);
++		found = rap_reset_and_probe();
++	}
++	if (!found) {
++		printf("RAPHAEL TOUCH: no Goodix at 0x5d; giving up\n");
++		goto out;
++	}
++	printf("RAPHAEL TOUCH: Goodix GT9888/GT9886 detected at 0x5d (sda=%u scl=%u)\n",
++	    rp.sda, rp.scl);
++
++	unsigned logged = 0, ticks = 0;
++	uint64_t total_errors = 0, total_events = 0;
++	unsigned errors = 0;
++	while (1) {
++		bool irq_low = (rap_rd(rp.gpio, RAP_GPIO_IO(RAP_PIN_IRQ)) & 1u) == 0;
++		ticks++;
++		bool periodic = (ticks % 5u) == 0u;
++		if (irq_low || periodic) {
++			int err = rap_poll_once(&logged);
++			if (err) {
++				total_errors++;
++				if ((errors++ % 100u) == 0u) {
++					printf("RAPHAEL TOUCH: poll err=%d (total %llu)\n",
++					    err, (unsigned long long)total_errors);
++				}
++				if (errors == 10u) {
++					rap_release_all();
++				}
++				rap_wait(irq_low ? 4 : 10);
++			} else {
++				errors = 0;
++				total_events++;
++				if (total_events == 1u) {
++					printf("RAPHAEL TOUCH: first event read OK\n");
++				}
++				rap_wait(irq_low ? 4 : 10);
++			}
++		} else {
++			rap_wait(4);
++		}
++		if ((ticks % 2000u) == 0u) {
++			uint8_t st = 0;
++			(void)rap_read16(GT_REG_COOR, &st, 1);
++			printf("RAPHAEL TOUCH: hb ticks=%u irq_low=%d active=%#x events=%llu errors=%llu sta=%#x\n",
++			    ticks, irq_low ? 1 : 0, rp.active,
++			    (unsigned long long)total_events, (unsigned long long)total_errors, st);
++		}
++	}
++out:
++	printf("RAPHAEL TOUCH: thread exits\n");
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++raphael_touch_init(void)
++{
++	int enabled = 1;
++	int swap = 0;
++	thread_t thread;
++	if (rp.started) {
++		return;
++	}
++	rp.started = true;
++	rp.delay_s = 10;
++	(void)PE_parse_boot_argn("raptouch", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("raptouchlog", &rp.log, sizeof(rp.log));
++	(void)PE_parse_boot_argn("raptouchdelay", &rp.delay_s, sizeof(rp.delay_s));
++	(void)PE_parse_boot_argn("raptouchswap", &swap, sizeof(swap));
++	if (!enabled) {
++		printf("RAPHAEL TOUCH: disabled (raptouch=0)\n");
++		return;
++	}
++	if (swap) {
++		rap_first_sda = RAP_PIN_SCL;
++		rap_first_scl = RAP_PIN_SDA;
++	}
++	kern_return_t kr = kernel_thread_start(rap_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("RAPHAEL TOUCH: kernel_thread_start failed %d\n", kr);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+\ No newline at end of file
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 1765fc2..bb9f190 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -49,9 +49,12 @@ bool sweet_gpu_ready(void);
+ int sweet_gpu_surface_slot(uint64_t key);
+ int sweet_gpu_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size);
+ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h, uint32_t pitch,
+-	uint32_t fb_pitch, uint32_t corner_radius, uint32_t *out_dx, uint32_t *out_dy,
+-	uint32_t *out_dw, uint32_t *out_dh);
++	uint32_t fb_pitch, uint32_t corner_radius,
++	uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
++	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh,
++	uint32_t *out_dx, uint32_t *out_dy, uint32_t *out_dw, uint32_t *out_dh);
+ void sweet_gpu_panel_stride(uint32_t stride);
++void sweet_gpu_panel_size(uint32_t w, uint32_t h);
+ int sweet_gpu_map_user(uint64_t *iova_out, const uint64_t *pages, uint32_t npages, uint32_t page_size);
+ int sweet_gpu_submit_user(uint64_t ib_iova, uint32_t dwords, uint32_t timeout_ms, uint32_t *fence_out);
+ 
+@@ -576,8 +579,18 @@ present_wait_locked(uint32_t k, const char *why)
+ 	}
+ 	return 0;
+ }
+-#define PANEL_W		1080
+-#define PANEL_H		2400
++/* The panel the DPU is scanning (SweetFramebuffer::start sets the real mode; default = first board). */
++static uint32_t panel_w = 1080;
++static uint32_t panel_h = 2400;
++
++void
++sweet_gpu_panel_size(uint32_t w, uint32_t h)
++{
++	if (w && h) {
++		panel_w = w;
++		panel_h = h;
++	}
++}
+ #define DISPLAY_DIM_OFF		0x410000ULL	/* 256 x 16x16 (64B pitch) black alpha tiles for backlight dimming */
+ #define DISPLAY_DIM_TILE	16u
+ #define DISPLAY_DIM_PITCH	(DISPLAY_DIM_TILE * 4)
+@@ -631,22 +644,28 @@ display_mask_build(uint32_t r, uint32_t ext)
+ }
+ 
+ /*
+- * Blit a mapped surface, scaled to fit and centred, into the panel memory
+- * (rows of fb_pitch bytes). With corner_radius, the image gets continuous
+- * corners: the rows they cover go to a staging image in the pool first (same
+- * blit, scissored), get the mattes blended over, and only then reach the
+- * panel, which scans out continuously. The CPU rendered the source through
+- * its cache: clean it through kva first (0: no clean). Waits for the GPU (a
+- * few ms).
++ * Blit the mapped surface's rectangle (sx, sy, sw, sh) scaled onto the
++ * destination rectangle (dx, dy, dw, dh) of the panel (rows of fb_pitch
++ * bytes) -- 0326: the caller passes the compositor's layer rectangles, the
++ * same ones the CPU path copies. With corner_radius, the image gets
++ * continuous corners: the rows they cover go to a staging image in the pool
++ * first (same blit, scissored), get the mattes blended over, and only then
++ * reach the panel, which scans out continuously. The CPU rendered the source
++ * through its cache: clean it through kva first (0: no clean).
+  */
+ int
+ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h, uint32_t pitch,
+-	uint32_t fb_pitch, uint32_t corner_radius, uint32_t *out_dx, uint32_t *out_dy,
+-	uint32_t *out_dw, uint32_t *out_dh)
++	uint32_t fb_pitch, uint32_t corner_radius,
++	uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
++	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh,
++	uint32_t *out_dx, uint32_t *out_dy, uint32_t *out_dw, uint32_t *out_dh)
+ {
+ 	if (!gpu_ready || s < 0 || s >= SLOTS || !slot[s].npages || w == 0 || h == 0 ||
+-	    (pitch & 63) || (fb_pitch & 63) || fb_pitch < PANEL_W * 4 ||
+-	    DISPLAY_STAGE_OFF + (uint64_t)fb_pitch * PANEL_H > A6_POOL_SIZE) {
++	    (pitch & 63) || (fb_pitch & 63) || fb_pitch < panel_w * 4 ||
++	    DISPLAY_STAGE_OFF + (uint64_t)fb_pitch * panel_h > A6_POOL_SIZE ||
++	    sw == 0 || sh == 0 || dw == 0 || dh == 0 ||
++	    sx > w || sw > w - sx || sy > h || sh > h - sy ||
++	    dx > panel_w || dw > panel_w - dx || dy > panel_h || dh > panel_h - dy) {
+ 		return -1;
+ 	}
+ 	uint64_t t0 = mach_absolute_time();
+@@ -655,26 +674,17 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 	}
+ 	uint64_t t1 = mach_absolute_time();
+ 
++	/*
++	 * 0326: blit the layer's own rectangles exactly like the CPU path: source (sx, sy, sw, sh)
++	 * of the surface, scaled to the destination rect (dx, dy, dw, dh) the compositor asked for.
++	 * (The old fit-to-1080x2400-centre guess came from another board and squashed raphael.)
++	 */
+ 	struct a6_blit frame = {
+ 		.src_iova = SLOT_IOVA(s) + offset, .src_w = w, .src_h = h, .src_pitch = pitch,
+-		.sw = w, .sh = h, .dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch, .filter = true,
++		.sx = sx, .sy = sy, .sw = sw, .sh = sh,
++		.dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch,
++		.dx = dx, .dy = dy, .dw = dw, .dh = dh, .filter = true,
+ 	};
+-	/* Fit: full height unless the frame is relatively wider than the panel. */
+-	if ((uint64_t)w * PANEL_H <= (uint64_t)PANEL_W * h) {
+-		frame.dh = PANEL_H;
+-		frame.dw = (uint32_t)(((uint64_t)w * PANEL_H + h / 2) / h);
+-	} else {
+-		frame.dw = PANEL_W;
+-		frame.dh = (uint32_t)(((uint64_t)h * PANEL_W + w / 2) / w);
+-	}
+-	if (PANEL_H > frame.dh && PANEL_H - frame.dh <= 2) {
+-		frame.dh = PANEL_H;
+-	}
+-	if (PANEL_W > frame.dw && PANEL_W - frame.dw <= 2) {
+-		frame.dw = PANEL_W;
+-	}
+-	frame.dx = (PANEL_W - frame.dw) / 2;
+-	frame.dy = (PANEL_H - frame.dh) / 2;
+ 	uint32_t ext = corner_radius ? sweet_display_corner_extent(corner_radius) : 0;
+ 	if (ext > DISPLAY_MASK_SIDE || 2 * ext >= frame.dw || 2 * ext >= frame.dh) {
+ 		ext = 0;
+@@ -729,7 +739,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 		}
+ 		struct a6_blit copy_all = {
+ 			.src_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF,
+-			.src_w = PANEL_W, .src_h = PANEL_H, .src_pitch = fb_pitch,
++			.src_w = panel_w, .src_h = panel_h, .src_pitch = fb_pitch,
+ 			.sx = frame.dx, .sy = frame.dy, .sw = frame.dw, .sh = frame.dh,
+ 			.dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch,
+ 			.dx = frame.dx, .dy = frame.dy, .dw = frame.dw, .dh = frame.dh,
+@@ -744,7 +754,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 		struct a6_blit b = frame;
+ 		b.clip = true;
+ 		b.cx0 = 0;
+-		b.cx1 = PANEL_W - 1;
++		b.cx1 = panel_w - 1;
+ 		/* The rows between the corners straight to the panel ... */
+ 		b.cy0 = top + ext;
+ 		b.cy1 = bottom - 1;
+@@ -776,7 +786,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 			uint32_t y = band ? bottom : top;
+ 			struct a6_blit copy = {
+ 				.src_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF,
+-				.src_w = PANEL_W, .src_h = PANEL_H, .src_pitch = fb_pitch,
++				.src_w = panel_w, .src_h = panel_h, .src_pitch = fb_pitch,
+ 				.sx = frame.dx, .sy = y, .sw = frame.dw, .sh = ext,
+ 				.dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch,
+ 				.dx = frame.dx, .dy = y, .dw = frame.dw, .dh = ext,
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 85b585b..fe0d5ce 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -12,6 +12,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++void sweet_rpmh_dump_names(void);
+ 
+ /* Live downstream DT has two positional reg entries, no reg-names. */
+ #define RH_RSC_PA       0x18220000u
+@@ -55,6 +56,8 @@ static unsigned rh_lock;
+ static bool rh_poisoned;
+ static bool rh_ready;
+ static unsigned rh_logged;
++static uint32_t rh_last_aux, rh_last_auxlen; /* 0307: last lookup entry aux */
++static unsigned rh_last_slave;
+ 
+ static uint32_t
+ rh_read(vm_offset_t base, uint32_t off)
+@@ -200,6 +203,9 @@ rh_lookup(const char *res, uint32_t *address)
+ 				return EINVAL;
+ 			}
+ 			*address = addr;
++			rh_last_aux = aux + rh_db16(e + 22);
++			rh_last_auxlen = rh_db16(e + 20);
++			rh_last_slave = slave;
+ 			++matches;
+ 			printf("SWEET RPMH: %s addr=%#x slave=%u aux-version=%#x priority=%#x:%#x\n",
+ 			    res, addr, slave, rh_db16(h + 8),
+@@ -229,7 +235,7 @@ rh_free(unsigned t)
+ static int
+ rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32_t *values)
+ {
+-	bool verbose = rh_logged < 4u;
++	bool verbose = rh_logged < 12u;
+ 	if (verbose) {
+ 		rh_logged++;
+ 	}
+@@ -383,14 +389,61 @@ sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uin
+ 	return error;
+ }
+ 
++void
++sweet_rpmh_dump_names(void)
++{
++	if (!rh_ready || !rh_db) {
++		printf("SWEET RPMH NAME: cmd-db not ready\n");
++		return;
++	}
++	unsigned total = 0;
++	for (unsigned i = 0; i < 8; ++i) {
++		uint32_t h = 8u + 16u * i;
++		unsigned slave = rh_db16(h);
++		if (!slave) {
++			break;
++		}
++		uint32_t entries = RH_DB_HEADER + rh_db16(h + 2);
++		unsigned count = rh_db16(h + 6);
++		if ((entries & 3u) || !rh_range(entries, count * RH_DB_ENTRY)) {
++			continue;
++		}
++		for (unsigned j = 0; j < count; ++j) {
++			uint32_t e = entries + RH_DB_ENTRY * j;
++			char name[9];
++			uint32_t w0 = rh_read(rh_db, e);
++			uint32_t w1 = rh_read(rh_db, e + 4);
++			for (unsigned k = 0; k < 4; ++k) {
++				name[k] = (char)((w0 >> (8u * k)) & 0xffu);
++				name[4 + k] = (char)((w1 >> (8u * k)) & 0xffu);
++			}
++			name[8] = 0;
++			printf("SWEET RPMH NAME: slave=%u %s addr=%#x\n",
++			    slave, name, rh_read(rh_db, e + 16));
++			++total;
++		}
++	}
++	printf("SWEET RPMH NAME: total=%u\n", total);
++}
++
++bool
++sweet_rpmh_ready(void)
++{
++	return rh_ready;
++}
++
+ int
+ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ {
+ 	/* Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources. */
+ 	/* Redmi touch L11C; flame touch L14A (DVDD) and L17A (AVDD), DT ranges. */
+ 	bool ok = res && ((!strcmp(res, "ldoc11") && mv >= 2950 && mv <= 3400) ||
+-	    (!strcmp(res, "ldoa14") && mv >= 1800 && mv <= 1840) ||
+-	    (!strcmp(res, "ldoa17") && mv >= 2856 && mv <= 3008));
++	    (!strcmp(res, "ldoa14") && mv >= 1800 && mv <= 1880) ||
++	    (!strcmp(res, "ldoa13") && mv == 3000) ||
++	    (!strcmp(res, "ldoa17") && mv >= 2856 && mv <= 3008) ||
++	    /* 0306: display rails from the FDT supply table */
++	    (!strcmp(res, "ldoc3") && mv >= 1100 && mv <= 1300) ||
++	    (!strcmp(res, "ldoa5") && mv >= 850 && mv <= 950));
+ 	if (!ok) {
+ 		printf("SWEET RPMH: %s %u mV is not an allowed touch rail\n", res ? res : "?", mv);
+ 		return EINVAL;
+@@ -418,4 +471,73 @@ out:
+ 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+ 	return error;
+ }
++/*
++ * 0307: ARC rail vote, e.g. "mmcx.lvl" (slave 3, 0x30080; the raphael FDT
++ * makes it the mdss_mdp mmcx supply: qcom,rpmh-arc-regulator with
++ * qcom,init-voltage-level = 65).  Downstream rpmh-regulator.c sends exactly
++ * one command for ARC: addr + 0 = hlvl selector (0..15).  The selector ->
++ * vlvl mapping is the u16 aux array in cmd-db for the resource.  Print the
++ * aux array, then pick the smallest hlvl with level[hlvl] >= vlvl.
++ */
++int
++sweet_rpmh_arc_vote(const char *res, unsigned vlvl)
++{
++	if (!res) {
++		return EINVAL;
++	}
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	int error = EIO;
++	uint32_t address = 0;
++	unsigned nlev, hlvl = 0, vals[16];
++	if (rh_poisoned) {
++		printf("SWEET RPMH: previous uncertain transaction; refusing further access\n");
++		goto out;
++	}
++	error = rh_map();
++	if (!error) {
++		error = rh_lookup(res, &address);
++	}
++	if (error) {
++		goto out;
++	}
++	if (rh_last_slave != RH_ARC) {
++		printf("SWEET RPMH ARC: %s is slave %u not ARC; refusing\n", res, rh_last_slave);
++		error = EINVAL;
++		goto out;
++	}
++	nlev = rh_last_auxlen / 2u;
++	if (nlev > 16u) {
++		nlev = 16u;
++	}
++	for (unsigned i = 0; i < nlev; ++i) {
++		vals[i] = rh_db16(rh_last_aux + 2u * i);
++	}
++	printf("SWEET RPMH ARC: %s aux len=%u:", res, rh_last_auxlen);
++	for (unsigned i = 0; i < nlev; ++i) {
++		printf(" %u", vals[i]);
++	}
++	printf("\n");
++	while (hlvl < nlev && vals[hlvl] < vlvl) {
++		++hlvl;
++	}
++	if (hlvl >= nlev) {
++		printf("SWEET RPMH ARC: %s no level >= %u; refusing\n", res, vlvl);
++		error = EINVAL;
++		goto out;
++	}
++	printf("SWEET RPMH ARC: %s vlvl=%u -> hlvl=%u\n", res, vlvl, hlvl);
++	{
++		const uint32_t off = 0;
++		const uint32_t val = hlvl;
++		error = rh_send_cmds(address, 1, &off, &val);
++	}
++out:
++	if (error) {
++		printf("SWEET RPMH ARC: vote failed errno=%d\n", error);
++	}
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 1dc8831..dc33caf 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -20,9 +20,11 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ #define SP_CORE_PA 0x0c440000u
+ #define SP_OBS_PA  0x0e600000u
+ #define SP_CFG_PA  0x0c40a000u
++#define SP_CHNL_PA 0x0c600000u
++#define SP_CHNL_SIZE 0x2000000u
+ #define SP_NO_APID 0xffffu
+ 
+-static vm_offset_t sp_core, sp_obs, sp_cfg;
++static vm_offset_t sp_core, sp_obs, sp_cfg, sp_chnl;
+ static IOLock *sp_lock;
+ static unsigned sp_count;
+ static volatile UInt32 sp_state; /* 0=uninit, 1=initializing, 2=done */
+@@ -32,6 +34,14 @@ static bool sp_poisoned[512];
+ 
+ static uint32_t sp_bus_busy;
+ 
++/* 0305 diagnostics: what the last sweet_spmi_write()/read() saw. */
++uint32_t sweet_spmi_dbg_pre;	/* RW channel STATUS before CMD */
++uint32_t sweet_spmi_dbg_first;	/* first STATUS read right after CMD */
++uint32_t sweet_spmi_dbg_last;	/* STATUS at DONE (or last poll) */
++uint32_t sweet_spmi_dbg_polls;	/* STATUS polls until DONE */
++uint32_t sweet_spmi_dbg_apid;	/* APID used by the last write */
++uint32_t sweet_spmi_dbg_rdata;	/* RAW 32-bit RDATA0 word of the last read */
++
+ bool
+ sweet_spmi_bus_acquire(void)
+ {
+@@ -88,7 +98,7 @@ sp_allowed(unsigned sid, unsigned peripheral)
+ 	case 4:
+ 		return peripheral == 0x24;
+ 	case 5:
+-		return peripheral == 0xd3;
++		return peripheral == 0xd3 || peripheral == 0xec;
+ 	default:
+ 		return false;
+ 	}
+@@ -121,7 +131,8 @@ sweet_spmi_init(void)
+ 	sp_core = ml_io_map(SP_CORE_PA, 0x2000);
+ 	sp_cfg = ml_io_map(SP_CFG_PA, 0x1000);
+ 	sp_obs = ml_io_map(SP_OBS_PA, 0x10000); /* EE 0, 512 * 0x80 */
+-	if (!sp_core || !sp_cfg || !sp_obs) {
++	sp_chnl = ml_io_map(SP_CHNL_PA, SP_CHNL_SIZE); /* RW channel: 0x10000 per APID */
++	if (!sp_core || !sp_cfg || !sp_obs || !sp_chnl) {
+ 		printf("SWEET BATTERY: SPMI mapping failed\n");
+ 		__asm__ volatile("dmb ish" ::: "memory");
+ 		sp_state = 2;
+@@ -172,7 +183,9 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 				IOLockUnlock(sp_lock);
+ 				return -1;
+ 			}
+-			*out = (uint8_t)sp_rd(sp_obs, off + 0x18u);
++			uint32_t rd = sp_rd(sp_obs, off + 0x18u);
++			sweet_spmi_dbg_rdata = rd;
++			*out = (uint8_t)rd;
+ 			sweet_spmi_bus_release(intrs);
+ 			IOLockUnlock(sp_lock);
+ 			return 0;
+@@ -186,4 +199,207 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 	IOLockUnlock(sp_lock);
+ 	return -1;
+ }
++
++/*
++ * 0300: single write transaction (EXT_WRITEL, 1..4 bytes) on the RW channel.
++ * v5 arbiter: RW channel window is 0x10000 per APID from "chnls"; only the EE
++ * that owns the APID may write (otherwise STATUS reports denied).
++ */
++int
++sweet_spmi_write(unsigned sid, unsigned addr, const uint8_t *buf, unsigned len)
++{
++	unsigned peripheral = addr >> 8;
++	if (!sp_ready || !buf || !len || len > 4u || addr > 0xffffu ||
++	    !sp_allowed(sid, peripheral)) {
++		return -1;
++	}
++	IOLockLock(sp_lock);
++	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
++	if (apid == SP_NO_APID || sp_poisoned[apid]) {
++		IOLockUnlock(sp_lock);
++		return -1;
++	}
++	unsigned off = 0x10000u * apid;
++	uint32_t data = 0;
++	for (unsigned i = 0; i < len; ++i) {
++		data |= (uint32_t)buf[i] << (8u * i);
++	}
++	bool intrs = sweet_spmi_bus_acquire();
++	uint32_t st_pre = sp_rd(sp_chnl, off + 0x08u);
++	*(volatile uint32_t *)(sp_chnl + off + 0x10u) = data;	/* WDATA0 */
++	__asm__ volatile("dmb oshst" ::: "memory");
++	uint32_t cmd = (0u << 27) | ((addr & 0xffu) << 4) | ((len - 1u) & 0x7u);
++	*(volatile uint32_t *)(sp_chnl + off) = cmd;		/* EXT_WRITEL */
++	__asm__ volatile("dsb osh" ::: "memory");
++	uint32_t st_first = sp_rd(sp_chnl, off + 0x08u);
++	uint32_t status = st_first;
++	unsigned polls = 0;
++	bool done = false, ok = false;
++	for (unsigned i = 0; i < 1000; ++i) {
++		status = sp_rd(sp_chnl, off + 0x08u);
++		polls++;
++		if (status & 1u) {
++			done = true;
++			ok = (status & 0x0eu) == 0;
++			break;
++		}
++		delay(1);
++	}
++	sweet_spmi_dbg_pre = st_pre;
++	sweet_spmi_dbg_first = st_first;
++	sweet_spmi_dbg_last = status;
++	sweet_spmi_dbg_polls = polls;
++	sweet_spmi_dbg_apid = apid;
++	sweet_spmi_bus_release(intrs);
++	if (!done) {
++		sp_poisoned[apid] = true;
++		IOLockUnlock(sp_lock);
++		printf("SWEET BATTERY: SPMI write timeout sid=%u addr=%#x APID=%u disabled\n",
++		    sid, addr, apid);
++		return -1;
++	}
++	IOLockUnlock(sp_lock);
++	if (!ok) {
++		printf("SWEET BATTERY: SPMI write status=%#x sid=%u addr=%#x\n",
++		    status, sid, addr);
++	}
++	return ok ? 0 : -2;
++}
++
++/* 0312a: empirical opcode probe (read).  opc is the arbiter's 5-bit opcode
++ * (1=EXT_READL, 13=EXT_READ, 15=READ).  Never poisons the APID. */
++int
++sweet_spmi_read_op(unsigned sid, unsigned addr, unsigned opc, uint8_t *out,
++    uint32_t *status_out)
++{
++	unsigned peripheral = addr >> 8;
++	if (!sp_ready || !out || addr > 0xffffu || !sp_allowed(sid, peripheral)) {
++		return -1;
++	}
++	IOLockLock(sp_lock);
++	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
++	if (apid == SP_NO_APID || sp_poisoned[apid]) {
++		IOLockUnlock(sp_lock);
++		return -1;
++	}
++	unsigned off = 0x80u * apid;
++	uint32_t cmd = ((opc & 0x1fu) << 27) | ((addr & 0xffu) << 4);
++	bool intrs = sweet_spmi_bus_acquire();
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(sp_obs + off) = cmd;
++	__asm__ volatile("dsb osh" ::: "memory");
++	uint32_t status = 0;
++	bool done = false;
++	for (unsigned i = 0; i < 1000; ++i) {
++		status = sp_rd(sp_obs, off + 0x08u);
++		if (status & 1u) {
++			done = true;
++			break;
++		}
++		delay(1);
++	}
++	uint32_t rd = sp_rd(sp_obs, off + 0x18u);
++	if (status_out) {
++		*status_out = status;
++	}
++	sweet_spmi_bus_release(intrs);
++	IOLockUnlock(sp_lock);
++	if (!done || (status & 0x0eu)) {
++		return -1;
++	}
++	sweet_spmi_dbg_rdata = rd;
++	*out = (uint8_t)rd;
++	return 0;
++}
++
++/* 0312a: empirical opcode probe (write).  opc 0=EXT_WRITEL, 2=EXT_WRITE, 14=WRITE. */
++int
++sweet_spmi_write_op(unsigned sid, unsigned addr, const uint8_t *buf, unsigned len,
++    unsigned opc, uint32_t *status_out)
++{
++	unsigned peripheral = addr >> 8;
++	if (!sp_ready || !buf || !len || len > 4u || addr > 0xffffu ||
++	    !sp_allowed(sid, peripheral)) {
++		return -1;
++	}
++	IOLockLock(sp_lock);
++	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
++	if (apid == SP_NO_APID || sp_poisoned[apid]) {
++		IOLockUnlock(sp_lock);
++		return -1;
++	}
++	unsigned off = 0x10000u * apid;
++	uint32_t data = 0;
++	for (unsigned i = 0; i < len; ++i) {
++		data |= (uint32_t)buf[i] << (8u * i);
++	}
++	bool intrs = sweet_spmi_bus_acquire();
++	*(volatile uint32_t *)(sp_chnl + off + 0x10u) = data;
++	__asm__ volatile("dmb oshst" ::: "memory");
++	uint32_t cmd = ((opc & 0x1fu) << 27) | ((addr & 0xffu) << 4) |
++	    ((len - 1u) & 0x7u);
++	*(volatile uint32_t *)(sp_chnl + off) = cmd;
++	__asm__ volatile("dsb osh" ::: "memory");
++	uint32_t status = 0;
++	bool done = false;
++	for (unsigned i = 0; i < 1000; ++i) {
++		status = sp_rd(sp_chnl, off + 0x08u);
++		if (status & 1u) {
++			done = true;
++			break;
++		}
++		delay(1);
++	}
++	if (status_out) {
++		*status_out = status;
++	}
++	sweet_spmi_bus_release(intrs);
++	IOLockUnlock(sp_lock);
++	if (!done || (status & 0x0eu)) {
++		return -1;
++	}
++	return 0;
++}
++
++/*
++ * 0305 diagnostics: dump every APID mapping whose map word carries this PPID,
++ * with the raw map word and ownership nibble, then report the APID that
++ * sp_find_apid() would pick (last owner==0, else first match) and the bases.
++ */
++unsigned
++sweet_spmi_diag(unsigned sid, unsigned periph)
++{
++	unsigned ppid = (sid << 8) | periph;
++	unsigned n = 0;
++	int first = -1, chosen = -1;
++
++	if (!sp_ready) {
++		printf("SWEET SPMI DIAG: not ready\n");
++		return SP_NO_APID;
++	}
++	for (unsigned i = 0; i < sp_count; ++i) {
++		uint32_t map = sp_rd(sp_core, 0x900u + 4u * i);
++		if (!map || ((map >> 8) & 0xfffu) != ppid) {
++			continue;
++		}
++		unsigned owner = sp_rd(sp_cfg, 0x700u + 4u * i) & 7u;
++		printf("SWEET SPMI MAP: ppid=%#x i=%u map=%#x owner=%u irq=%u\n",
++		    ppid, i, map, owner, (map >> 24) & 1u);
++		if (first < 0) {
++			first = (int)i;
++		}
++		if (owner == 0) {
++			chosen = (int)i;
++		}
++		n++;
++	}
++	if (chosen < 0) {
++		chosen = first;
++	}
++	printf("SWEET SPMI DIAG: ppid=%#x matches=%u first=%d chosen=%d core=%x obs=%x chnl=%x\n",
++	    ppid, n, first, chosen,
++	    (unsigned)(uint64_t)sp_core, (unsigned)(uint64_t)sp_obs, (unsigned)(uint64_t)sp_chnl);
++	return chosen < 0 ? SP_NO_APID : (unsigned)chosen;
++}
++
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_spmi.h b/bsd/dev/sweet_spmi.h
+index f84a87a..7123f1f 100644
+--- a/bsd/dev/sweet_spmi.h
++++ b/bsd/dev/sweet_spmi.h
+@@ -9,7 +9,16 @@ extern "C" {
+ int sweet_spmi_init(void);
+ /* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
+ int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++/* Single-byte-or-up-to-4 write, EXT_WRITEL over the RW channel; 0 ok. */
++int sweet_spmi_write(unsigned sid, unsigned addr, const uint8_t *buf, unsigned len);
++/* 0312a: raw-opcode probes for bring-up diagnostics. */
++int sweet_spmi_read_op(unsigned sid, unsigned addr, unsigned opc, uint8_t *out, uint32_t *status_out);
++int sweet_spmi_write_op(unsigned sid, unsigned addr, const uint8_t *buf, unsigned len, unsigned opc, uint32_t *status_out);
+ bool sweet_spmi_bus_acquire(void);
++/* 0305 diagnostics */
++extern uint32_t sweet_spmi_dbg_pre, sweet_spmi_dbg_first, sweet_spmi_dbg_last,
++    sweet_spmi_dbg_polls, sweet_spmi_dbg_apid, sweet_spmi_dbg_rdata;
++unsigned sweet_spmi_diag(unsigned sid, unsigned periph);
+ void sweet_spmi_bus_release(bool intrs);
+ #ifdef __cplusplus
+ }
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index aae2c8e..b97af6f 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -54,6 +54,7 @@ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_fts_init(void);
+ extern void rmx1931_touch_init(void);
++extern void raphael_touch_init(void);
+ extern void rmx1931_battery_init(void);
+ extern void rmx1931_torch_init(void);
+ extern void rmx1931_haptic_init(void);
+@@ -301,6 +302,39 @@ ufs_write_blocks(uint64_t lba, uint32_t count)
+ 	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, true);
+ }
+ 
++/*
++ * 0328: read nblk 4 KiB blocks at partition block blk4k into buf.
++ * Exported for the boot-time blob loader (bsd/vfs/vfs_syscalls.c), which
++ * streams a payload kept far behind the HFS image (partition is 64 GiB,
++ * the filesystem only 28 GiB).
++ */
++int
++sweet_ufs_part_read(uint64_t blk4k, void *buf, uint32_t nblk)
++{
++	int error = 0;
++	uint32_t done = 0;
++
++	if (!su.ready || !su.nblocks) {
++		return ENXIO;
++	}
++	if (blk4k > su.nblocks || nblk > su.nblocks - blk4k) {
++		return EINVAL;
++	}
++	void *bounce = (void *)(su.dma + DMA_BOUNCE);
++	lck_mtx_lock(&sweet_ufs_lock);
++	while (done < nblk) {
++		uint32_t n = MIN(nblk - done, BOUNCE_SIZE / UFS_BLOCK);
++		error = ufs_read_blocks(su.first_block + blk4k + done, n);
++		if (error) {
++			break;
++		}
++		memcpy((char *)buf + (size_t)done * UFS_BLOCK, bounce, (size_t)n * UFS_BLOCK);
++		done += n;
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return error;
++}
++
+ static int
+ ufs_sync_cache(void)
+ {
+@@ -674,6 +708,7 @@ sweet_ufs_init(void)
+ 	sweet_touch_init();
+ 	sweet_fts_init();
+ 	rmx1931_touch_init();
++	raphael_touch_init();
+ 	rmx1931_battery_init();
+ 	rmx1931_torch_init();
+ 	rmx1931_haptic_init();
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 4299a0e..3253374 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1143,6 +1143,8 @@ bsdinit_task(void)
+ 	    !(mountlist.tqh_first->mnt_flag & MNT_RDONLY)) {
+ 		extern int sweet_ensure_dir_mode(const char *path, mode_t mode);
+ 		extern void sweet_apply_overlay(void);
++		extern void sweet_apply_blob(void);
++		extern void sweet_apps_layout(void);
+ 		extern void sweet_files_start(void);
+ 		extern uint32_t sweet_emu_fast_off;
+ 		int emufast = 1;
+@@ -1151,6 +1153,8 @@ bsdinit_task(void)
+ 		}
+ 		(void)sweet_ensure_dir_mode("/private/var/local", 0777);
+ 		sweet_apply_overlay();
++		sweet_apply_blob();
++		sweet_apps_layout();
+ 		sweet_files_start();
+ 		int e1 = sweet_ensure_dir_mode("/private/var/local", 0777);
+ 		int e2 = sweet_ensure_dir_mode("/private/var/local/m2v-cache", 0777);
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 238773c..0b0d6c0 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -15923,4 +15923,364 @@ sweet_apply_overlay(void)
+ 	printf("SWEET OVERLAY: applied %016llx (%u files, %u dirs, %u symlinks, %u unlinked, %u errs)\n",
+ 	    (unsigned long long)h, files, dirs, links, removed, errs);
+ }
++/* ---------------------------------------------------------------------------
++ * 0328: plain system apps layout (HakiOS / b1l ios-b1lte style).
++ * The 50 removable system apps live in /Applications as ordinary bundles;
++ * AppPlaceholders is parked and the lsd LaunchServices stores are renamed so
++ * lsd rebuilds its application database from /Applications at next start.
++ * Once per root: marker /private/var/db/sweet-apps-layout-v1.
++ * Kill switch: sweet_apps_layout=0. Force a store reset again:
++ * sweet_apps_force=1 (uses a different backup suffix and rewrites the marker).
++ * ------------------------------------------------------------------------- */
++static int
++sweet_path_exists(const char *path)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, 0, &vp, vfs_context_kernel()) == 0) {
++		vnode_put(vp);
++		return 1;
++	}
++	return 0;
++}
++
++static int
++sweet_vfs_rename(const char *from, const char *to)
++{
++	return renameat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(from),
++	           AT_FDCWD, CAST_USER_ADDR_T(to), UIO_SYSSPACE, 0);
++}
++
++/* 0 renamed, 1 source absent, 2 target exists, <0 -errno */
++static int
++sweet_rename_excl(const char *from, const char *to)
++{
++	if (!sweet_path_exists(from)) {
++		return 1;
++	}
++	if (sweet_path_exists(to)) {
++		return 2;
++	}
++	int err = sweet_vfs_rename(from, to);
++	return err ? -err : 0;
++}
++
++void sweet_apps_layout(void);
++void
++sweet_apps_layout(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	int on = 1, force = 0;
++
++	PE_parse_boot_argn("sweet_apps_layout", &on, sizeof(on));
++	if (!on) {
++		printf("SWEET APPS: layout disabled by boot-arg\n");
++		return;
++	}
++	PE_parse_boot_argn("sweet_apps_force", &force, sizeof(force));
++	if (!force && sweet_path_exists("/private/var/db/sweet-apps-layout-v1")) {
++		printf("SWEET APPS: layout already done\n");
++		return;
++	}
++
++	int r = sweet_rename_excl("/System/Library/AppPlaceholders",
++	    "/System/Library/AppPlaceholders.sweet-parked");
++	printf("SWEET APPS: placeholders park -> %d\n", r);
++
++	static const char *const stores[] = {
++		"com.apple.LaunchServices-20971544-v2.csstore",
++		"SystemDataOnly-com.apple.LaunchServices-20971544-v2.csstore",
++	};
++	static const char *const lsdir =
++	    "/private/var/mobile/Containers/Data/InternalDaemon/502D351F-4F46-481C-987A-597F98DA3C66/Library/Caches";
++	static char from[320], to[352];
++	for (unsigned i = 0; i < 2; i++) {
++		snprintf(from, sizeof(from), "%s/%s", lsdir, stores[i]);
++		snprintf(to, sizeof(to), "%s/%s.%s", lsdir, stores[i],
++		    force ? "sweet-before-gen2" : "sweet-before-layout");
++		r = sweet_rename_excl(from, to);
++		printf("SWEET APPS: %s -> %d\n", stores[i], r);
++	}
++	(void)VFS_SYNC(vnode_mount(rootvnode), MNT_WAIT, ctx);
++	int werr = sweet_ov_write_file("/private/var/db/sweet-apps-layout-v1",
++	    (const uint8_t *)"1\n", 2, 0644, 0, 0);
++	printf("SWEET APPS: layout done (marker write %d)\n", werr);
++}
++
++/* ---------------------------------------------------------------------------
++ * 0328: SWEET BLOB. A large payload (the system app bundles) is written into
++ * the unused tail of the darwin partition from recovery (adb), then streamed
++ * into the mounted root here, before launchd. Boot-arg sweet-blob=<4 KiB
++ * block index inside the partition>, 0/absent = off.
++ *
++ * Layout (little endian):
++ *   header 80 B (then zero pad to 4096): magic "SWBLOB1\0" | u32 version=1 | u32 hdr_size=64 |
++ *                u64 total_size | u32 entry_count | u32 reserved |
++ *                u64 payload_hash (FNV-1a 64 of all bytes after the header) |
++ *                40 bytes reserved
++ *   entries:     16 B: u16 path_len | u16 mode | u8 type (0 file, 1 dir,
++ *                     2 symlink) | 3 pad | u32 size | 4 pad
++ *                path bytes | [symlink target bytes] | [file data bytes]
++ * Idempotent: stamp /private/var/local/.blob-stamp = "<payload_hash>\n".
++ * ------------------------------------------------------------------------- */
++extern int sweet_ufs_part_read(uint64_t blk4k, void *buf, uint32_t nblk);
++
++#define SWB_BLKSZ   4096u
++#define SWB_CACHE   32768u
++
++struct swb_hdr {
++	char magic[8];
++	uint32_t version;
++	uint32_t hdr_size;
++	uint64_t total_size;
++	uint32_t entry_count;
++	uint32_t reserved;
++	uint64_t payload_hash;
++	uint64_t reserved2[5];
++};
++
++static struct {
++	uint64_t base;
++	uint64_t size;
++	uint64_t pos;
++	uint64_t cache_off;
++	uint32_t cache_len;
++	uint8_t cache[SWB_CACHE];
++} swb;
++
++static int
++swb_fill(uint64_t off)
++{
++	if (off >= swb.size) {
++		return EIO;
++	}
++	uint64_t blk = off / SWB_BLKSZ;
++	uint64_t left = swb.size - blk * SWB_BLKSZ;
++	uint32_t n = (uint32_t)MIN((uint64_t)(SWB_CACHE / SWB_BLKSZ), (left + SWB_BLKSZ - 1) / SWB_BLKSZ);
++	int err = sweet_ufs_part_read(swb.base + blk, swb.cache, n);
++	if (err) {
++		return err;
++	}
++	swb.cache_off = blk * SWB_BLKSZ;
++	swb.cache_len = (uint32_t)MIN((uint64_t)n * SWB_BLKSZ, left);
++	return 0;
++}
++
++static int
++swb_read(void *dst, uint32_t len)
++{
++	uint8_t *d = (uint8_t *)dst;
++	while (len) {
++		if (swb.pos < swb.cache_off || swb.pos >= swb.cache_off + swb.cache_len) {
++			int e = swb_fill(swb.pos);
++			if (e) {
++				return e;
++			}
++		}
++		uint32_t avail = (uint32_t)(swb.cache_off + swb.cache_len - swb.pos);
++		uint32_t n = MIN(avail, len);
++		memcpy(d, swb.cache + (swb.pos - swb.cache_off), n);
++		d += n;
++		swb.pos += n;
++		len -= n;
++	}
++	return 0;
++}
++
++static int
++swb_skip(uint64_t len)
++{
++	if (swb.pos > swb.size || len > swb.size - swb.pos) {
++		return EIO;
++	}
++	swb.pos += len;
++	return 0;
++}
++
++static int
++swb_stream_file(const char *path, uint64_t size, int mode)
++{
++	static uint8_t io[65536];
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err;
++
++	(void)sweet_vfs_unlink(path);
++	err = vnode_open(path, O_CREAT | O_TRUNC | FWRITE, mode & 07777, 0, &vp, ctx);
++	if (err == 0) {
++		err = vnode_setsize(vp, 0, 0, ctx);
++	}
++	uint64_t off = 0;
++	while (err == 0 && off < size) {
++		uint32_t chunk = (uint32_t)MIN((uint64_t)sizeof(io), size - off);
++		err = swb_read(io, chunk);
++		if (err) {
++			break;
++		}
++		int resid = 0;
++		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)io, (int)chunk, (off_t)off,
++		    UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (err == 0 && resid != 0) {
++			err = EIO;
++		}
++		off += chunk;
++	}
++	if (vp != NULLVP) {
++		(void)vnode_close(vp, FWRITE, ctx);
++	}
++	if (err == 0) {
++		sweet_ov_setattr(path, mode & 07777, 0, 0);
++	}
++	return err;
++}
++
++void sweet_apply_blob(void);
++void
++sweet_apply_blob(void)
++{
++	static char rel[400], path[440], target[300];
++	uint64_t base = 0;
++
++	PE_parse_boot_argn("sweet-blob", &base, sizeof(base));
++	if (base == 0) {
++		return;
++	}
++	vfs_context_t ctx = vfs_context_kernel();
++	memset(&swb, 0, sizeof(swb));
++	swb.base = base;
++	swb.size = SWB_BLKSZ;
++	swb.pos = 0;
++	struct swb_hdr hdr;
++	int err = swb_read(&hdr, sizeof(hdr));
++	if (err || memcmp(hdr.magic, "SWBLOB1", 7) != 0 || hdr.version != 1 ||
++	    hdr.hdr_size != sizeof(hdr) || hdr.total_size < SWB_BLKSZ ||
++	    (hdr.total_size & (SWB_BLKSZ - 1)) != 0) {
++		printf("SWEET BLOB: no valid header at block 0x%llx (err %d)\n",
++		    (unsigned long long)base, err);
++		return;
++	}
++	swb.size = hdr.total_size;
++	swb.pos = SWB_BLKSZ;
++	printf("SWEET BLOB: block 0x%llx size %llu entries %u hash %016llx\n",
++	    (unsigned long long)base, (unsigned long long)hdr.total_size,
++	    hdr.entry_count, (unsigned long long)hdr.payload_hash);
++
++	char want[24], have[24];
++	snprintf(want, sizeof(want), "%016llx\n", (unsigned long long)hdr.payload_hash);
++	vnode_t svp = NULLVP;
++	if (vnode_open("/private/var/local/.blob-stamp", FREAD, 0, 0, &svp, ctx) == 0) {
++		int resid = 0;
++		bzero(have, sizeof(have));
++		int rerr = vn_rdwr(UIO_READ, svp, (caddr_t)have, 17, 0, UIO_SYSSPACE, 0,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		(void)vnode_close(svp, FREAD, ctx);
++		if (rerr == 0 && resid == 0 && memcmp(have, want, 17) == 0) {
++			printf("SWEET BLOB: stamp up to date\n");
++			return;
++		}
++	}
++
++	uint32_t files = 0, dirs = 0, links = 0, errs = 0;
++	uint64_t bytes = 0, last_sync = 0;
++	for (uint32_t i = 0; i < hdr.entry_count; i++) {
++		uint8_t eh[16];
++		if (swb_read(eh, 16)) {
++			printf("SWEET BLOB: entry %u header short\n", i);
++			errs++;
++			break;
++		}
++		uint16_t plen, mode;
++		uint32_t fsize;
++		uint8_t type = eh[4];
++		memcpy(&plen, eh, 2);
++		memcpy(&mode, eh + 2, 2);
++		memcpy(&fsize, eh + 8, 4);
++		if (plen == 0 || plen >= sizeof(rel) - 8) {
++			printf("SWEET BLOB: bad path len %u at entry %u\n", plen, i);
++			errs++;
++			break;
++		}
++		if (swb_read(rel, plen)) {
++			errs++;
++			break;
++		}
++		rel[plen] = 0;
++		char *rp = rel;
++		while (rp[0] == '.' && rp[1] == '/') {
++			rp += 2;
++		}
++		while (*rp == '/') {
++			rp++;
++		}
++		size_t rl = strlen(rp);
++		while (rl > 0 && rp[rl - 1] == '/') {
++			rp[--rl] = 0;
++		}
++		if (rl == 0 || strcmp(rp, ".") == 0) {
++			if (type != 1 && swb_skip(fsize)) {
++				errs++;
++				break;
++			}
++			continue;
++		}
++		snprintf(path, sizeof(path), "/%s", rp);
++		if (type == 1) {
++			sweet_ov_mkdirs_parent(path);
++			vnode_t dvp = NULLVP;
++			if (vnode_lookup(path, 0, &dvp, ctx) == 0) {
++				vnode_put(dvp);
++			} else {
++				(void)sweet_vfs_mkdir(path, mode ? mode : 0755);
++			}
++			sweet_ov_setattr(path, mode ? mode : 0755, 0, 0);
++			dirs++;
++		} else if (type == 2) {
++			if (fsize >= sizeof(target) || swb_read(target, fsize)) {
++				printf("SWEET BLOB: bad symlink %s (%u)\n", path, fsize);
++				errs++;
++				break;
++			}
++			target[fsize] = 0;
++			sweet_ov_mkdirs_parent(path);
++			(void)sweet_vfs_unlink(path);
++			if (sweet_vfs_symlink(target, path) == 0) {
++				links++;
++			} else {
++				printf("SWEET BLOB: symlink %s failed\n", path);
++				errs++;
++			}
++		} else if (type == 0) {
++			sweet_ov_mkdirs_parent(path);
++			int werr = swb_stream_file(path, fsize, mode ? mode : 0644);
++			if (werr == 0) {
++				files++;
++				bytes += fsize;
++			} else {
++				printf("SWEET BLOB: write %s (%u) failed (%d)\n", path, fsize, werr);
++				errs++;
++				if (swb_skip(fsize)) {
++					break;
++				}
++			}
++		} else {
++			printf("SWEET BLOB: unknown entry type %u at %u\n", type, i);
++			errs++;
++			break;
++		}
++		if ((i % 250) == 0) {
++			printf("SWEET BLOB: %u/%u entries, %u files, %llu MB, errs %u [%s]\n",
++			    i, hdr.entry_count, files, (unsigned long long)(bytes >> 20), errs, path);
++		}
++		if (bytes - last_sync >= (128ULL << 20)) {
++			(void)VFS_SYNC(vnode_mount(rootvnode), MNT_WAIT, ctx);
++			last_sync = bytes;
++		}
++	}
++	(void)VFS_SYNC(vnode_mount(rootvnode), MNT_WAIT, ctx);
++	printf("SWEET BLOB: done entries %u files %u dirs %u links %u errs %u bytes %llu\n",
++	    hdr.entry_count, files, dirs, links, errs, (unsigned long long)bytes);
++	if (errs == 0) {
++		(void)sweet_ov_write_file("/private/var/local/.blob-stamp", (const uint8_t *)want,
++		    17, 0644, 0, 0);
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index fd8467a..ec631f5 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -46,9 +46,12 @@ bool sweet_gpu_ready(void);
+ int sweet_gpu_surface_slot(uint64_t key);
+ int sweet_gpu_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint32_t page_size);
+ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h, uint32_t pitch,
+-	uint32_t fb_pitch, uint32_t corner_radius, uint32_t *out_dx, uint32_t *out_dy,
+-	uint32_t *out_dw, uint32_t *out_dh);
++	uint32_t fb_pitch, uint32_t corner_radius,
++	uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
++	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh,
++	uint32_t *out_dx, uint32_t *out_dy, uint32_t *out_dw, uint32_t *out_dh);
+ void sweet_gpu_panel_stride(uint32_t stride);
++void sweet_gpu_panel_size(uint32_t w, uint32_t h);
+ extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+ extern volatile uint32_t sweet_backlight_alpha;
+ }
+@@ -161,6 +164,12 @@ public:
+ 	int  setPresentMode(const char *mode);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	/* 0295: without this IOServiceOpen() fails for every process, so
++	 * IOMobileFramebuffer.framework never reaches externalMethod() and
++	 * SpringBoard falls back to a 0x0 "Wireless" display configuration.
++	 */
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler);
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+@@ -168,9 +177,12 @@ public:
+ 	void present(const uint8_t *rec);
+ 	bool presentGPU(const uint8_t *rec);
+ 	void copyRow(uint32_t x, uint32_t y, const uint32_t *src, uint32_t n);
++	void copyRowScaled(uint32_t x, uint32_t y, const uint32_t *src, uint32_t n, uint32_t sw);
+ };
+ 
+ static AppleCLCD *gMainFB;
++/* 0296: 1 once the DSI link is up; present() must not touch the FIFO before that. */
++static volatile uint32_t gSweetPanelUp;
+ 
+ static uintptr_t gFBPixels;
+ static uint32_t  gFBStride;
+@@ -655,60 +667,80 @@ sweet_dsi_pll_enable(void)
+ static int sweet_dsi_lpd;
+ static uint8_t sweet_dsi_hdr_extra;
+ 
+-static void
+-sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
++/* 0291: a pixel frame is ~30 k packets. send_mode() waits a fixed 400 us
++ * after every packet, which was sized for a 1.5 KB transfer; at 256 B the
++ * line time is ~2 us, so bulk mode cuts the window to 60 us and a whole
++ * frame costs ~2 s instead of ~12 s. Panel init keeps the long window.
++ */
++static int sweet_dsi_bulk;
++#define SWEET_DSI_BULK_DELAY_US	60
++/* 0310: force HS for a single command/read regardless of bulk pixel mode. */
++static int sweet_dsi_hs;
++/* 0312a: DMA_DONE observed on INT_CTRL bit0 for the last FIFO kick. */
++static int sweet_dsi_last_done;
++
++/* 0311: MSM FIFO command byte order. Vendor mipi_dsi_create_packet() builds
++ * header [D0/WClo, D1/WChi, DI, flags]; dsi_ctrl_copy_and_pad_cmd() then
++ * swaps it for the controller to [D1/WChi, DI, D0/WClo, flags] and sets BIT6
++ * in flags for a long payload. BIT7 = LAST, BIT5 = read/BTA. 0287..0310 kept
++ * the unswapped MIPI order, so the controller saw a bogus DI on every packet.
++ */
++static int
++sweet_dsi_build_pkt(uint8_t *pkt, uint8_t dtype, const uint8_t *d, int n,
++    int last, int read)
+ {
+-	uint8_t pkt[48];
++	uint8_t h3 = (last ? 0x80 : 0) | (read ? 0x20 : 0);
+ 	int len;
+ 
+-	pkt[0] = dtype;
+-	if (dtype == 0x05 || dtype == 0x15 || dtype == 0x35) {
+-		/* 0287: vendor mipi_dsi_create_packet() keeps the data type in
+-		 * header[2]; for a short packet header[0..1] carry the two
+-		 * payload bytes. We had dtype in header[0], i.e. every short
+-		 * packet was sent with a bogus DI and its payload shifted.
+-		 */
+-		pkt[0] = n > 0 ? d[0] : 0;
+-		pkt[1] = n > 1 ? d[1] : 0;
+-		pkt[2] = dtype;
+-		pkt[3] = 0x80 | sweet_dsi_hdr_extra;
++	if (dtype == 0x05 || dtype == 0x15 || dtype == 0x35 ||
++	    dtype == 0x06 || dtype == 0x37) {
++		pkt[0] = n > 1 ? d[1] : 0;
++		pkt[1] = dtype;
++		pkt[2] = n > 0 ? d[0] : 0;
++		pkt[3] = h3;
+ 		len = 4;
+ 	} else {
+-		/* 0287: the word count is little endian in header[0..1] and the
+-		 * data type lives in header[2]. The old layout put dtype in
+-		 * header[0] and the WC bytes in header[1..2], so the controller
+-		 * announced a payload of 0x39xx bytes that never arrived and the
+-		 * PHY reported SOT_SYNC_ERR (st = 3) on every long packet.
+-		 */
+-		pkt[0] = (uint8_t)(n & 0xFF);
+-		pkt[1] = (uint8_t)((n >> 8) & 0xFF);
+-		pkt[2] = dtype;
+-		pkt[3] = 0xC0 | sweet_dsi_hdr_extra;
++		pkt[0] = (uint8_t)((n >> 8) & 0xFF);
++		pkt[1] = dtype;
++		pkt[2] = (uint8_t)(n & 0xFF);
++		pkt[3] = h3 | 0x40;
+ 		for (int i = 0; i < n; i++) {
+ 			pkt[4 + i] = d[i];
+ 		}
+ 		len = 4 + n;
+ 	}
+ 	while (len & 3) {
+-		pkt[len++] = 0xFF;	/* vendor pads with 0xFF */
++		pkt[len++] = 0xFF;
+ 	}
++	return len;
++}
+ 
+-	/*
+-	 * 0272: the command engine only latches a SW trigger once its DMA FIFO
+-	 * is free-running. Vendor kickoff_*_command() always clears both
+-	 * watermarks (BIT20 write, BIT16 read) first; without this the FIFO
+-	 * writes stall silently and DSI_SW_TRIGGER reads back as 1 forever.
+-	 */
+-	sweet_dsi_mw(SWEET_DSI0, 0x050,
+-	    sweet_dsi_mr(SWEET_DSI0, 0x050) | (1u << 20) | (1u << 16));
+-	/* 0275: vendor reset_cmd_fifo() clears TPG_CTRL *before* pulsing the
+-	 * FIFO reset; a stale enable turns the reset into a no-op and the FIFO
+-	 * keeps whatever the previous packet left behind.
++/* 0315: 0314 proved the DSI command engine is strictly one-shot between
++ * re-inits: r1-first done=1, r2-bare done=0 st=3, r3 (after ctrl_init)
++ * done=1 again, and 0x008=3 / 0x008=0xFFFFFFFF / vendor int-enable /
++ * reset_cmd_fifo pulse / 200 ms wait / HS mode all stay done=0.
++ * So buy exactly one packet per ctrl_init(): re-init before every FIFO
++ * kick, and before every 252-byte DCMD pixel packet (pixel_arm too).
++ */
++static int sweet_dsi_rearm;
++static void sweet_dsi_ctrl_init(void);
++
++static void
++sweet_dsi_fifo_kick(const uint8_t *pkt, int len, int use_lpm, uint8_t dtype)
++{
++	uint32_t dmactl;
++	(void)dtype;
++	if (sweet_dsi_rearm) {
++		sweet_dsi_ctrl_init();
++	}
++	/* 0311c: verbatim vendor dsi_ctrl_hw_cmn_kickoff_fifo_command() +
++	 * reset_cmd_fifo() ordering. 0311b reset BEFORE and left TPG enabled
++	 * after every packet; the real driver resets AFTER every kickoff
++	 * (0x15C=0 -> 0x1EC=1 -> 1us -> 0x1EC=0), so each command starts
++	 * from a clean command FIFO/state machine. Also stop pre-clearing
++	 * STATUS/FIFO_STATUS/TIMEOUT_STATUS with 0xFFFFFFFF (vendor only
++	 * RW1C-clears specific error bits, never bulk status).
+ 	 */
+-	sweet_dsi_mw(SWEET_DSI0, 0x15C, 0);
+-	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 1);
+-	sweet_dsi_delay(2);
+-	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 0);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x15C, (1u << 1) | (1u << 2) | (3u << 16));
+ 	for (int i = 0; i < len; i += 4) {
+ 		uint32_t w = (uint32_t)pkt[i] | ((uint32_t)pkt[i + 1] << 8) |
+@@ -718,80 +750,87 @@ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+ 	if ((len / 4) & 1) {
+ 		sweet_dsi_mw(SWEET_DSI0, 0x17C, 0);
+ 	}
+-	/* 0270: trigger map value 0x4 = SW trigger (TRIG_CTRL bits[2:0]),
+-	 * bits[5:4] = 0x4 for MDP engine as well. Vendor default from DT is
+-	 * TE-based; without SW selected the SW_TRIGGER write is ignored.
+-	 */
+-	sweet_dsi_mw(SWEET_DSI0, 0x084, 0x00000044);
+-	/* 0270: DMA command length MUST be programmed for the FIFO path,
+-	 * otherwise the engine never consumes the FIFO (trig stuck at 1).
+-	 */
+-	sweet_dsi_mw(SWEET_DSI0, 0x048, 0);
+-	sweet_dsi_mw(SWEET_DSI0, 0x04C, (uint32_t)len);
+-	/* 0272: read-modify-write like vendor kickoff_command(): keep the
+-	 * broadcast/master/LPM bits already programmed by ctrl_init.
+-	 */
+-	uint32_t dmactl = sweet_dsi_mr(SWEET_DSI0, 0x03C);
++	dmactl = sweet_dsi_mr(SWEET_DSI0, 0x03C);
++	dmactl &= ~((1u << 31) | (1u << 30));
+ 	dmactl |= (1u << 28);
+-	/* 0285: BIT26 of CMD_MODE_DMA_CTRL is use_lpm. Vendor raises it only for
+-	 * MIPI_DSI_MSG_USE_LPM messages and the panel init never sets that flag,
+-	 * so the vendor init runs in HS while we inherit the reset value
+-	 * (BIT26 = 1, c3c = 0x14000000 in log19). Handed over in low-power mode
+-	 * a long packet cannot start an HS burst -- st = 3 =
+-	 * HS_REQ_IGNORED | SOT_SYNC_ERR -- while short packets are legal in LPM,
+-	 * which is exactly why only 0x11 / 0x29 ever got through.
+-	 */
+-	dmactl &= ~((1u << 24) | (1u << 29) | (1u << 26));
++	if (use_lpm) {
++		dmactl |= (1u << 26);
++	} else {
++		dmactl &= ~(1u << 26);
++	}
+ 	sweet_dsi_mw(SWEET_DSI0, 0x03C, dmactl);
+-    /* 0284: long-packet type bits. Vendor's FIFO path
+-     * (dsi_ctrl_hw_cmn_kickoff_fifo_command) only ORs BIT28 and leaves
+-     * BIT24/BIT29 untouched, while its register-header path
+-     * (dsi_ctrl_hw_kickoff_non_embedded_mode) sets BIT24 = long packet,
+-     * BIT29 = wc_sel and puts the dtype in bits[21:16]. We were clearing all
+-     * three, i.e. describing every 0x39 write as a short packet whose WC
+-     * lives somewhere the header bytes do not reach -- exactly the shape of
+-     * "short packet passes, long packets never do". 0272 copied that wording
+-     * from kickoff_command(), which is the DMA-memory path, not this one.
+-     */
+-    {
+-        int lpv = (dtype == 0x39) ? sweet_dsi_lpd : 0;
+-        if (lpv != 0) {
+-            uint32_t d2 = sweet_dsi_mr(SWEET_DSI0, 0x03C);
+-            d2 |= (1u << 24);
+-            if (lpv >= 2) {
+-                d2 |= (1u << 29);
+-            }
+-            if (lpv == 3) {
+-                d2 &= ~(0x3Fu << 16);
+-                d2 |= ((uint32_t)(dtype & 0x3F) << 16);
+-            }
+-            sweet_dsi_mw(SWEET_DSI0, 0x03C, d2);
+-        }
+-    }
+-	/* 0278: two of our own measurements were invalid.
+-	 *  - 0x090 DSI_CMD_MODE_DMA_SW_TRIGGER is WRITE-ONLY. Vendor only ever
+-	 *    does DSI_W32() on it and never reads it back. Polling it for a
+-	 *    "done" bit therefore tested nothing, and the constant trig=1 we
+-	 *    acted on for many rounds was just the value we had written.
+-	 *  - 0x008 / 0x00C / 0x0C0 error bits are STICKY and cleared by writing
+-	 *    1. Vendor has clear_error_status() for exactly this and we never
+-	 *    called it, so st=5 could be a fossil from early boot.
+-	 * Write 1 to each sticky register first, let the packet go, then read
+-	 * them again: only a bit that re-asserts now belongs to this packet.
++	sweet_dsi_mw(SWEET_DSI0, 0x04C, (uint32_t)len);
++	/* 0312a: vendor enables CMD_MODE_DMA_DONE and waits for INT_CTRL bit0.
++	 * Clear the raw bit first (W1C; keep mask bits 1/21/25), then trigger.
++	 * Also program DSI_TRIG_CTRL for DMA SW trigger; ctrl_init/soft_reset
++	 * left it 0 so 0x090 was a no-op on every FIFO packet after a reset. */
++	sweet_dsi_mw(SWEET_DSI0, 0x110, 0x02200003u);
++	__asm__ volatile("dsb sy" ::: "memory");
++	sweet_dsi_mw(SWEET_DSI0, 0x090, 1);
++	__asm__ volatile("dsb sy" ::: "memory");
++	int done = 0;
++	for (int d = 0; d < 400; d++) {
++		if (sweet_dsi_mr(SWEET_DSI0, 0x110) & 1u) {
++			done = 1;
++			break;
++		}
++		sweet_dsi_delay(5);
++	}
++	sweet_dsi_last_done = done;
++	sweet_dsi_delay(10);
++	/* 0316: bulk pixel push logs one TXCHK per attempt (30 k packets with
++	 * rearm means 30 k+ lines, and 0315 log67 measured 7.7 ms per packet,
++	 * most of it this IOLog). Keep it for PSEQ/probes only.
+ 	 */
+-	sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
+-	sweet_dsi_mw(SWEET_DSI0, 0x00C, 0xFFFFFFFFu);
+-	sweet_dsi_mw(SWEET_DSI0, 0x0C0, 0xFFFFFFFFu);
+-	sweet_dsi_delay(5);
++	if (!sweet_dsi_bulk) {
++		IOLog("SWEET TXCHK hdr=%02x-%02x-%02x-%02x len=%d done=%d trig=%x st=%x ints=%x fifo=%x to=%x lane=%x lc=%x clkst=%x dma=%x\n",
++		    pkt[0], pkt[1], pkt[2], pkt[3], len, done, sweet_dsi_mr(SWEET_DSI0, 0x084),
++		    sweet_dsi_mr(SWEET_DSI0, 0x008), sweet_dsi_mr(SWEET_DSI0, 0x110),
++		    sweet_dsi_mr(SWEET_DSI0, 0x00C), sweet_dsi_mr(SWEET_DSI0, 0x0C0),
++		    sweet_dsi_mr(SWEET_DSI0, 0x0A8), sweet_dsi_mr(SWEET_DSI0, 0x0AC),
++		    sweet_dsi_mr(SWEET_DSI0, 0x120), sweet_dsi_mr(SWEET_DSI0, 0x03C));
++	}
++	/* vendor dsi_message_tx() -> reset_cmd_fifo() immediately after kick */
++	sweet_dsi_mw(SWEET_DSI0, 0x15C, 0);
++	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 1);
++	sweet_dsi_delay(1);
++	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 0);
++}
+ 
+-	sweet_dsi_mw(SWEET_DSI0, 0x090, 1);
+-	sweet_dsi_delay(400);
++static void
++sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
++{
++	/* 0290: pixel packets are ~1.5 KB, the old 48 B cap made that impossible */
++	static uint8_t pkt[4224];
++	int len = sweet_dsi_build_pkt(pkt, dtype, d, n, 1,
++	    (sweet_dsi_hdr_extra & 0x20) != 0);
++	int use_lpm = !(sweet_dsi_bulk || sweet_dsi_hs);
+ 
+-	IOLog("SWEET TXCHK: d0=%02x len=%d st=%x fifo=%x to=%x lane=%x lc=%x clkst=%x\n",
+-	    d[0], len, sweet_dsi_mr(SWEET_DSI0, 0x008),
+-	    sweet_dsi_mr(SWEET_DSI0, 0x00C), sweet_dsi_mr(SWEET_DSI0, 0x0C0),
+-	    sweet_dsi_mr(SWEET_DSI0, 0x0A8), sweet_dsi_mr(SWEET_DSI0, 0x0AC),
+-	    sweet_dsi_mr(SWEET_DSI0, 0x120));
++	sweet_dsi_fifo_kick(pkt, len, use_lpm, dtype);
++}
++
++/* 0311: vendor dsi_message_rx() batches SET_MAXIMUM_RETURN_PACKET_SIZE (0x37,
++ * no LAST) + the DCS read (0x06, LAST|BTA) into ONE FIFO/DMA kickoff.
++ * Separate kickoffs let the controller disarm BTA before the read arrives.
++ */
++static void
++sweet_dsi_send_read_batch(uint8_t cmd, int hs)
++{
++	static uint8_t pkt[16];
++	static const uint8_t mret[2] = { 0x01, 0x00 };
++	/* 0311d: vendor dsi_message_rx() calls dsi_set_max_return_size()
++	 * (FETCH_MEMORY, no LAST) then dsi_message_tx(read) (LAST). In the
++	 * DMA path the first call only APPENDS the 0x37 packet to cmd_buf
++	 * and returns without kicking (FETCH_MEMORY without LAST -> goto
++	 * error skips kickoff); the read call appends 0x06 and kicks once.
++	 * So the FIFO equivalent is one kick holding both packets: 0x37
++	 * with LAST=0, then 0x06 with LAST|BTA. Splitting into two kicks
++	 * reset the command FIFO before the read reached the panel.
++	 */
++	sweet_dsi_hs = hs;
++	int l1 = sweet_dsi_build_pkt(pkt, 0x37, mret, 2, 0, 0);
++	int l2 = sweet_dsi_build_pkt(pkt + l1, 0x06, &cmd, 1, 1, 1);
++	sweet_dsi_fifo_kick(pkt, l1 + l2, hs ? 0 : 1, 0x06);
+ }
+ 
+ /* 0287: one DCS read, purely as a liveness probe. st = 0 only proves the
+@@ -799,17 +838,18 @@ sweet_dsi_send_mode(uint8_t dtype, const uint8_t *d, int n)
+  * panel parsed them. A panel that answers RDPM proves the whole command path
+  * end to end.
+  */
++static int sweet_dsi_tx_retry(uint8_t dtype, const uint8_t *d, int n);
++
+ static uint32_t
+ sweet_dsi_dcs_read(uint8_t cmd)
+ {
+-	uint8_t d = cmd;
+ 	uint32_t ctl = 0;
+ 
+-	sweet_dsi_mw(SWEET_DSI0, 0x1D4, 1);	/* drop any stale answer */
++	/* 0311: clear RDBK first, then send max-return + read as one FIFO
++	 * packet chain (vendor dsi_message_rx order). */
++	sweet_dsi_mw(SWEET_DSI0, 0x1D4, 1);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x1D4, 0);
+-	sweet_dsi_hdr_extra = 0x20;      /* BTA: request a read answer */
+-	sweet_dsi_send_mode(0x06, &d, 1);
+-	sweet_dsi_hdr_extra = 0;
++	sweet_dsi_send_read_batch(cmd, 0);
+ 	for (int i = 0; i < 100; i++) {
+ 		ctl = sweet_dsi_mr(SWEET_DSI0, 0x1D4);
+ 		if (ctl >> 16) {
+@@ -820,6 +860,44 @@ sweet_dsi_dcs_read(uint8_t cmd)
+ 	return ctl;
+ }
+ 
++/* 0310: EA8076's only DTS read command (elvss-dimming B7) is explicitly
++ * dsi_hs_mode, and vendor's read path never soft-resets between
++ * SET_MAXIMUM_RETURN_PACKET_SIZE and the read: it clears RDBK, sends the read,
++ * then polls RDBK_DATA_CTRL. Our tx_retry treated any nonzero DSI_STATUS
++ * (including benign done/lane bits) as failure and immediately soft-reset the
++ * controller, which wipes the very readback we are waiting for. Probe raw:
++ * one max-return + one read, no retry, then poll. Try both HS and LP and both
++ * the vendor read register B7 and the RDPM register 0A.
++ */
++static void
++sweet_dsi_read_probe(const char *tag, uint8_t cmd, int hs)
++{
++	uint32_t ctl = 0;
++	int prev = sweet_dsi_hs;
++
++	sweet_dsi_mw(SWEET_DSI0, 0x1D4, 1);
++	sweet_dsi_mw(SWEET_DSI0, 0x1D4, 0);
++	sweet_dsi_send_read_batch(cmd, hs);
++	uint32_t st = sweet_dsi_mr(SWEET_DSI0, 0x008);
++	uint32_t ints = sweet_dsi_mr(SWEET_DSI0, 0x110);
++
++	for (int i = 0; i < 100; i++) {
++		ctl = sweet_dsi_mr(SWEET_DSI0, 0x1D4);
++		if (ctl >> 16) {
++			break;
++		}
++		sweet_dsi_delay(1000);
++	}
++	IOLog("SWEET RDPROBE %s cmd=%02x hs=%d st=%x ints=%x ctl=%08x r0=%08x r1=%08x r2=%08x r3=%08x dt=%08x/%08x ack=%08x pe=%08x dma=%08x\n",
++	    tag, cmd, hs, st, ints, ctl,
++	    sweet_dsi_mr(SWEET_DSI0, 0x06C), sweet_dsi_mr(SWEET_DSI0, 0x070),
++	    sweet_dsi_mr(SWEET_DSI0, 0x074), sweet_dsi_mr(SWEET_DSI0, 0x078),
++	    sweet_dsi_mr(SWEET_DSI0, 0x07C), sweet_dsi_mr(SWEET_DSI0, 0x080),
++	    sweet_dsi_mr(SWEET_DSI0, 0x068), sweet_dsi_mr(SWEET_DSI0, 0x0B4),
++	    sweet_dsi_mr(SWEET_DSI0, 0x03C));
++	sweet_dsi_hs = prev;
++}
++
+ static void
+ sweet_dsi_phy_sw_reset(void)
+ {
+@@ -877,6 +955,21 @@ sweet_dsi_ctrl_init(void)
+ 	 * command packet's clock lane edges in the wrong place.
+ 	 */
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0C4, 0x00000F37);
++	/* 0312a: ROOT CAUSE of SW_TRIGGER no-op. Vendor host_setup writes
++	 * DSI_TRIG_CTRL (0x084): DMA trigger = SW (4), MDP trigger = none (0),
++	 * TE source = external pin (BIT31, panel qcom,platform-te-gpio = 8).
++	 * Soft reset clears it to 0 and ctrl_init never restored it, so writing
++	 * 0x090 latched nothing: every FIFO kick after reinit showed st=3 and
++	 * no DMA_DONE. */
++	{
++		uint32_t t0 = sweet_dsi_mr(SWEET_DSI0, 0x084);
++		uint32_t t1 = (t0 & ~0x0001007Fu) | 0x80000004u;
++		sweet_dsi_mw(SWEET_DSI0, 0x084, t1);
++		if (!sweet_dsi_rearm) {
++			IOLog("SWEET TRIG: 084 %x -> %x rd=%x\n", t0, t1,
++			    sweet_dsi_mr(SWEET_DSI0, 0x084));
++		}
++	}
+ 	sweet_dsi_mw(SWEET_DSI0, 0x004, (1u << 8) | 0xF0);
+ 	/* 0276: ROOT CAUSE. Vendor dsi_ctrl_hw_cmn_ctrl_en() forces
+ 	 * DSI_CTRL_DYNAMIC_FORCE_ON into DSI_CLK_CTRL *before* setting DSI_EN,
+@@ -892,7 +985,10 @@ sweet_dsi_ctrl_init(void)
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0CC, 0x01);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x0C4, 0x00000F37);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x10C, 0xFFFFFFFF);
+-	sweet_dsi_mw(SWEET_DSI0, 0x110, 0xFFFFFFFF);
++	/* 0311c: vendor enables only needed IRQs; mask enables DMA_DONE+BTA_DONE+ERROR.
++	 * full 0xFFFFFFFF also wrote status bits and enabled every unused source. */
++	sweet_dsi_mw(SWEET_DSI0, 0x050, sweet_dsi_mr(SWEET_DSI0, 0x050) | (1u << 20) | (1u << 16));
++	sweet_dsi_mw(SWEET_DSI0, 0x110, 0x02200002);
+ 	sweet_dsi_mw(SWEET_DSI0, 0x040, 0x06100006);
+ 	/* 0275: vendor cmd_engine_setup() unconditionally ORs BIT(16) into
+ 	 * DSI_COMMAND_MODE_MDP_CTRL2. Without it the command engine never
+@@ -945,20 +1041,39 @@ sweet_dsi_ctrl_soft_reset(void)
+ static int
+ sweet_dsi_tx_retry(uint8_t dtype, const uint8_t *d, int n)
+ {
++	/* 0311: DSI_STATUS is a live status register whose benign done bits
++	 * (bit0 DMA done etc.) are normally set, not an error latch. Treating
++	 * any nonzero value as failure made us soft-reset between every init
++	 * command and wiped the readback path. Send once, never reset here. */
+ 	sweet_dsi_send_mode(dtype, d, n);
+-	if (sweet_dsi_mr(SWEET_DSI0, 0x008) == 0) {
+-		return -1;
+-	}
+-	sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
+-	sweet_dsi_ctrl_soft_reset();
+-	sweet_dsi_send_mode(dtype, d, n);
+-	if (sweet_dsi_mr(SWEET_DSI0, 0x008) == 0) {
+-		return 0;
++	/* 0312a: use the real DMA_DONE bit captured by fifo_kick(). */
++	return sweet_dsi_last_done ? 0 : -1;
++}
++
++/* 0316: 0315 log67 showed 0x39 long packets never complete in LP (PSEQ
++ * 0/30) but do in HS 106/196, and the only recipe that ever produced
++ * DMA_DONE was the ladder 0x008=FFFFFFFF -> soft_reset -> ctrl_init ->
++ * send_mode (fifo_kick re-arms ctrl_init again). Repeat that ladder per
++ * packet until DMA_DONE or tries run out. Returns the number of failed
++ * attempts before success, or -1 if every try failed.
++ */
++static int
++sweet_dsi_send_hs_retry(uint8_t dtype, const uint8_t *d, int n, int tries)
++{
++	int a;
++
++	for (a = 0; a < tries; a++) {
++		sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++		sweet_dsi_ctrl_soft_reset();
++		sweet_dsi_ctrl_init();
++		sweet_dsi_hs = 1;
++		sweet_dsi_send_mode(dtype, d, n);
++		sweet_dsi_hs = 0;
++		if (sweet_dsi_last_done) {
++			return a;
++		}
+ 	}
+-	sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
+-	sweet_dsi_ctrl_init();
+-	sweet_dsi_send_mode(dtype, d, n);
+-	return 1;
++	return -1;
+ }
+ 
+ struct sweet_dsi_ent { uint8_t dtype; uint8_t n; uint8_t d[14]; };
+@@ -1054,6 +1169,631 @@ sweet_dsi_probe_long(void)
+     return adopt;
+ }
+ 
++/* 0288: put pixels into the panel's GRAM. Everything sent so far is a DCS
++ * command -- the 21-packet sequence has no 0x2C (write_mem_start) and 0x11
++ * wipes GRAM -- so the panel has never received a pixel. The FIFO path is a
++ * 256-byte window and vendor dsi_ctrl.c rejects DMA commands above SZ_4K, so
++ * bulk pixels have to go through the embedded-mode DMA engine: 0x048 = packet
++ * address, 0x04C = byte count, BIT28 in 0x03C, trigger 0x090. The bytes in
++ * memory are what the FIFO path feeds 0x17C (0287 header wording + DCS cmd).
++ * Staging sits in the fb tail slack [0x9E8000,0xA00000), off-screen, physical
++ * and reachable by the master that already scans that memory.
++ */
++static int sweet_fb_push;	/* sweetfb_push: 1 = pattern push at panel init */
++static int sweet_fb_pushloop;	/* sweetfb_pushloop: 1 = push every present() */
++static int sweet_fb_pfifoloop;	/* sweetfb_pfifoloop: 1 = FIFO-push real UI frames */
++static int sweet_fb_pfifon;	/* sweetfb_pfifon: presents between FIFO pushes */
++static uint64_t sweet_push_fbphys;
++static IOMemoryDescriptor *sweet_push_md;
++static void *sweet_push_va;
++static uint32_t sweet_push_pa;
++static int sweet_push_nopoll;	/* set when BIT28 turns out not to self-clear */
++
++#define SWEET_PUSH_SLACK	0x9E8000ULL	/* past even a 2400-row paint (0x9E4000) */
++#define SWEET_PUSH_CHUNK4K	4083u	/* payload bytes: +5 => 4088, 4-byte aligned */
++#define SWEET_PUSH_CHUNK64K	65523u	/* payload bytes: +5 => 65528, 4-byte aligned */
++#define SWEET_PUSH_W		1080u
++
++static void
++sweet_push_flush(void *addr, uint32_t len)
++{
++	uintptr_t b = (uintptr_t)addr & ~(uintptr_t)63;
++	uintptr_t e = ((uintptr_t)addr + len + 63u) & ~(uintptr_t)63;
++
++	for (; b < e; b += 64u) {
++		__asm__ __volatile__("dc civac, %0" : : "r"(b) : "memory");
++	}
++	__asm__ __volatile__("dsb sy" : : : "memory");
++}
++
++static bool
++sweet_push_open(void)
++{
++	uint64_t phys = (sweet_push_fbphys != 0) ? sweet_push_fbphys : 0x9C000000ULL;
++	IOMemoryMap *m;
++
++	if (sweet_push_va != NULL) {
++		return true;
++	}
++	sweet_push_md = IOMemoryDescriptor::withPhysicalAddress(
++	    (IOPhysicalAddress)(phys + SWEET_PUSH_SLACK), 0x18000, kIODirectionInOut);
++	if (sweet_push_md == NULL) {
++		IOLog("SWEET PUSH: staging md failed\n");
++		return false;
++	}
++	m = sweet_push_md->map();
++	if (m == NULL) {
++		IOLog("SWEET PUSH: staging map failed\n");
++		return false;
++	}
++	sweet_push_va = (void *)m->getVirtualAddress();
++	sweet_push_pa = (uint32_t)(phys + SWEET_PUSH_SLACK);
++	IOLog("SWEET PUSH: staging pa=%x va=%p\n", sweet_push_pa, sweet_push_va);
++	return sweet_push_va != NULL;
++}
++
++/* 0 = clean, 1 = sticky error re-asserted, 2 = BIT28 never dropped. */
++static uint32_t
++sweet_push_fire(uint32_t bytes)
++{
++	uint32_t dmactl;
++
++	sweet_dsi_mw(SWEET_DSI0, 0x050, sweet_dsi_mr(SWEET_DSI0, 0x050) | (1u << 20) | (1u << 16));
++	sweet_dsi_mw(SWEET_DSI0, 0x15C, 0);	/* TPG off: data comes from memory */
++	sweet_dsi_mw(SWEET_DSI0, 0x084, 0x00000044);
++	sweet_dsi_mw(SWEET_DSI0, 0x048, sweet_push_pa);
++	sweet_dsi_mw(SWEET_DSI0, 0x04C, bytes);
++	dmactl = sweet_dsi_mr(SWEET_DSI0, 0x03C);
++	dmactl &= ~((1u << 24) | (1u << 29) | (1u << 26) | (0x3Fu << 16));
++	dmactl |= (1u << 28);
++	sweet_dsi_mw(SWEET_DSI0, 0x03C, dmactl);
++	sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++	sweet_dsi_mw(SWEET_DSI0, 0x00C, 0xFFFFFFFFu);
++	sweet_dsi_mw(SWEET_DSI0, 0x0C0, 0xFFFFFFFFu);
++	sweet_dsi_mw(SWEET_DSI0, 0x090, 1);
++	if (sweet_push_nopoll) {
++		sweet_dsi_delay(90);	/* 65 KB at 1.1 GB/s, with margin */
++	} else {
++		for (uint32_t w = 0; w < 400u; w++) {
++			if ((sweet_dsi_mr(SWEET_DSI0, 0x03C) & (1u << 28)) == 0) {
++				break;
++			}
++			if (w == 399u) {
++				/* BIT28 is not a completion bit on this part;
++				 * stop paying 400 us per packet for it. */
++				sweet_push_nopoll = 1;
++				return 2;
++			}
++			sweet_dsi_delay(1);
++		}
++	}
++	if (sweet_dsi_mr(SWEET_DSI0, 0x008) & 0x7u) {
++		return 1;
++	}
++	return 0;
++}
++
++/* src == NULL paints red/green/blue bands; otherwise BGRA -> RGB888. */
++static void
++sweet_push_frame(uint32_t chunkpx, const uint32_t *src, uint32_t src_stride, uint32_t rows)
++{
++	uint8_t *st = (uint8_t *)sweet_push_va;
++	uint32_t row = 0, col = 0, pkts = 0, errs = 0, hung = 0;
++
++	if (!sweet_push_open()) {
++		return;
++	}
++	while (row < rows) {
++		uint32_t left = (rows - row) * SWEET_PUSH_W - col;
++		uint32_t npx = chunkpx;
++		uint32_t n;
++		uint8_t *d;
++		uint32_t rem;
++		uint32_t r;
++
++		if (npx > left) {
++			npx = left;
++		}
++		n = npx * 3u;
++		while (((n + 5u) & 3u) != 0u) {	/* WC/len must end 4-byte aligned */
++			n++;
++		}
++		st[0] = (uint8_t)((n + 1u) & 0xFF);	/* WC = payload + command byte */
++		st[1] = (uint8_t)(((n + 1u) >> 8) & 0xFF);
++		st[2] = 0x39;				/* DCS long write */
++		st[3] = 0xC0;				/* payload present | last */
++		st[4] = pkts ? 0x3C : 0x2C;		/* write_mem_continue / start */
++		d = st + 5;
++		rem = npx;
++		while (rem > 0) {
++			uint32_t take = SWEET_PUSH_W - col;
++
++			if (take > rem) {
++				take = rem;
++			}
++			if (src != NULL) {
++				const uint32_t *sp = src + (uint64_t)row * src_stride + col;
++				for (uint32_t i = 0; i < take; i++) {
++					uint32_t v = sp[i];
++					d[0] = (uint8_t)(v >> 16);
++					d[1] = (uint8_t)(v >> 8);
++					d[2] = (uint8_t)v;
++					d += 3;
++				}
++			} else {
++				uint8_t cr = 0, cg = 0, cb = 0;
++
++				if (row < rows / 3u) {
++					cr = 0xFF;
++				} else if (row < (rows * 2u) / 3u) {
++					cg = 0xFF;
++				} else {
++					cb = 0xFF;
++				}
++				for (uint32_t i = 0; i < take; i++) {
++					d[0] = cr;
++					d[1] = cg;
++					d[2] = cb;
++					d += 3;
++				}
++			}
++			col += take;
++			rem -= take;
++			if (col >= SWEET_PUSH_W) {
++				col = 0;
++				row++;
++			}
++		}
++		bzero(d, n - (uint32_t)(d - (st + 5)));
++		sweet_push_flush(st, n + 5u);
++		r = sweet_push_fire(n + 5u);
++		if (r == 1) {
++			errs++;
++		} else if (r == 2) {
++			hung++;
++		}
++		pkts++;
++	}
++	IOLog("SWEET PUSH: chunk=%u rows=%u pkts=%u err=%u hung=%u st=%x fifo=%x c3c=%x\n",
++	    chunkpx, rows, pkts, errs, hung, sweet_dsi_mr(SWEET_DSI0, 0x008),
++	    sweet_dsi_mr(SWEET_DSI0, 0x00C), sweet_dsi_mr(SWEET_DSI0, 0x03C));
++}
++
++/* 0290: 0x048 != 0 (memory-backed embedded DMA) hard-locks this SoC, so the
++ * pixels ride the command FIFO that already carries the 22 panel-init packets.
++ * One DCS long write per chunk: 0x2C opens the GRAM write, 0x3C continues it,
++ * the panel wraps on its own 1080-wide window (0x2A/0x2B already programmed).
++ *
++ * 0291: 0290 died on the FIRST pixel packet (d0=3c len=1544 st=3, fifo
++ * 11111010 -> 11111000) and never recovered. 1544 B is far past the 256 B
++ * FIFO command limit vendor dsi_ctrl.c enforces before it programs a packet,
++ * while all 22 init packets are <= 18 B and pass. 82 px = 1 (0x2C/0x3C) +
++ * 246 B payload = 247 B, +4 B header = 251, padded to 252 -- under the
++ * 256 B gate with margin. Smaller steps only multiply packets, so 82 is the
++ * ceiling; the rest of the ladder is there in case the real gate is lower.
++ */
++static uint32_t sweet_pf_chunk = 82u;
++/* 0293: the frame push is resumable. 0292 proved a full frame reaches GRAM
++ * (2527200 px, ok=30820 bad=0) but took 46 s, and doing that inside
++ * panel_init starves the boot thread until wdt_test=no_user_checkin reboots
++ * the box. The packet loop is now exposed as begin/batch/finish so the vsync
++ * thread can push a slice per tick while boot carries on normally.
++ */
++static uint32_t sweet_pf_done;
++static uint32_t sweet_pf_total;
++static uint32_t sweet_pf_ok;
++static uint32_t sweet_pf_bad;
++static uint32_t sweet_pf_consec;
++static uint32_t sweet_pf_att;	/* 0316: fallback ladder attempts */
++static uint32_t sweet_pf_fast;	/* 0316: packets done by fast path */
++#define SWEET_PF_TRIES	8
++static uint32_t sweet_pf_mark;
++static int sweet_pf_running;
++static const uint32_t *sweet_pf_src;
++static uint32_t sweet_pf_stride;
++static uint32_t sweet_pf_rows;
++static uint32_t sweet_pfbg;	/* sweetfb_pfifobg: packets per vsync tick */
++static uint64_t sweet_pf_t_fill;
++static uint64_t sweet_pf_t_send;
++static uint32_t sweet_pf_t_n;
++static uint64_t sweet_pf_t_begin;
++
++static uint8_t sweet_pfbuf[1 + 82u * 3];
++
++/* 0292: 0291 put the whole frame into the panel (30820/30820, st=0) but took
++ * 68 s -- 2.2 ms per packet -- and the boot watchdog (wdt_test=
++ * no_user_checkin) expired while panel_init was stalled: one second after the
++ * push finished the kernel unmounted iOSRoot, printed done and did a clean
++ * MACH Reboot, so the image never stayed on screen. Nearly all of that cost
++ * is per-packet arm work only the FIRST packet needs (FIFO reset pulse, TPG
++ * rewrite, watermark read-modify-writes, three sticky clears, 5 us settle).
++ * Fast path: arm once, then per packet only
++ *   0x17C writes -> 0x04C length -> 0x03C | BIT28 -> clear STATUS -> 0x090.
++ */
++#define SWEET_DSI_PIX_DELAY_US	40
++
++static void
++sweet_dsi_pixel_arm(void)
++{
++	sweet_dsi_mw(SWEET_DSI0, 0x050,
++	    sweet_dsi_mr(SWEET_DSI0, 0x050) | (1u << 20) | (1u << 16));
++	sweet_dsi_mw(SWEET_DSI0, 0x15C, 0);
++	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 1);
++	sweet_dsi_delay(2);
++	sweet_dsi_mw(SWEET_DSI0, 0x1EC, 0);
++	sweet_dsi_mw(SWEET_DSI0, 0x15C, (1u << 1) | (1u << 2) | (3u << 16));
++	sweet_dsi_mw(SWEET_DSI0, 0x084, 0x80000004u);
++	sweet_dsi_mw(SWEET_DSI0, 0x048, 0);
++}
++
++static uint32_t
++sweet_dsi_pixel_send(const uint8_t *d, int n)
++{
++	/* 252 B on the wire: 4 B header + 246 payload + 2 pad */
++	static uint8_t pkt[260];
++	uint32_t dmactl;
++	int len, i;
++
++	if (sweet_dsi_rearm) {
++		sweet_dsi_ctrl_init();
++		sweet_dsi_pixel_arm();
++	}
++
++	/* 0311c: MSM controller wire order [WChi, DI, WClo, flags], same as
++	 * sweet_dsi_build_pkt(); 0311b left pixel packets unswapped. */
++	pkt[0] = (uint8_t)((n >> 8) & 0xFF);
++	pkt[1] = 0x39;
++	pkt[2] = (uint8_t)(n & 0xFF);
++	pkt[3] = 0xC0;
++	for (i = 0; i < n; i++) {
++		pkt[4 + i] = d[i];
++	}
++	len = 4 + n;
++	while (len & 3) {
++		pkt[len++] = 0xFF;
++	}
++	for (i = 0; i < len; i += 4) {
++		uint32_t w = (uint32_t)pkt[i] | ((uint32_t)pkt[i + 1] << 8) |
++		    ((uint32_t)pkt[i + 2] << 16) | ((uint32_t)pkt[i + 3] << 24);
++		sweet_dsi_mw(SWEET_DSI0, 0x17C, w);
++	}
++	if ((len / 4) & 1) {
++		sweet_dsi_mw(SWEET_DSI0, 0x17C, 0);
++	}
++	/* 0316: same register order as sweet_dsi_fifo_kick()/vendor
++	 * kickoff_fifo_command: 0x03C first (clear BROADCAST/MASTER, set
++	 * DMA_SW_TRIG, HS), then 0x04C. 0315 log67: this fast path was 0/196
++	 * while the fifo_kick ladder succeeded 106/196.
++	 */
++	dmactl = sweet_dsi_mr(SWEET_DSI0, 0x03C);
++	dmactl &= ~((1u << 31) | (1u << 30) | (1u << 24) | (1u << 29) | (1u << 26));
++	dmactl |= (1u << 28);
++	sweet_dsi_mw(SWEET_DSI0, 0x03C, dmactl);
++	sweet_dsi_mw(SWEET_DSI0, 0x04C, (uint32_t)len);
++	/* 0312a: never bulk-write STATUS with 0xFFFFFFFF (vendor only RW1C
++	 * clears specific error bits). Wait for INT_CTRL bit0 DMA_DONE instead. */
++	sweet_dsi_mw(SWEET_DSI0, 0x110, 0x02200003u);
++	__asm__ volatile("dsb sy" ::: "memory");
++	sweet_dsi_mw(SWEET_DSI0, 0x090, 1);
++	__asm__ volatile("dsb sy" ::: "memory");
++	uint32_t got = 0;
++	sweet_dsi_delay(SWEET_DSI_PIX_DELAY_US);
++	for (int k = 0; k < 80; k++) {
++		if (sweet_dsi_mr(SWEET_DSI0, 0x110) & 1u) {
++			got = 1;
++			break;
++		}
++		sweet_dsi_delay(2);
++	}
++	sweet_dsi_last_done = (int)got;
++	if (got) {
++		return 0;
++	}
++	return sweet_dsi_mr(SWEET_DSI0, 0x008) | 0x100u;
++}
++
++/* 0291: one boot, four widths. A failed probe wedges the FIFO (0290 showed
++ * every later packet failing too), so the failure path runs the same
++ * soft-reset + ctrl_init pair that tx_retry proved out.
++ */
++static uint32_t
++sweet_pf_probe_chunk(void)
++{
++	static const uint32_t ladder[4] = { 82u, 64u, 32u, 16u };
++	int k;
++
++	for (k = 0; k < 4; k++) {
++		uint32_t npx = ladder[k], i, st;
++		uint8_t *d = sweet_pfbuf + 1;
++
++		sweet_pfbuf[0] = 0x2C;
++		for (i = 0; i < npx; i++) {
++			d[i * 3] = 0;
++			d[i * 3 + 1] = 0;
++			d[i * 3 + 2] = 0;
++		}
++		sweet_dsi_bulk = 1;
++		sweet_dsi_send_mode(0x39, sweet_pfbuf, 1 + (int)npx * 3);
++		st = sweet_dsi_last_done ? 0u : 1u;
++		IOLog("SWEET PFCAL: chunk=%u bytes=%u st=%x fifo=%x\n",
++		    npx, 1u + npx * 3u + 4u, st, sweet_dsi_mr(SWEET_DSI0, 0x00C));
++		sweet_dsi_bulk = 0;
++		if (st == 0) {
++			return npx;
++		}
++		sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++		sweet_dsi_ctrl_soft_reset();
++		sweet_dsi_ctrl_init();
++	}
++	return 0;
++}
++
++static void
++sweet_pf_begin(const uint32_t *src, uint32_t src_stride, uint32_t rows)
++{
++	uint32_t ck = sweet_pf_chunk;
++
++	if (ck == 0 || ck > 82u) {
++		ck = 82u;
++	}
++	if (src_stride == 0) {
++		src = NULL;
++	}
++	sweet_pf_src = src;
++	sweet_pf_stride = src_stride;
++	sweet_pf_rows = rows;
++	sweet_pf_total = rows * SWEET_PUSH_W;
++	sweet_pf_done = 0;
++	sweet_pf_ok = 0;
++	sweet_pf_bad = 0;
++	sweet_pf_consec = 0;
++	sweet_pf_att = 0;
++	sweet_pf_fast = 0;
++	sweet_pf_mark = 0;
++	sweet_pf_running = 1;
++	sweet_pf_t_begin = mach_absolute_time();
++	/* 0291: ~30 k packets per frame would print 30 k TXCHK lines, so bulk
++	 * mode drops the per-packet probe; the ok/bad counters replace it.
++	 * 0292: arm the command engine once instead of once per packet.
++	 */
++	sweet_dsi_bulk = 1;
++	sweet_dsi_pixel_arm();
++}
++
++/* Push at most npkts packets (npkts == 0 means "to the end"), then return so
++ * the caller can give the CPU back. Returns 1 while work remains.
++ */
++static int
++sweet_pf_batch(uint32_t npkts)
++{
++	uint32_t ck = sweet_pf_chunk;
++	uint32_t sent = 0;
++
++	if (ck == 0 || ck > 82u) {
++		ck = 82u;
++	}
++	while (sweet_pf_running && sweet_pf_done < sweet_pf_total) {
++		uint32_t left = sweet_pf_total - sweet_pf_done;
++		uint32_t npx = (left > ck) ? ck : left;
++		uint8_t *d = sweet_pfbuf + 1;
++		uint32_t i, st;
++		uint64_t t0;
++
++		if (npkts != 0 && sent >= npkts) {
++			break;
++		}
++		t0 = mach_absolute_time();
++		sweet_pfbuf[0] = (sweet_pf_done == 0) ? 0x2C : 0x3C;
++		for (i = 0; i < npx; i++) {
++			uint32_t v, y = (sweet_pf_done + i) / SWEET_PUSH_W;
++
++			if (sweet_pf_src != NULL) {
++				v = sweet_pf_src[(uint64_t)y * sweet_pf_stride +
++				    (sweet_pf_done + i) % SWEET_PUSH_W];
++			} else if (y < sweet_pf_rows / 3u) {
++				v = 0x0000FFu;          /* red band */
++			} else if (y < (sweet_pf_rows * 2u) / 3u) {
++				v = 0x00FF00u;          /* green band */
++			} else {
++				v = 0xFF0000u;          /* blue band */
++			}
++			d[0] = (uint8_t)(v >> 16);
++			d[1] = (uint8_t)(v >> 8);
++			d[2] = (uint8_t)v;
++			d += 3;
++		}
++		if (sweet_pf_t_n < 512u) {
++			/* Raw mach ticks only: the tick rate is platform specific and
++			 * the absolute value is not needed to tell send from fill.
++			 */
++			uint64_t t1;
++			sweet_pf_t_fill += mach_absolute_time() - t0;
++			t1 = mach_absolute_time();
++			st = sweet_dsi_pixel_send(sweet_pfbuf, 1 + (int)npx * 3);
++			sweet_pf_t_send += mach_absolute_time() - t1;
++			sweet_pf_t_n++;
++			if (sweet_pf_t_n == 512u) {
++				uint64_t s_ns = 0, f_ns = 0;
++				absolutetime_to_nanoseconds(sweet_pf_t_send, &s_ns);
++				absolutetime_to_nanoseconds(sweet_pf_t_fill, &f_ns);
++				IOLog("SWEET PFMEAS: 512 pkts send=%llu ns fill=%llu ns\n",
++				    s_ns / 1000ull, f_ns / 1000ull);
++			}
++		} else {
++			st = sweet_dsi_pixel_send(sweet_pfbuf, 1 + (int)npx * 3);
++		}
++		if (st == 0) {
++			sweet_pf_fast++;
++		} else {
++			/* 0291 proved the fully armed path works for every packet;
++			 * when the fast path is refused, fall back to it and re-arm.
++			 * 0316: log67 (0315) showed this ladder is the only path
++			 * that ever delivers (106/196 = 54%), so retry it per
++			 * packet instead of giving up on one refusal.
++			 */
++			for (int a = 0; a < SWEET_PF_TRIES; a++) {
++				sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++				sweet_dsi_ctrl_soft_reset();
++				sweet_dsi_ctrl_init();
++				sweet_dsi_send_mode(0x39, sweet_pfbuf, 1 + (int)npx * 3);
++				sweet_pf_att++;
++				st = sweet_dsi_last_done ? 0u : 1u;
++				if (st == 0) {
++					break;
++				}
++			}
++			if (st == 0) {
++				sweet_dsi_pixel_arm();
++			}
++		}
++		if (st == 0) {
++			sweet_pf_ok++;
++			sweet_pf_consec = 0;
++		} else {
++			sweet_pf_bad++;
++			sweet_pf_consec++;
++			sweet_dsi_mw(SWEET_DSI0, 0x008, 0xFFFFFFFFu);
++			if (sweet_pf_consec >= 16) {
++				IOLog("SWEET PFIFO: 16 consecutive errors, abort at %u/%u\n",
++				    sweet_pf_done, sweet_pf_total);
++				sweet_pf_running = 0;
++				break;
++			}
++		}
++		sweet_pf_done += npx;
++		sent++;
++		/* 0294: one IOLog per 512 packets made a whole frame cost 46 s
++		 * (0292/0293 measured: those 60 lines were the entire wall time,
++		 * while the DSI work itself was 788 us per 512 packets).
++		 */
++		if (sweet_pf_done - sweet_pf_mark >= ck * 8192u) {
++			sweet_pf_mark = sweet_pf_done;
++			IOLog("SWEET PFIFO: %u/%u ok=%u bad=%u st=%x fifo=%x\n",
++			    sweet_pf_done, sweet_pf_total, sweet_pf_ok, sweet_pf_bad,
++			    sweet_dsi_mr(SWEET_DSI0, 0x008),
++			    sweet_dsi_mr(SWEET_DSI0, 0x00C));
++		}
++	}
++	return sweet_pf_running && sweet_pf_done < sweet_pf_total;
++}
++
++static void sweet_wake_log(const char *tag);
++extern "C" int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++extern "C" bool sweet_rpmh_ready(void);
++extern "C" void sweet_rpmh_dump_names(void);
++extern "C" int sweet_rpmh_arc_vote(const char *res, unsigned vlvl);
++extern "C" int sweet_spmi_init(void);
++extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, unsigned char *out);
++extern "C" int sweet_spmi_write(unsigned sid, unsigned addr, const unsigned char *buf, unsigned len);
++extern "C" unsigned sweet_spmi_diag(unsigned sid, unsigned periph);
++extern "C" uint32_t sweet_spmi_dbg_pre, sweet_spmi_dbg_first, sweet_spmi_dbg_last;
++extern "C" uint32_t sweet_spmi_dbg_polls, sweet_spmi_dbg_apid, sweet_spmi_dbg_rdata;
++extern "C" int sweet_spmi_read_op(unsigned sid, unsigned addr, unsigned opc, unsigned char *out, uint32_t *st);
++extern "C" int sweet_spmi_write_op(unsigned sid, unsigned addr, const unsigned char *buf, unsigned len, unsigned opc, uint32_t *st);
++
++/* 0301: synchronous per-step marker. sweet_fb_dump_write is a blocking UFS
++ * write once UFS is ready, so the step survives even if the next step wedges
++ * the whole SoC (the background console flusher lags ~1 s and lost the tail
++ * in 43a/b/f). */
++static void
++sweet_pwr_mark(const char *tag)
++{
++	/* 0302: append mach_absolute_time() ticks so the dump carries the gap
++	 * between consecutive steps (watchdog-wall vs stuck-instruction). */
++	char b[96];
++	uint64_t now = mach_absolute_time();
++	int n = snprintf(b, sizeof(b), "SWEET PWRSTEP: %s @%llu\n", tag,
++	    (unsigned long long)now);
++	if (n > 0) {
++		sweet_fb_dump_write(0, b, (uint32_t)n);
++	}
++	IOLog("SWEET PWRSTEP: %s @%llu\n", tag, (unsigned long long)now);
++}
++
++static void
++sweet_pf_finish(void)
++{
++	static const uint8_t on = 0x29;
++
++	uint64_t tot = 0;
++	uint64_t ticks = mach_absolute_time() - sweet_pf_t_begin;
++
++	sweet_pf_running = 0;
++	sweet_dsi_bulk = 0;
++	absolutetime_to_nanoseconds(ticks, &tot);
++	IOLog("SWEET PFIFO: 0294 loop %llu ticks = %llu ns for %u pkts\n",
++	    ticks, tot, sweet_pf_ok + sweet_pf_bad);
++	IOLog("SWEET PFIFO: done %u/%u ok=%u bad=%u fast=%u att=%u st=%x\n",
++	    sweet_pf_done, sweet_pf_total, sweet_pf_ok, sweet_pf_bad,
++	    sweet_pf_fast, sweet_pf_att, sweet_dsi_mr(SWEET_DSI0, 0x008));
++	/* seq[21] sent 0x29 before a single pixel existed; repeat it now that
++	 * GRAM holds the frame so the panel latches and scans our content.
++	 */
++	sweet_dsi_send_mode(0x05, &on, 1);
++	sweet_dsi_delay(20000);
++	IOLog("SWEET PUSH: 0294 display on resent st=%x\n",
++	    sweet_dsi_mr(SWEET_DSI0, 0x008));
++	sweet_wake_log("after full frame");
++}
++
++static void
++sweet_push_fifo_frame(const uint32_t *src, uint32_t src_stride, uint32_t rows)
++{
++	sweet_pf_begin(src, src_stride, rows);
++	(void)sweet_pf_batch(0);
++	sweet_pf_finish();
++}
++
++/* Both chunk sizes in one boot: 4K is what vendor code validates, 64K is
++ * what 60 fps needs; the screen keeps whatever landed last.
++ */
++static void
++sweet_push_boot(void)
++{
++	static int done;
++	int v = 0;
++
++	if (sweet_fb_push == 0 && PE_parse_boot_argn("sweetfb_push", &v, sizeof(v))) {
++		sweet_fb_push = v;
++	}
++	if (sweet_fb_push == 0 || done) {
++		return;
++	}
++	done = 1;
++	IOLog("SWEET PUSH: 0294 fifo push begin c3c=%x fifo=%x st=%x\n",
++	    sweet_dsi_mr(SWEET_DSI0, 0x03C), sweet_dsi_mr(SWEET_DSI0, 0x00C),
++	    sweet_dsi_mr(SWEET_DSI0, 0x008));
++	sweet_pf_chunk = sweet_pf_probe_chunk();
++	IOLog("SWEET PUSH: 0294 chunk=%u\n", sweet_pf_chunk);
++	if (sweet_pf_chunk != 0) {
++		if (sweet_pfbg != 0) {
++			/* 0293: only arm here; the vsync thread feeds packets so
++			 * the boot thread is never held past its watchdog window. */
++			sweet_pf_begin(NULL, 0, 2340u);
++			IOLog("SWEET PUSH: 0294 armed, %u pkts/tick of %u\n",
++			    sweet_pfbg, sweet_pf_total / sweet_pf_chunk);
++		} else {
++			sweet_push_fifo_frame(NULL, 0, 2340u);
++		}
++	}
++	IOLog("SWEET PUSH: 0294 fifo push begin returned\n");
++}
++
++/* 0298: the only question that matters is whether the panel ever answers.
++ * RDPM (0x0A read over BTA) is the receiver-side proof; TE is the other.
++ */
++static void
++sweet_wake_log(const char *tag)
++{
++	uint32_t rp = sweet_dsi_dcs_read(0x0A);
++
++	IOLog("SWEET WAKE: %s rdpm cnt=%x data=%02x ack=%x intf_ac=%08x st=%x ctrl=%x\n",
++	    tag, (unsigned)(rp >> 16), (unsigned)(rp & 0xFF),
++	    sweet_mmio_rd32(0x0AE94000ULL + 0x1D4),
++	    sweet_mmio_rd32(0x0AE02000ULL + 0x0AC),
++	    sweet_dsi_mr(SWEET_DSI0, 0x008), sweet_dsi_mr(SWEET_DSI0, 0x004));
++}
++
+ static void
+ sweet_dsi_panel_init(void)
+ {
+@@ -1062,36 +1802,397 @@ sweet_dsi_panel_init(void)
+ 	if (!probed) {
+ 		probed = 1;
+ 		sweet_dsi_probe_matrix();
+-        sweet_dsi_probe_long();
++		sweet_dsi_probe_long();
+ 		sweet_dsi_lpd = 0;
+ 	}
+ 
+ 	static const struct sweet_dsi_ent seq[] = {
+-		{ 0x05, 2,  { 0x11, 0x00 } },
++		/* 0299: transcribed verbatim from the vendor DT node
++		 * qcom,mdss_dsi_samsung_fhd_ea8076_cmd/qcom,mdss-dsi-display-timings/timing@0,
++		 * property qcom,mdss-dsi-on-command (315 bytes, 31 packets, 7-byte header).
++		 * Order matters: f0 5a 5a unlocks the vendor command set *before* 0x11.
++		 */
++		{ 0x39, 3,  { 0xF0, 0x5A, 0x5A } },
++		{ 0x39, 3,  { 0xFC, 0x5A, 0x5A } },
++		{ 0x39, 2,  { 0xB0, 0x0C } },
++		{ 0x39, 2,  { 0xFF, 0x10 } },
++		{ 0x39, 2,  { 0xB0, 0x2F } },
++		{ 0x39, 2,  { 0xD1, 0x01 } },
++		{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
++		{ 0x39, 3,  { 0xFC, 0xA5, 0xA5 } },
++		{ 0x05, 1,  { 0x11 } },
+ 		{ 0x39, 3,  { 0xF0, 0x5A, 0x5A } },
+ 		{ 0x39, 2,  { 0x35, 0x00 } },
+ 		{ 0x39, 3,  { 0xB7, 0x01, 0x4B } },
++		{ 0x39, 2,  { 0xB0, 0x07 } },
++		{ 0x39, 3,  { 0xD9, 0x88, 0x2E } },
++		{ 0x39, 2,  { 0xB0, 0x09 } },
++		{ 0x39, 2,  { 0xD8, 0x00 } },
+ 		{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
++		{ 0x39, 5,  { 0x2A, 0x00, 0x00, 0x04, 0x37 } },
+ 		{ 0x39, 5,  { 0x2B, 0x00, 0x00, 0x09, 0x23 } },
+ 		{ 0x39, 3,  { 0xF0, 0x5A, 0x5A } },
+ 		{ 0x39, 3,  { 0xFC, 0x5A, 0x5A } },
+-		{ 0x39, 2,  { 0xB0, 0x23 } },
+-		{ 0x39, 2,  { 0xD1, 0x0F } },
+-		{ 0x39, 12, { 0xE9, 0x11, 0x55, 0xA6, 0x75, 0xA3, 0xB9, 0xA1, 0x4A, 0x00, 0x1A, 0xB8 } },
+ 		{ 0x39, 7,  { 0xE1, 0x00, 0x00, 0x02, 0x02, 0x42, 0x02 } },
+ 		{ 0x39, 7,  { 0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
+ 		{ 0x39, 2,  { 0xB0, 0x0C } },
+ 		{ 0x39, 2,  { 0xE1, 0x19 } },
++		{ 0x39, 12, { 0xE9, 0x11, 0x55, 0xA6, 0x75, 0xA3, 0xB8, 0xBB, 0x2A, 0x00, 0x1A, 0xB8 } },
+ 		{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
+ 		{ 0x39, 3,  { 0xFC, 0xA5, 0xA5 } },
+ 		{ 0x39, 2,  { 0x53, 0x20 } },
+-		{ 0x39, 3,  { 0x51, 0x00, 0x00 } },
++		/* vendor sends 0x51 00 00 (brightness 0); we want light. */
++		{ 0x39, 3,  { 0x51, 0x0F, 0xFF } },
+ 		{ 0x39, 2,  { 0x55, 0x00 } },
+-		{ 0x05, 2,  { 0x29, 0x00 } },
++		{ 0x05, 1,  { 0x29 } },
+ 	};
+ 
++	int pwr_on = 0;
++	{
++		int pwr = 0;
++		if (PE_parse_boot_argn("sweetfb_pwr", &pwr, sizeof(pwr)) && pwr) {
++			pwr_on = 1;
++			/* 0299: panel rails, from the vendor DT (dsi-display-primary):
++			 *   vddio = pm8150_l14  (1.80-1.88 V)
++			 *   vci   = pm8150_l13  (3.00 V)
++			 *   vcie  = disp_vci_vreg, regulator-fixed on TLMM gpio 99, active high
++			 *   lab/ibb = PM8150L lcdb ldo/ncp (left alone: the bootloader leaves
++			 *   ELVDD/ELVSS up; probe will tell us if that is wrong)
++			 *   reset = TLMM gpio 6, low 1 ms -> high 10 ms (reset-sequence
++			 *   <0 1 1 10> in the panel node)
++			 */
++			sweet_pwr_mark("enter");
++			sweet_wake_log("before power");
++			/* 0301: the GPU thread does the first rh_map() during its
++			 * BCM vote; wait for it so we never race the mapper. */
++			for (int i = 0; i < 150 && !sweet_rpmh_ready(); i++) {
++				sweet_dsi_delay(20000);
++			}
++			sweet_pwr_mark("rpmh-ready");
++			sweet_rpmh_dump_names();
++			int e14 = -1;
++			for (int i = 0; i < 50; i++) {
++				e14 = sweet_rpmh_vreg_enable("ldoa14", 1800);
++				if (e14 != 16) { /* 16 = EBUSY: retry while a vote is in flight */
++					break;
++				}
++				sweet_dsi_delay(20000);
++			}
++			sweet_dsi_delay(2000);
++			{
++				char b[48];
++				snprintf(b, sizeof(b), "l14 e=%d", e14);
++				sweet_pwr_mark(b);
++			}
++			int e13 = -1;
++			for (int i = 0; i < 50; i++) {
++				e13 = sweet_rpmh_vreg_enable("ldoa13", 3000);
++				if (e13 != 16) {
++					break;
++				}
++				sweet_dsi_delay(20000);
++			}
++			sweet_dsi_delay(2000);
++			{
++				char b[48];
++				snprintf(b, sizeof(b), "l13 e=%d", e13);
++				sweet_pwr_mark(b);
++			}
++			/* 0306: the two DSI rails the FDT names but XNU never voted:
++			 *   mdss_dsi_ctrl0 vdda-1p2-supply -> pm8150l-l3 (ldoc3, 1.2 V)
++			 *   mdss_dsi_phy0  vdda-0p9-supply -> pm8150-l5  (ldoa5, 0.9 V)
++			 * Linux sets both at dsi_ctrl/dsi_phy enable. */
++			int ec3 = -1;
++			for (int i = 0; i < 50; i++) {
++				ec3 = sweet_rpmh_vreg_enable("ldoc3", 1200);
++				if (ec3 != 16) {
++					break;
++				}
++				sweet_dsi_delay(20000);
++			}
++			sweet_dsi_delay(2000);
++			{
++				char b[48];
++				snprintf(b, sizeof(b), "c3 e=%d", ec3);
++				sweet_pwr_mark(b);
++			}
++			/* 0307: mdss_mdp mmcx -> pm8150l-s5-level, ARC rail "mmcx.lvl"
++			 * (DT qcom,init-voltage-level = 65).  Vote BEFORE ldoa5: an LDO
++			 * timeout quarantines the TCS and would block this vote.
++			 * 0306's ldoa5 at 900 mV timed out: the DT fixes 880000 uV. */
++			int emc = -1;
++			for (int i = 0; i < 50; i++) {
++				emc = sweet_rpmh_arc_vote("mmcx.lvl", 65);
++				if (emc != 16) {
++					break;
++				}
++				sweet_dsi_delay(20000);
++			}
++			sweet_dsi_delay(2000);
++			{
++				char b[48];
++				snprintf(b, sizeof(b), "mc e=%d", emc);
++				sweet_pwr_mark(b);
++			}
++			int ea5 = -1;
++			for (int i = 0; i < 50; i++) {
++				ea5 = sweet_rpmh_vreg_enable("ldoa5", 880);
++				if (ea5 != 16) {
++					break;
++				}
++				sweet_dsi_delay(20000);
++			}
++			sweet_dsi_delay(2000);
++			{
++				char b[48];
++				snprintf(b, sizeof(b), "a5 e=%d", ea5);
++				sweet_pwr_mark(b);
++			}
++			/* 0300: ELVDD/ELVSS = PM8150L LCDB (sid 5, periph 0xec), an SPMI
++			 * regulator, not an RPMh rail.  Enable bit: reg 0x46 bit7
++			 * (LCDB_ENABLE_CTL1_REG MODULE_EN_BIT); status: 0x10 bit0
++			 * VREG_OK_RT_STS, 0x0a bit7 LDO_VREG_OK, 0x0b bit7 NCP_VREG_OK,
++			 * 0x45 bit7 MODULE_RDY.
++			 */
++			sweet_pwr_mark("lcdb-pre");
++			{
++				/* 0305: 0304 showed the LCDB SPMI writes (0x45=0x80,
++				 * then 0x46=0x80) returning DONE with no error bits
++				 * in STATUS, yet the registers still read 0x00.
++				 * Dump the raw evidence this round:
++				 *   - every APID map entry for PPID 0x5ec (sid 5,
++				 *     periph 0xec): map word + owner nibble
++				 *   - the chosen APID and the RW-channel STATUS
++				 *     before the CMD, the first STATUS read after
++				 *     it, final STATUS and poll count
++				 *   - raw 32-bit observer RDATA for the LCDB reads
++				 *   - the same channel page re-read through
++				 *     sweet_mmio_rd32 (IOMemoryDescriptor mapping,
++				 *     the helper the DSI/TLMM code uses), then one
++				 *     write issued through that mapping and read
++				 *     back via the observer after 2 ms and 50 ms.
++				 * The PM8150 RTC read (sid 0: 0x6046 = 0x80 in
++				 * every log) proves the observer read path works. */
++				unsigned char en0 = 0, en1 = 0, rt = 0, rdy0 = 0, rdy1 = 0, rdy2 = 0;
++				unsigned char st3 = 0, st4 = 0;
++				int si = sweet_spmi_init();
++				unsigned chosen = sweet_spmi_diag(5, 0xec);
++				int rr = sweet_spmi_read(5, 0xec46, &en0);
++				uint32_t rs0 = sweet_spmi_dbg_rdata;
++				int r4 = sweet_spmi_read(5, 0xec45, &rdy0);
++				uint32_t rs1 = sweet_spmi_dbg_rdata;
++				unsigned char v80 = 0x80;
++				int wr0 = sweet_spmi_write(5, 0xec45, &v80, 1);
++				uint32_t p0 = sweet_spmi_dbg_pre, f0 = sweet_spmi_dbg_first;
++				uint32_t l0 = sweet_spmi_dbg_last, n0 = sweet_spmi_dbg_polls;
++				unsigned a0 = sweet_spmi_dbg_apid;
++				sweet_dsi_delay(2000);
++				int r7 = sweet_spmi_read(5, 0xec45, &rdy1);
++				int wr = sweet_spmi_write(5, 0xec46, &v80, 1);
++				uint32_t p1 = sweet_spmi_dbg_pre, f1 = sweet_spmi_dbg_first;
++				uint32_t l1 = sweet_spmi_dbg_last, n1 = sweet_spmi_dbg_polls;
++				unsigned a1 = sweet_spmi_dbg_apid;
++				sweet_dsi_delay(20000);
++				int rr2 = sweet_spmi_read(5, 0xec46, &en1);
++				int r3 = sweet_spmi_read(5, 0xec10, &rt);
++				int r8 = sweet_spmi_read(5, 0xec45, &rdy2);
++				int r5 = sweet_spmi_read(5, 0xec0a, &st3);
++				int r6 = sweet_spmi_read(5, 0xec0b, &st4);
++				IOLog("SWEET PWR: 0305 lcdb init=%d chosen=%u rd=%d rdat=%x/%x rdy %02x->%02x(wr0=%d apid=%u st %x/%x/%x/%u) rdy2=%02x en %02x->%02x(wr=%d apid=%u st %x/%x/%x/%u) rt=%02x ldo=%02x ncp=%02x\n",
++				    si, chosen, rr, rs0, rs1, rdy0, rdy1, wr0, a0, p0, f0, l0, n0,
++				    rdy2, en0, en1, wr, a1, p1, f1, l1, n1, rt, st3, st4);
++				IOLog("SWEET PWR: 0305 lcdb rc rr=%d r4=%d r7=%d rr2=%d r3=%d r8=%d r5=%d r6=%d\n",
++				    rr, r4, r7, rr2, r3, r8, r5, r6);
++				/* 0312a: opcode probe + real LCDB startup ramp. */
++				{
++					static const unsigned rops[3] = { 1u, 13u, 15u };
++					for (unsigned oi = 0; oi < 3; ++oi) {
++						unsigned char pv = 0;
++						uint32_t pst = 0;
++						int pr = sweet_spmi_read_op(5, 0xec46, rops[oi], &pv, &pst);
++						IOLog("SWEET SPMI PROBE rd op=%u rc=%d st=%x v=%02x\n",
++						    rops[oi], pr, pst, pv);
++					}
++					unsigned char rtcv = 0;
++					int rtcr = sweet_spmi_read(0, 0x6046, &rtcv);
++					IOLog("SWEET SPMI PROBE rtc rc=%d v=%02x\n", rtcr, rtcv);
++					static const unsigned wops[3] = { 0u, 2u, 14u };
++					for (unsigned oi = 0; oi < 3; ++oi) {
++						unsigned char wv = 0x80, rv = 0;
++						uint32_t wst = 0, rst = 0;
++						int wrr = sweet_spmi_write_op(5, 0xec45, &wv, 1, wops[oi], &wst);
++						sweet_dsi_delay(2000);
++						int rrr = sweet_spmi_read(5, 0xec45, &rv);
++						IOLog("SWEET SPMI PROBE wr op=%u rc=%d st=%x rd=%d v=%02x\n",
++						    wops[oi], wrr, wst, rrr, rv);
++					}
++					unsigned char dis = 0, v4500 = 0x05, v5000 = 0x0B;
++					unsigned char bst0 = 0x00, bst5000 = 0x12, en = 0x80;
++					unsigned char rt1 = 0, enr1 = 0, ld1 = 0, nc1 = 0, rdy5 = 0;
++					sweet_spmi_write(5, 0xec46, &dis, 1);
++					sweet_dsi_delay(2000);
++					sweet_spmi_write(5, 0xec71, &v4500, 1);
++					sweet_spmi_write(5, 0xec81, &v4500, 1);
++					sweet_spmi_write(5, 0xec41, &bst0, 1);
++					sweet_spmi_write(5, 0xec45, &en, 1);
++					sweet_dsi_delay(2000);
++					sweet_spmi_write(5, 0xec46, &en, 1);
++					for (int pi = 0; pi < 20; ++pi) {
++						sweet_spmi_read(5, 0xec10, &rt1);
++						if (rt1 & 1u) break;
++						sweet_dsi_delay(1000);
++					}
++					sweet_spmi_write(5, 0xec71, &v5000, 1);
++					sweet_spmi_write(5, 0xec81, &v5000, 1);
++					sweet_spmi_write(5, 0xec41, &bst5000, 1);
++					sweet_dsi_delay(10000);
++					sweet_spmi_read(5, 0xec46, &enr1);
++					sweet_spmi_read(5, 0xec0a, &ld1);
++					sweet_spmi_read(5, 0xec0b, &nc1);
++					sweet_spmi_read(5, 0xec45, &rdy5);
++					IOLog("SWEET LCDB EN: rt=%02x en=%02x ldo=%02x ncp=%02x rdy=%02x\n",
++					    rt1, enr1, ld1, nc1, rdy5);
++				}
++				if (chosen != 0xffffu) {
++					uint64_t cpa = 0x0C600000ULL + 0x10000ULL * chosen;
++					uint32_t xs = sweet_mmio_rd32(cpa + 0x08u);
++					IOLog("SWEET PWR: 0305 chnl pa=%llx stat=%x cmd=%x cfg=%x wd0=%x rd0=%x\n",
++					    (unsigned long long)cpa, xs,
++					    sweet_mmio_rd32(cpa + 0x00u), sweet_mmio_rd32(cpa + 0x04u),
++					    sweet_mmio_rd32(cpa + 0x10u), sweet_mmio_rd32(cpa + 0x18u));
++					sweet_mmio_wr32(cpa + 0x10u, 0x80u);
++					sweet_mmio_wr32(cpa + 0x00u, 0x450u);	/* addr 0x45, bc 0 */
++					uint32_t ys = 0; unsigned k = 0;
++					for (k = 0; k < 2000; ++k) {
++						ys = sweet_mmio_rd32(cpa + 0x08u);
++						if (ys & 1u) {
++							break;
++						}
++						sweet_dsi_delay(5);
++					}
++					unsigned char rdy3 = 0;
++					int r9 = sweet_spmi_read(5, 0xec45, &rdy3);
++					sweet_dsi_delay(50000);
++					unsigned char rdy4 = 0;
++					int r10 = sweet_spmi_read(5, 0xec45, &rdy4);
++					IOLog("SWEET PWR: 0305 mmio write st=%x k=%u read=%02x(%d) delayed=%02x(%d)\n",
++					    ys, k, rdy3, r9, rdy4, r10);
++				}
++			}
++			sweet_pwr_mark("lcdb-post");
++			/* 0301: TLMM base is 0x03000000 (DT pinctrl@03000000, reg
++			 * 0x3000000 size 0xdc2000), NOT 0x03100000 - the old base
++			 * hit gpio 262/355 instead of 99/6. */
++			sweet_pwr_mark("g99-pre");
++			{
++				/* 0303: TLMM is tiled.  Vendor pinctrl-sm8150.c
++				 * (raphael-p-oss) defines, relative to the DT base
++				 * 0x03000000:
++				 *   WEST 0x100000 EAST 0x500000 NORTH 0x900000 SOUTH 0xD00000
++				 *   ctl_reg = tile + 0x1000 * id  (io_reg = ctl + 4)
++				 * gpio99 and gpio6 are both SOUTH pins:
++				 *   gpio99 = 0x03D63000   gpio6 = 0x03D06000
++				 * 0301/0302 used flat 0x03063000 / 0x03006000, which are
++				 * not TLMM registers at all (03006000 is some other block:
++				 * the first write there wedged the SoC, 48a g6-0->g6-1).
++				 * Bit layout: CTL pull 0-1, mux 2-5 (0=gpio), drv 6-8, OE 9;
++				 * IO  bit0 = in level, bit1 = out level -> 0x2 drives high.
++				 */
++				uint64_t g99 = 0x03000000ULL + 0x00D00000ULL + 99ULL * 0x1000ULL;
++				uint32_t c0 = sweet_mmio_rd32(g99);
++				uint32_t i0 = sweet_mmio_rd32(g99 + 4);
++				char b[96];
++				snprintf(b, sizeof(b), "g99-0 ctl=%x io=%x", c0, i0);
++				sweet_pwr_mark(b);
++				/* disp_vci_vreg, active high: out=1 first, then OE=1.
++				 * mux=gpio, keep the pull/drive bits ABL chose. */
++				sweet_mmio_wr32(g99 + 4, i0 | 0x2u);
++				sweet_mmio_wr32(g99, (c0 & ~0x3Cu) | 0x200u);
++				sweet_dsi_delay(1000);
++				snprintf(b, sizeof(b), "g99-1 ctl=%x io=%x",
++				    sweet_mmio_rd32(g99), sweet_mmio_rd32(g99 + 4));
++				sweet_pwr_mark(b);
++			}
++			sweet_pwr_mark("g6-pre");
++			{
++				/* 0303: gpio6 = panel reset, same SOUTH tile.  Boot-arg
++				 * variant switch (no rebuild):
++				 *   sweetfb_g6mode=0  reset pulse low 1 ms -> high 10 ms (default)
++				 *   sweetfb_g6mode=1  leave gpio6 untouched (as 48b)
++				 *   sweetfb_g6mode=2  no pulse, only ensure OE=1,out=1 */
++				uint64_t g6 = 0x03000000ULL + 0x00D00000ULL + 6ULL * 0x1000ULL;
++				int mode = 0;
++				uint32_t c0, i0;
++				char b[96];
++				PE_parse_boot_argn("sweetfb_g6mode", &mode, sizeof(mode));
++				c0 = sweet_mmio_rd32(g6);
++				i0 = sweet_mmio_rd32(g6 + 4);
++				snprintf(b, sizeof(b), "g6-0 ctl=%x io=%x m=%d", c0, i0, mode);
++				sweet_pwr_mark(b);
++				if (mode == 1) {
++					sweet_pwr_mark("g6-skip");
++				} else if (mode == 2) {
++					sweet_mmio_wr32(g6, (c0 & ~0x3Cu) | 0x200u);
++					sweet_mmio_wr32(g6 + 4, i0 | 0x2u);
++					snprintf(b, sizeof(b), "g6-1 ctl=%x io=%x",
++					    sweet_mmio_rd32(g6), sweet_mmio_rd32(g6 + 4));
++					sweet_pwr_mark(b);
++				} else {
++					sweet_mmio_wr32(g6, (c0 & ~0x3Cu) | 0x200u);
++					snprintf(b, sizeof(b), "g6-1 ctl=%x io=%x",
++					    sweet_mmio_rd32(g6), sweet_mmio_rd32(g6 + 4));
++					sweet_pwr_mark(b);
++					sweet_mmio_wr32(g6 + 4, i0 & ~0x2u);
++					snprintf(b, sizeof(b), "g6-2 io=%x",
++					    sweet_mmio_rd32(g6 + 4));
++					sweet_pwr_mark(b);
++					sweet_dsi_delay(1000);
++					sweet_pwr_mark("g6-3 dly1ms");
++					sweet_mmio_wr32(g6 + 4, (i0 & ~0x2u) | 0x2u);
++					snprintf(b, sizeof(b), "g6-4 io=%x",
++					    sweet_mmio_rd32(g6 + 4));
++					sweet_pwr_mark(b);
++					sweet_dsi_delay(10000);
++					sweet_pwr_mark("g6-5 dly10ms");
++				}
++			}
++			sweet_pwr_mark("g6-post");
++			IOLog("SWEET PWR: 0303 l14=%d l13=%d g6=%x/%x g99=%x/%x\n",
++			    e14, e13,
++			    sweet_mmio_rd32(0x03D06000ULL),
++			    sweet_mmio_rd32(0x03D06004ULL),
++			    sweet_mmio_rd32(0x03D63000ULL),
++			    sweet_mmio_rd32(0x03D63004ULL));
++			sweet_wake_log("after power");
++			sweet_pwr_mark("done");
++		}
++	}
++	{
++		int wk = 0;
++		if (PE_parse_boot_argn("sweetfb_wake", &wk, sizeof(wk)) && wk && !pwr_on) {
++			static const uint8_t c28 = 0x28, c10 = 0x10, c11 = 0x11;
++			IOLog("SWEET WAKE: 0298 begin\n");
++			sweet_wake_log("before");
++			sweet_dsi_tx_retry(0x05, &c28, 1);
++			sweet_dsi_delay(120000);
++			sweet_wake_log("after 0x28 display-off");
++			sweet_dsi_tx_retry(0x05, &c10, 1);
++			sweet_dsi_delay(120000);
++			sweet_wake_log("after 0x10 sleep-in");
++			sweet_dsi_tx_retry(0x05, &c11, 1);
++			sweet_dsi_delay(200000);
++			sweet_wake_log("after 0x11 sleep-out");
++		}
++	}
++	sweet_dsi_rearm = 1;	/* 0315: one DMA_DONE per ctrl_init */
+ 	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+-		int lvl = sweet_dsi_tx_retry(seq[i].dtype, seq[i].d, seq[i].n);
++		int lvl;
++		if (seq[i].dtype == 0x05) {
++			lvl = sweet_dsi_tx_retry(seq[i].dtype, seq[i].d, seq[i].n);
++		} else {
++			/* 0316: long DCS writes only complete on the HS ladder */
++			lvl = sweet_dsi_send_hs_retry(seq[i].dtype, seq[i].d, seq[i].n, 8);
++		}
+ 		IOLog("SWEET PSEQ %u d0=%02x lvl=%d st=%x fifo=%x\n", i, seq[i].d[0],
+ 		    lvl, sweet_dsi_mr(SWEET_DSI0, 0x008),
+ 		    sweet_dsi_mr(SWEET_DSI0, 0x00C));
+@@ -1103,9 +2204,21 @@ sweet_dsi_panel_init(void)
+ 		}
+ 	}
+ 	{
+-		uint32_t rp = sweet_dsi_dcs_read(0x0A);
+-		IOLog("SWEET RDPM cnt=%x data=%02x ctl=%08x\n",
+-		    (unsigned)(rp >> 16), (unsigned)(rp & 0xFF), rp);
++		/* 0289: 0288 v3 shipped the push engine but nothing ever called it -
++	 * dead code. Fire it here, while the link is up for panel init.
++	 */
++	sweet_push_boot();
++	uint32_t rp = sweet_dsi_dcs_read(0x0A);
++		IOLog("SWEET RDPM cnt=%x data=%02x ctl=%08x rdbk=%08x/%08x/%08x/%08x\n",
++		    (unsigned)(rp >> 16), (unsigned)(rp & 0xFF), rp,
++		    sweet_dsi_mr(SWEET_DSI0, 0x06C), sweet_dsi_mr(SWEET_DSI0, 0x070),
++		    sweet_dsi_mr(SWEET_DSI0, 0x074), sweet_dsi_mr(SWEET_DSI0, 0x078));
++
++	/* 0310: raw no-retry probes, HS first (vendor B7 read state is dsi_hs_mode). */
++	sweet_dsi_read_probe("RDPMHS", 0x0A, 1);
++	sweet_dsi_read_probe("ELVSSHS", 0xB7, 1);
++	sweet_dsi_read_probe("RDPMLP", 0x0A, 0);
++	sweet_dsi_read_probe("ELVSSLP", 0xB7, 0);
+ 	}
+ }
+ 
+@@ -1399,6 +2512,7 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	PE_current_console(&video);
+ 	fPhys = video.v_baseAddr;
++	sweet_push_fbphys = fPhys;	/* 0288: staging lives in this buffer's tail slack */
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+ 	fRowBytes = (uint32_t)video.v_rowBytes;
+@@ -1406,6 +2520,7 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
++	sweet_gpu_panel_size(fWidth, fHeight);	/* 0326: the GPU presents into this mode's panel */
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+@@ -1468,6 +2583,13 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_ignorepower", &sweet_fb_ignorepower, sizeof(sweet_fb_ignorepower));
+ 	PE_parse_boot_argn("sweetfb_nogpu", &sweet_fb_nogpu, sizeof(sweet_fb_nogpu));
+ 	IOLog("SWEET P267: build present\n");
++	/* 0297: publishing the node before the DSI bring-up hard-locked the SoC
++	 * 150 ms into sweet_dsi_reinit (log37a dies between "DSI REINIT: enter"
++	 * and "pll status 51") - IOKit power management starts owning a device
++	 * whose clocks are still being handed over. Publish only after the link
++	 * is up; with sweetfb_push=0 the bring-up costs ~200 ms, so the node is
++	 * still there at +2.5 s, long before SpringBoard builds its display.
++	 */
+ 	/* 0267: ungated DCS-only panel init (must stay OUTSIDE the sweetfb_twrp nest) */
+ 	{
+ 	    int sweet_pinit2 = 0;
+@@ -1499,6 +2621,15 @@ AppleCLCD::start(IOService *provider)
+ 	            sweet_mmio_rd32(0x0AE94000ULL + 0x004), sweet_mmio_rd32(0x0AE94000ULL + 0x090));
+ 	    }
+ 	}
++	gSweetPanelUp = 1;
++	if (sweet_pf_chunk == 0) {
++		/* 0297: sweet_push_boot() is what normally measures the FIFO window;
++		 * with sweetfb_push=0 it never runs, so measure here or present()
++		 * could never arm a frame (sweet_pf_chunk == 0).
++		 */
++		sweet_pf_chunk = sweet_pf_probe_chunk();
++		IOLog("SWEET PFCAL: 0297 chunk measured at bring-up = %u\n", sweet_pf_chunk);
++	}
+ 	{
+ 	    int sweet_twrp = 0;
+ 	    if (PE_parse_boot_argn("sweetfb_twrp", &sweet_twrp, sizeof(sweet_twrp)) && sweet_twrp) {
+@@ -1610,7 +2741,12 @@ AppleCLCD::start(IOService *provider)
+ 	        0x004, 0x00C, 0x010, 0x014, 0x018, 0x01C, 0x040, 0x04C, 0x054,
+ 	        0x070, 0x080, 0x0A0, 0x0A8, 0x0B0, 0x0B8, 0x0C8, 0x0E8, 0x0F0
+ 	    };
+-	    for (unsigned sw_i = 0; sw_i < sizeof(sw_offs) / sizeof(sw_offs[0]); sw_i++) {
++	    int wwtest = 0;
++	    PE_parse_boot_argn("sweetfb_wwtest", &wwtest, sizeof(wwtest));
++	    if (!wwtest) {
++	        IOLog("SWEET WW: 0317 write-test skipped (sweetfb_wwtest=0)\n");
++	    }
++	    for (unsigned sw_i = 0; wwtest && sw_i < sizeof(sw_offs) / sizeof(sw_offs[0]); sw_i++) {
+ 	        uint32_t sw_off = sw_offs[sw_i];
+ 	        uint32_t sw_want = 0xA5A50000u | sw_off;
+ 	        uint32_t sw_old = sweet_mmio_rd32(0x0AE94000ULL + sw_off);
+@@ -1673,6 +2809,29 @@ AppleCLCD::start(IOService *provider)
+ 	if (sweet_fb_revote != 0) {
+ 		IOLog("SWEET FB: dispcc revote every 1 s\n");
+ 	}
++	PE_parse_boot_argn("sweetfb_pushloop", &sweet_fb_pushloop, sizeof(sweet_fb_pushloop));
++	if (sweet_fb_pushloop != 0) {
++		IOLog("SWEET FB: 0288 push every present\n");
++	}
++	/* 0291: the FIFO path walks 30 k packets per frame, so pushing every
++	 * present() would stall the UI for seconds. sweetfb_pfifoloop=1 pushes
++	 * one real UI frame every sweetfb_pfifon presents (default 180 = ~3 s),
++	 * which proves the same kernel can paint live UI without another CI run.
++	 */
++	PE_parse_boot_argn("sweetfb_pfifoloop", &sweet_fb_pfifoloop, sizeof(sweet_fb_pfifoloop));
++	PE_parse_boot_argn("sweetfb_pfifon", &sweet_fb_pfifon, sizeof(sweet_fb_pfifon));
++	/* 0293: how many 82-px packets the vsync thread pushes per tick.
++	 * 1000 pkts ~ 1.5 s of FIFO writes, i.e. a whole frame in ~30 s while
++	 * the rest of boot proceeds normally. 0 = old blocking behaviour.
++	 */
++	sweet_pfbg = 0;
++	PE_parse_boot_argn("sweetfb_pfifobg", &sweet_pfbg, sizeof(sweet_pfbg));
++	if (sweet_fb_pfifon <= 0) {
++		sweet_fb_pfifon = 180;
++	}
++	if (sweet_fb_pfifoloop != 0) {
++		IOLog("SWEET FB: 0291 fifo UI push every %d presents\n", sweet_fb_pfifon);
++	}
+ 	/*
+ 	 * 0235: probe the live MDSS/DSI state just before the paint block, re-arm
+ 	 * INTF1 autorefresh, paint magenta. sweetfb_topstub=1 also returns right
+@@ -1689,6 +2848,9 @@ AppleCLCD::start(IOService *provider)
+ 		    sweet_mmio_rd32(0x0AE6B800ULL + 0x284), sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4),
+ 		    sweet_mmio_rd32(0x0AF03000ULL), sweet_mmio_rd32(0x0AF02080ULL),
+ 		    sweet_mmio_rd32(0x0AF0200CULL));
++		int topwr = 0;
++		PE_parse_boot_argn("sweetfb_topwr", &topwr, sizeof(topwr));
++		if (topwr) {
+ 		sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1);
+ 		sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
+ 		md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)0x9C000000ULL, 0x00C00000ULL, kIODirectionInOut);
+@@ -1719,6 +2881,9 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET TOP7: earlyva fill dp=%p rd0=%08x rdmid=%08x rdend=%08x\n",
+ 		    (void *)dp, dp[0], dp[npx / 2U], dp[npx - 1U]);
+ 	}
++		} else {
++			IOLog("SWEET TOP: 0317 topwr=0, INTF writes + paint skipped\n");
++		}
+ 		if (PE_parse_boot_argn("sweetfb_topstub", &stub, sizeof(stub)) && stub != 0) {
+ 			IOLog("SWEET TOP: stub return, leaving ABL link untouched\n");
+ 			return kIOReturnSuccess;
+@@ -1745,6 +2910,15 @@ AppleCLCD::start(IOService *provider)
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u (direct=%d)\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH, fDirectPresent ? 1 : 0);
++	{
++		int arm = 0;
++		if (PE_parse_boot_argn("sweetfb_arm", &arm, sizeof(arm)) && arm) {
++			/* 0298: push the painted frame without blocking start(). */
++			sweet_pf_begin((const uint32_t *)fPixels, fRowBytes / 4u, fHeight);
++			IOLog("SWEET ARM: 0298 frame armed paint=0x%08x bg=%u chunk=%u\n",
++			    sweet_fb_paint, sweet_pfbg, sweet_pf_chunk);
++		}
++	}
+ 	return true;
+ }
+ 
+@@ -1831,6 +3005,14 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			IOLog("SWEET CLOCK: step %u colour %08x\n", step, c);
+ 		}
+ 	}
++	if (sweet_pf_running && sweet_pfbg != 0 && (count % 60) == 0) {
++		/* 0293: one slice per second of wall clock; finish() only after the
++		 * last packet so 0x29 is resent exactly once per frame.
++		 */
++		if (!sweet_pf_batch(sweet_pfbg)) {
++			sweet_pf_finish();
++		}
++	}
+ 	if (sweet_fb_revote != 0 && (count % 60) == 0) {
+ 		/*
+ 		 * Bring DISPCC back up the way shim/dsi.c mdss_power_on()+dispcc_clocks()
+@@ -1858,6 +3040,15 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		    sweet_mmio_rd32(0x0AF02028ULL), sweet_mmio_rd32(0x0AF02004ULL),
+ 		    sweet_mmio_rd32(0x0AF00000ULL));
+ 	}
++	if (sweet_fb_dsikick == 98 && count == 1) {
++		/* 0318: same writes as case 98, but at the very first vsync so the
++		 * INTF engine is enabled while ABL state is still alive. */
++		sweet_mmio_wr32(0x0AE6B800ULL + 0x090, 0x213F);
++		sweet_mmio_wr32(0x0AE6B800ULL + 0x0A8, 0x3);
++		sweet_mmio_wr32(0x0AE6B800ULL + 0x000, 0x1);
++		sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1);
++		sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
++	}
+ 	if (sweet_fb_kick != 0 && (count % sweet_fb_kick) == 0) {
+ 		if (sweet_fb_fwflip) {
+ 			uint64_t mdp = 0x0AE00000ULL;
+@@ -5673,9 +6864,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 				return -1;
+ 			};
+ 			zlog("ZA", 0);
+-			ZW(0x03106000ULL + 0x4, 0); ZW(0x03106000ULL, 0x203);
++			ZW(0x03D06000ULL, 0x203); ZW(0x03D06000ULL + 0x4, 0);
+ 			sweet_dsi_delay(1000);
+-			ZW(0x03106000ULL + 0x4, 1);
++			ZW(0x03D06000ULL + 0x4, 2);
+ 			sweet_dsi_delay(12000);
+ 			zlog("ZB", 1);
+ 			for (zi = 0; zi < 1000; zi++) {
+@@ -7066,6 +8257,347 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			break;
+ 		}
+ 
++		case 98: {
++			/* 0318: enable INTF timing engine + frame/line counters and re-arm
++			 * AR one-shot every kick. Alive-era state (kernel-65 / log65) read
++			 * intf=00000001 clkst=009037c3 lane=1f1f; our ABL state has intf=0. */
++			sweet_mmio_wr32(0x0AE6B800ULL + 0x090, 0x213F);	/* panel fmt */
++			sweet_mmio_wr32(0x0AE6B800ULL + 0x0A8, 0x3);	/* frame_line_cnt_en */
++			sweet_mmio_wr32(0x0AE6B800ULL + 0x000, 0x1);	/* timing engine enable */
++			sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1);	/* tear on */
++			sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);	/* AR one shot */
++			break;
++		}
++		case 99: {
++			/* 0319: enable the INTF1 timing engine only AFTER the ABL-left DSI
++			 * command has settled to idle (log77: st 5->0, clkst 008037c3 ->
++			 * 00002343 at ~2 s). One shot at count 180, then leave it alone. */
++			if (count == 180) {
++				IOLog("SWEET M99 pre: cfg=%08x hsync=%08x vsync=%08x tot=%08x acth=%08x actv=%08x trig=%08x fmt=%08x flc=%08x tear=%08x ar=%08x intf=%08x\n",
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x004),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x008),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x010),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x02C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x024),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x028),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x084),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x090),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0A8),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x284),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x000));
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x090, 0x213F);	/* panel fmt */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x0A8, 0x3);	/* frame_line_cnt_en */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x000, 0x1);	/* timing engine enable */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1);	/* tear on */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);	/* AR one shot */
++				IOLog("SWEET M99 go: intf1 armed at count 180 (from idle DSI)\n");
++			}
++			break;
++		}
++		case 89: {
++			/* 0320: full INTF1 timing (raphael DT ss_fhd_ea8076: hfp22 hbp16 hsw16
++			 * vfp16 vbp22 vsw16, htotal 1134 vtotal 2394, vsync_count 133) + tearcheck.
++			 * Staged from the idle ABL state:
++			 *   A @180: write all timing/tearcheck/AR regs + enable timing engine
++			 *   B @480: CTL kick for INTF1 (INTF_ACTIVE bit1, INTF_FLUSH, FLUSH, START)
++			 *   C @780: dump only (post-B state) */
++			if (count == 180) {
++				IOLog("SWEET M89 pre1: cfg=%08x hsync=%08x vsper=%08x vspw=%08x dhctl=%08x dvst=%08x dven=%08x ahctl=%08x avst=%08x aven=%08x brd=%08x udf=%08x skew=%08x pol=%08x\n",
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x004),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x008),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x00C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x014),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x03C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x01C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x024),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x040),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x02C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x034),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x044),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x048),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x04C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x050));
++				IOLog("SWEET M89 pre2: flc=%08x fmt=%08x cfg2=%08x ddh=%08x adh=%08x sp=%08x trig=%08x mux=%08x st=%08x avrc=%08x avrm=%08x avrt=%08x avrv=%08x tmv=%08x\n",
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0A8),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x090),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x060),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x064),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x068),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x080),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x084),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x25C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x26C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x270),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x274),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x278),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x27C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x280));
++				IOLog("SWEET M89 pre3: tear=%08x tscv=%08x tch=%08x tcw=%08x tvi=%08x tic=%08x tst=%08x tsp=%08x trd=%08x twr=%08x tol=%08x tlc=%08x ar=%08x tdc=%08x en=%08x\n",
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x284),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x288),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x28C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x290),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x294),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x298),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x29C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2A0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2A4),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2A8),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B8),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x000));
++				IOLog("SWEET M89 pre4: ctop=%08x cfl=%08x cst=%08x cia=%08x cif=%08x fc=%u lc=%u dsi_st=%08x dsi_clk=%08x dsi_lane=%08x\n",
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x0F4),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x110),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x120),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x0A8));
++				/* timing engine (sde_hw_intf_setup_timing_engine values) */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x008, 0x046E0010u);	/* HSYNC_CTL */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x00C, 0x00296CACu);	/* VSYNC_PERIOD_F0 */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x014, 0x000046E0u);	/* VSYNC_PULSE_WIDTH_F0 */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x03C, 0x04570020u);	/* DISPLAY_HCTL */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x01C, 0x0000A854u);	/* DISPLAY_V_START_F0 */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x024, 0x002925CBu);	/* DISPLAY_V_END_F0 */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x040, 0);		/* ACTIVE_HCTL */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x02C, 0);		/* ACTIVE_V_START_F0 */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x034, 0);		/* ACTIVE_V_END_F0 */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x044, 0);		/* BORDER_COLOR */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x048, 0);		/* UNDERFLOW_COLOR */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x04C, 0);		/* HSYNC_SKEW */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x050, 0);		/* POLARITY_CTL */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x0A8, 0x3);		/* FRAME_LINE_COUNT_EN */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x090, 0x213Fu);	/* PANEL_FORMAT */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x060, 0);		/* CONFIG2 */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x064, 0);		/* DISPLAY_DATA_HCTL */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x068, 0);		/* ACTIVE_DATA_HCTL */
++				/* tearcheck (sde_encoder_phys_cmd_tearcheck_config, vsync_hz=19.2MHz) */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x288, 0x00080085u);	/* TEAR_SYNC_CONFIG_VSYNC: BIT19|133 */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x28C, 0x0000FFF0u);	/* SYNC_CONFIG_HEIGHT */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x294, 0x00000924u);	/* VSYNC_INIT_VAL = vdisplay 2340 */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x2A4, 0x00000925u);	/* RD_PTR_IRQ */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x2A0, 0x00000924u);	/* START_POS */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x29C, 0x00040004u);	/* SYNC_THRESH cont|start */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x290, 0x00000929u);	/* SYNC_WRCOUNT */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);	/* AR one shot */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x000, 0x1);		/* TIMING_ENGINE_EN */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1);		/* TEAR_CHECK_EN */
++				IOLog("SWEET M89 A: INTF1 timing+tearcheck+en written (count 180)\n");
++			}
++			if (count == 480) {
++				uint32_t cia0 = sweet_mmio_rd32(0x0AE02000ULL + 0x0F4);
++				IOLog("SWEET M89 mid: en=%x fc=%u lc=%u olc=%x tlc=%x icv=%x st=%08x fifo=%08x clk=%08x lane=%08x ctop=%x cfl=%x cst=%x cia=%x cif=%x ar=%x tear=%x tscv=%x tch=%x\n",
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x000),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x298),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x120),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x0A8),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
++				    cia0,
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x110),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x284),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x288),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x28C));
++				/* B: CTL kick for INTF1 the way cmd-mode kickoff does it with
++				 * SDE_CTL_ACTIVE_CFG: INTF_ACTIVE bit, INTF_FLUSH, FLUSH, START */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
++				sweet_mmio_wr32(0x0AE02000ULL + 0x0F4, cia0 | 0x2u);
++				sweet_mmio_wr32(0x0AE02000ULL + 0x110, 0x2u);
++				sweet_mmio_wr32(0x0AE02000ULL + 0x018, 0x80000003u);
++				sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1u);
++				IOLog("SWEET M89 B: CTL kick written (count 480) cia0=%x\n", cia0);
++			}
++			if (count == 780) {
++				IOLog("SWEET M89 post: en=%x fc=%u lc=%u olc=%x tlc=%x icv=%x st=%08x fifo=%08x clk=%08x lane=%08x ctop=%x cfl=%x cst=%x cia=%x cif=%x ar=%x tear=%x tscv=%x tch=%x\n",
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x000),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x298),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x120),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x0A8),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x0F4),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x110),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x284),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x288),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x28C));
++			}
++			break;
++		}
++		case 88: {
++			/* 0321: keep ABL tearcheck untouched (tscv=0x180088: ext-TE bit20=1, count 136;
++			 * tch=0xffff; tst=0x50004; tvi/tsp=0x924; trd=0x925).
++			 *   A @180: timing + fmt/flc/AR/en   (no 0x084, no tearcheck writes)
++			 *   B @480: DSI_CMD_MODE_TRIGGER_EN(0x084)=1 + CTL kick
++			 *   C @780: AR re-arm + CTL kick again */
++			if (count == 180) {
++				IOLog("SWEET M88 pre1: cfg=%08x hsync=%08x vsper=%08x vspw=%08x dhctl=%08x dvst=%08x dven=%08x ahctl=%08x avst=%08x aven=%08x brd=%08x udf=%08x skew=%08x pol=%08x\n",
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x004),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x008),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x00C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x014),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x03C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x01C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x024),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x040),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x02C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x034),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x044),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x048),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x04C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x050));
++				IOLog("SWEET M88 pre2: flc=%08x fmt=%08x cfg2=%08x ddh=%08x adh=%08x sp=%08x trig=%08x mux=%08x st=%08x avrc=%08x avrm=%08x avrt=%08x avrv=%08x tmv=%08x\n",
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0A8),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x090),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x060),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x064),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x068),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x080),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x084),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x25C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x26C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x270),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x274),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x278),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x27C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x280));
++				IOLog("SWEET M88 pre3: tear=%08x tscv=%08x tch=%08x tcw=%08x tvi=%08x tic=%08x tst=%08x tsp=%08x trd=%08x twr=%08x tol=%08x tlc=%08x ar=%08x tdc=%08x en=%08x\n",
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x284),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x288),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x28C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x290),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x294),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x298),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x29C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2A0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2A4),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2A8),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B8),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x000));
++				IOLog("SWEET M88 pre4: ctop=%08x cfl=%08x cst=%08x cia=%08x cif=%08x fc=%u lc=%u dsi_st=%08x dsi_clk=%08x dsi_lane=%08x\n",
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x0F4),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x110),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x120),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x0A8));
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x008, 0x046E0010u);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x00C, 0x00296CACu);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x014, 0x000046E0u);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x03C, 0x04570020u);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x01C, 0x0000A854u);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x024, 0x002925CBu);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x040, 0);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x02C, 0);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x034, 0);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x044, 0);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x048, 0);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x04C, 0);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x050, 0);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x0A8, 0x3);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x090, 0x213Fu);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x060, 0);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x064, 0);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x068, 0);
++				/* tearcheck deliberately NOT written: ABL values stay */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x000, 0x1);
++				IOLog("SWEET M88 A: timing+fmt+AR+en, ABL tearcheck kept (count 180)\n");
++			}
++			if (count == 480) {
++				IOLog("SWEET M88 mid: en=%x fc=%u lc=%u olc=%x tlc=%x icv=%x st=%08x fifo=%08x clk=%08x lane=%08x ctop=%x cfl=%x cst=%x cia=%x cif=%x ar=%x tear=%x tscv=%x tch=%x trig=%x tst=%x\n",
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x000),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x298),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x120),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x0A8),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x0F4),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x110),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x284),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x288),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x28C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x084),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x29C));
++				/* B: enable INTF->DSI cmd-mode trigger + CTL kick for INTF1 */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x084, 0x1);
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
++				sweet_mmio_wr32(0x0AE02000ULL + 0x0F4, sweet_mmio_rd32(0x0AE02000ULL + 0x0F4) | 0x2u);
++				sweet_mmio_wr32(0x0AE02000ULL + 0x110, 0x2u);
++				sweet_mmio_wr32(0x0AE02000ULL + 0x018, 0x80000003u);
++				sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1u);
++				IOLog("SWEET M88 B: trig=1 + CTL kick written (count 480)\n");
++			}
++			if (count == 780) {
++				IOLog("SWEET M88 post: en=%x fc=%u lc=%u olc=%x tlc=%x icv=%x st=%08x fifo=%08x clk=%08x lane=%08x ctop=%x cfl=%x cst=%x cia=%x cif=%x ar=%x tear=%x tscv=%x tch=%x trig=%x tst=%x\n",
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x000),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2AC),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x298),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x120),
++				    sweet_mmio_rd32(0x0AE94000ULL + 0x0A8),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x0F4),
++				    sweet_mmio_rd32(0x0AE02000ULL + 0x110),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x284),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x288),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x28C),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x084),
++				    sweet_mmio_rd32(0x0AE6B800ULL + 0x29C));
++				/* C: AR re-arm + CTL kick again */
++				sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
++				sweet_mmio_wr32(0x0AE02000ULL + 0x110, 0x2u);
++				sweet_mmio_wr32(0x0AE02000ULL + 0x018, 0x80000003u);
++				sweet_mmio_wr32(0x0AE02000ULL + 0x01C, 0x1u);
++				IOLog("SWEET M88 C: AR + CTL kick again (count 780)\n");
++			}
++			break;
++		}
+ 		default:	/* 0180: only flush when the previous one retired */
+ 			if (fl0 == 0) {
+ 				sweet_mmio_wr32(0x0AE02018ULL, 0x1);
+@@ -7091,6 +8623,64 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 		}
+ 	}
++	{
++		/* 0318: fast signature sampler for the first 12 s. Prints one line
++		 * whenever any watched field changes: DSI status/fifo/clk/lane, INTF
++		 * en, DISPCC ahb/mdp branch regs. Frame counter printed, not in sig. */
++		static uint32_t sweet_fs_sig = 0x5a5a5a5au;
++		static uint32_t sweet_fs_n;
++		if (count <= 720) {
++			uint32_t fs = sweet_mmio_rd32(0x0AE94000ULL + 0x008);
++			uint32_t ff = sweet_mmio_rd32(0x0AE94000ULL + 0x00C);
++			uint32_t fc2 = sweet_mmio_rd32(0x0AE94000ULL + 0x120);
++			uint32_t fl = sweet_mmio_rd32(0x0AE94000ULL + 0x0A8);
++			uint32_t fe = sweet_mmio_rd32(0x0AE6B800ULL + 0x000);
++			uint32_t fk = sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC);
++			uint32_t fh = sweet_mmio_rd32(0x0AF02080ULL);
++			uint32_t fm = sweet_mmio_rd32(0x0AF0200CULL);
++			uint32_t sig = fs ^ (ff << 13) ^ (fc2 << 3) ^ (fl << 7) ^
++			    (fe << 11) ^ (fh << 9) ^ (fm << 1);
++			if (sig != sweet_fs_sig) {
++				sweet_fs_sig = sig;
++				sweet_fs_n++;
++				IOLog("SWEET FAST: n=%u c=%u st=%08x fifo=%08x clk=%08x lane=%08x en=%x fc=%u ahb=%x mdp=%x\n",
++				    sweet_fs_n, (uint32_t)count, fs, ff, fc2, fl, fe, fk, fh, fm);
++			}
++		}
++	}
++	if ((sweet_fb_dsikick == 89 || sweet_fb_dsikick == 88) && count >= 180 && count <= 1500 && (count % 30) == 0) {
++		IOLog("SWEET F89: c=%u en=%x fc=%u lc=%u olc=%x tlc=%x icv=%x st=%08x fifo=%08x clk=%08x lane=%08x ctop=%x cfl=%x cst=%x cia=%x cif=%x\n",
++		    (uint32_t)count,
++		    sweet_mmio_rd32(0x0AE6B800ULL + 0x000),
++		    sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC),
++		    sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0),
++		    sweet_mmio_rd32(0x0AE6B800ULL + 0x2AC),
++		    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0),
++		    sweet_mmio_rd32(0x0AE6B800ULL + 0x298),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x120),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x0A8),
++		    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
++		    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
++		    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
++		    sweet_mmio_rd32(0x0AE02000ULL + 0x0F4),
++		    sweet_mmio_rd32(0x0AE02000ULL + 0x110));
++	}
++	if (sweet_fb_dsikick == 99 && count >= 180 && count <= 1320 && (count % 30) == 0) {
++		IOLog("SWEET F99: c=%u st=%08x fifo=%08x clk=%08x lane=%08x en=%x fc=%u lc=%u ctl=%x fl=%x stt=%x\n",
++		    (uint32_t)count,
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x008),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x00C),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x120),
++		    sweet_mmio_rd32(0x0AE94000ULL + 0x0A8),
++		    sweet_mmio_rd32(0x0AE6B800ULL + 0x000),
++		    sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC),
++		    sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0),
++		    sweet_mmio_rd32(0x0AE02014ULL),
++		    sweet_mmio_rd32(0x0AE02018ULL),
++		    sweet_mmio_rd32(0x0AE0201CULL));
++	}
+ 	if (count == 1 || (count % 60) == 0) {
+ 		uint32_t dtop = sweet_mmio_rd32(0x0AE71000ULL);
+ 		uint32_t dcfg = sweet_mmio_rd32(0x0AE71030ULL);
+@@ -7439,6 +9029,48 @@ AppleCLCD::copyRow(uint32_t x, uint32_t y, const uint32_t *src, uint32_t n)
+ 	}
+ }
+ 
++/*
++ * 0324: scaled variant of copyRow -- a source row of sw pixels mapped onto n
++ * panel pixels at (x, y), nearest neighbour, with the same corner dimming.
++ * iOS renders a 1125-wide canvas (375 pt @3x) while our panel is 1080 wide
++ * and hands a 1080x2340 destination rect in the swap record: scale the
++ * columns 25:24 instead of cropping the right 45 px (visible as a shift).
++ */
++void
++AppleCLCD::copyRowScaled(uint32_t x, uint32_t y, const uint32_t *src, uint32_t n, uint32_t sw)
++{
++	uint32_t *dst = (uint32_t *)(fPixels + (uint64_t)y * fRowBytes) + x;
++	uint32_t e = fCornerExt;
++	const uint8_t *cov = NULL;
++	uint32_t acc = 0, si = 0;
++
++	if (y < e) {
++		cov = fCornerCov + (size_t)y * e;
++	} else if (y >= fHeight - e) {
++		cov = fCornerCov + (size_t)(fHeight - 1 - y) * e;
++	}
++	uint32_t dim = sweet_backlight_alpha;
++	uint32_t bscale = dim >= 240 ? 15u : (255u - dim);
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t v = src[si];
++		uint32_t c = bscale;
++		if (cov != NULL) {
++			uint32_t px = x + i;
++			if (px < e) {
++				c = (cov[px] * bscale) / 255u;
++			} else if (px >= fWidth - e) {
++				c = (cov[fWidth - 1 - px] * bscale) / 255u;
++			}
++		}
++		dst[i] = c >= 255u ? v : sweet_display_dim(v, c);
++		acc += sw;
++		while (acc >= n) {
++			acc -= n;
++			si++;
++		}
++	}
++}
++
+ /*
+  * One full-frame BGRA layer (what backboardd swaps): the GPU scales the whole
+  * iOS frame (1125x2436) to fit the panel (1053x2280 at x 13), instead of the
+@@ -7487,6 +9119,59 @@ AppleCLCD::presentGPU(const uint8_t *rec)
+ 		s->release();
+ 		return gpu_fallback(3, "surface format/size/pitch");
+ 	}
++	/* 0326: the layer's rectangles -- the same decode the CPU path does below. The GPU blits
++	 * source (sx, sy, sw, sh) onto destination (dx, dy, w, h) instead of fitting the whole
++	 * surface to a 1080x2400 canvas centred on the panel (which squashed raphael's 1080x2340). */
++	const uint8_t *a = rec + 0x64 + 16 * layer;
++	const uint8_t *b = rec + 0xc4 + 16 * layer;
++	int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
++	int32_t sw = (int32_t)get32(a, 8), sh = (int32_t)get32(a, 12);
++	int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
++	int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++	if (w <= 0 || h <= 0) {
++		w = (int32_t)s->width;
++		h = (int32_t)s->height;
++	}
++	if (sx < 0 || sy < 0) {
++		sx = sy = 0;
++	}
++	if (dx < 0 || dy < 0) {
++		dx = dy = 0;
++	}
++	dx -= fOffX;
++	dy -= fOffY;
++	if (dx < 0) {
++		sx -= dx;
++		w += dx;
++		dx = 0;
++	}
++	if (dy < 0) {
++		sy -= dy;
++		h += dy;
++		dy = 0;
++	}
++	if (w > (int32_t)s->width - sx) {
++		w = (int32_t)s->width - sx;
++	}
++	if (h > (int32_t)s->height - sy) {
++		h = (int32_t)s->height - sy;
++	}
++	if (w > (int32_t)fWidth - dx) {
++		w = (int32_t)fWidth - dx;
++	}
++	if (h > (int32_t)fHeight - dy) {
++		h = (int32_t)fHeight - dy;
++	}
++	if (sw <= 0 || sw > (int32_t)s->width - sx) {
++		sw = w;
++	}
++	if (sh <= 0 || sh > (int32_t)s->height - sy) {
++		sh = h;
++	}
++	if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0 || dx >= (int32_t)fWidth || dy >= (int32_t)fHeight) {
++		s->release();
++		return gpu_fallback(8, "empty layer rect");
++	}
+ 	uint64_t key = ((uint64_t)id << 48) ^ (uint64_t)(uintptr_t)s->memory;
+ 	int slot = sweet_gpu_surface_slot(key);
+ 	if (slot < 0) {
+@@ -7535,9 +9220,17 @@ AppleCLCD::presentGPU(const uint8_t *rec)
+ 	}
+ 	bool dirty = always_clean || s->takeCpuDirty();
+ 	uintptr_t kva = dirty ? s->kernelAddress() : 0;
+-	uint32_t dx = 0, dy = 0, dw = 0, dh = 0;
++	{
++		static uint32_t rectlog;
++		if (rectlog++ == 0) {
++			IOLog("SWEET FB: GPU rect src %d,%d %dx%d -> dst %d,%d %dx%d (surf %ux%u bpr %u rb %u)\n",
++			    sx, sy, sw, sh, dx, dy, w, h, s->width, s->height, s->bytesPerRow, fRowBytes);
++		}
++	}
++	uint32_t odx = 0, ody = 0, odw = 0, odh = 0;
+ 	int rc = sweet_gpu_present(slot, kva, s->offset, s->width, s->height, s->bytesPerRow,
+-	    fRowBytes, fCornerRadius, &dx, &dy, &dw, &dh);
++	    fRowBytes, fCornerRadius, (uint32_t)sx, (uint32_t)sy, (uint32_t)sw, (uint32_t)sh,
++	    (uint32_t)dx, (uint32_t)dy, (uint32_t)w, (uint32_t)h, &odx, &ody, &odw, &odh);
+ 	if (rc) {
+ 		static uint32_t rdn;
+ 		if ((rdn++ % 60) == 0) {
+@@ -7552,16 +9245,19 @@ AppleCLCD::presentGPU(const uint8_t *rec)
+ 	if (rc) {
+ 		return gpu_fallback(7, "GPU blit failed");
+ 	}
+-	sweet_display_fit_x = (int)dx;
+-	sweet_display_fit_y = (int)dy;
+-	sweet_display_fit_w = (int)dw;
+-	sweet_display_fit_h = (int)dh;
++	sweet_display_fit_x = (int)odx;
++	sweet_display_fit_y = (int)ody;
++	sweet_display_fit_w = (int)odw;
++	sweet_display_fit_h = (int)odh;
+ 	return true;
+ }
+ 
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
++	if (!gSweetPanelUp) {
++		return;	/* 0296: link not up yet, drop frames instead of wedging the FIFO */
++	}
+ 	uint32_t mask = get32(rec, 0x104);
+ 	if (mask != 0xFFFFFFFFu) {
+ 		static uint32_t pan;
+@@ -7572,8 +9268,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 			uint32_t par = sweet_mmio_rd32(0x0AE6B800ULL + 0x2B4);
+ 			uint32_t pen = sweet_mmio_rd32(0x0AE6B800ULL + 0x284);
+ 			IOLog("SWEET PAN n=%u ct=%u lc=%u ar=%x en=%x\n", pan, pct, plc, par, pen);
+-			sweet_mmio_wr32(0x0AE6B800ULL + 0x2B4, 0x80000001u);
+-			sweet_mmio_wr32(0x0AE6B800ULL + 0x284, 0x1u);
++			/* 0317: no INTF1 TE/autorefresh rewrite here either. log71: the panel was
++			 * live (console text through 2355.554) until the 2355.582 init TOP write of
++			 * 0x284/0x2B4, frozen from the next frame on (photo 18:33:31 still showed
++			 * the 2355.554 text while fb already held the lock screen). Sample only. */
+ 			{
+ 				uint32_t kfl = sweet_mmio_rd32(0x0AE02000ULL + 0x018);
+ 				if (kfl != 0u && sweet_mmio_rd32(0x0AE02000ULL + 0x01C) == 0u) {
+@@ -7582,201 +9280,6 @@ AppleCLCD::present(const uint8_t *rec)
+ 				}
+ 			}
+ 		}
+-		static uint32_t paint2;
+-		paint2++;
+-		if (paint2 >= 300u) {
+-			/*
+-			 * 0258: who is actually scanning which memory. Read VIG0's
+-			 * source address (0x0AE05014 only - 0x0AE05000 wedges the bus)
+-			 * before 0257 repoints it, then paint the same green frame into
+-			 * that physical buffer through IOMemoryDescriptor. No CTL/PP
+-			 * writes here: the DPU either shows it or it does not.
+-			 */
+-			static uint32_t who;
+-			who++;
+-			if ((who % 60u) == 1u) {
+-				IOLog("SWEET TICK n=%u fm=%08x ln=%08x out=%08x tlc=%08x tct=%08x dsi=%08x fifo=%08x\n",
+-				    who,
+-				    sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC), sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0),
+-				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2AC), sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0),
+-				    sweet_mmio_rd32(0x0AE6B800ULL + 0x298),
+-				    sweet_mmio_rd32(0x0AE94000ULL + 0x008), sweet_mmio_rd32(0x0AE94000ULL + 0x00C));
+-				if (who == 1u) {
+-					IOLog("SWEET CEN intf0 en=%08x trig=%08x tear=%08x lc=%08x ct=%08x form=%08x | intf1 en=%08x trig=%08x tear=%08x lc=%08x ct=%08x form=%08x\n",
+-					    sweet_mmio_rd32(0x0AE6B000ULL + 0x000), sweet_mmio_rd32(0x0AE6B000ULL + 0x084),
+-					    sweet_mmio_rd32(0x0AE6B000ULL + 0x284), sweet_mmio_rd32(0x0AE6B000ULL + 0x2B0),
+-					    sweet_mmio_rd32(0x0AE6B000ULL + 0x298), sweet_mmio_rd32(0x0AE6B000ULL + 0x090),
+-					    sweet_mmio_rd32(0x0AE6B800ULL + 0x000), sweet_mmio_rd32(0x0AE6B800ULL + 0x084),
+-					    sweet_mmio_rd32(0x0AE6B800ULL + 0x284), sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0),
+-					    sweet_mmio_rd32(0x0AE6B800ULL + 0x298), sweet_mmio_rd32(0x0AE6B800ULL + 0x090));
+-					IOLog("SWEET CEN ctl0 top=%08x lay0=%08x iact=%08x dsc=%08x lya=%08x ppa=%08x m3d=%08x\n",
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x014), sweet_mmio_rd32(0x0AE02000ULL + 0x000),
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x0F4), sweet_mmio_rd32(0x0AE02000ULL + 0x0E8),
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x130), sweet_mmio_rd32(0x0AE02000ULL + 0x12C),
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x0E4));
+-					IOLog("SWEET CEN lm0 op=%08x osz=%08x bc0=%08x bc1=%08x | pp0 tear=%08x auto=%08x lc=%08x\n",
+-					    sweet_mmio_rd32(0x0AE45000ULL + 0x00), sweet_mmio_rd32(0x0AE45000ULL + 0x04),
+-					    sweet_mmio_rd32(0x0AE45000ULL + 0x08), sweet_mmio_rd32(0x0AE45000ULL + 0x0C),
+-					    sweet_mmio_rd32(0x0AE71000ULL + 0x00), sweet_mmio_rd32(0x0AE71000ULL + 0x30),
+-					    sweet_mmio_rd32(0x0AE71000ULL + 0x2C));
+-					/*
+-					 * 0262: drop every layer and output the mixer border
+-					 * colour only. Census showed CTL0 layer0 pipe sits at
+-					 * stage 5 with LAYER_ACTIVE=0, so nothing was ever
+-					 * committed. If a bare border-colour frame reaches the
+-					 * panel, the CTL/LM/INTF/DSI chain is fine and the only
+-					 * broken piece is the SSPP fetch.
+-					 */
+-					sweet_mmio_wr32(0x0AE02000ULL + 0x000ULL, 0x00000000u);
+-					sweet_mmio_wr32(0x0AE02000ULL + 0x040ULL, 0x00000000u);
+-					sweet_mmio_wr32(0x0AE45000ULL + 0x008ULL, 0x0FFF0000u);
+-					sweet_mmio_wr32(0x0AE45000ULL + 0x00CULL, 0x00000000u);
+-					sweet_mmio_wr32(0x0AE02000ULL + 0x014ULL,
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x014ULL) | 0x01000000u);
+-					sweet_mmio_wr32(0x0AE02000ULL + 0x018ULL, 0x00020001u);
+-					IOLog("SWEET BC top=%08x lay=%08x iact=%08x lya=%08x bc0=%08x fl=%08x st=%08x fm=%08x ln=%08x\n",
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x014), sweet_mmio_rd32(0x0AE02000ULL + 0x000),
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x0F4), sweet_mmio_rd32(0x0AE02000ULL + 0x130),
+-					    sweet_mmio_rd32(0x0AE45000ULL + 0x008), sweet_mmio_rd32(0x0AE02000ULL + 0x018),
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
+-					    sweet_mmio_rd32(0x0AE6B800ULL + 0x0AC), sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0));
+-					/*
+-					 * 0264: upstream master runs iOS 26.5.2 on RMX1931
+-					 * (same SM8150) on top of ABL's INTF1 autorefresh and
+-					 * records that a CTL_START while autorefresh runs
+-					 * wedges the pipe (shim/disptest.c, phase D,
+-					 * 2026-10-20). Vendor sde_hw_ctl.c also shows two
+-					 * mistakes in 0262: CTL_MIXER_BORDER_OUT is BIT(24)
+-					 * of CTL_LAYER(lm), not of CTL_TOP, and the LM_0
+-					 * flush bit is bit 6 (mixer_tbl), not bit 0. So:
+-					 * layer0 = border out only, border = white, flush
+-					 * LM0+CTL, and no kick at all.
+-					 */
+-					sweet_mmio_wr32(0x0AE02000ULL + 0x000ULL, 0x01000000u);
+-					sweet_mmio_wr32(0x0AE45000ULL + 0x008ULL, 0xFFFFFFFFu);
+-					sweet_mmio_wr32(0x0AE45000ULL + 0x010ULL, 0xFFFFFFFFu);
+-					sweet_mmio_wr32(0x0AE02000ULL + 0x018ULL, 0x00020040u);
+-					IOLog("SWEET WHT lay0=%08x top=%08x fl=%08x bc0=%08x bc1=%08x lya=%08x ln=%08x tlc=%08x\n",
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x000), sweet_mmio_rd32(0x0AE02000ULL + 0x014),
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x018), sweet_mmio_rd32(0x0AE45000ULL + 0x008),
+-					    sweet_mmio_rd32(0x0AE45000ULL + 0x010), sweet_mmio_rd32(0x0AE02000ULL + 0x130),
+-					    sweet_mmio_rd32(0x0AE6B800ULL + 0x0B0), sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0));
+-				}
+-				/*
+-				 * 0261: ABL brings its own splash up at 0x9D000000 and the
+-				 * shim blue page proves that pipe reached the panel, so paint
+-				 * the identical bar pattern into that buffer as well. If the
+-				 * screen turns green, the handoff pipeline is alive and only
+-				 * the source address was wrong.
+-				 */
+-				{
+-					IOMemoryDescriptor *smd = IOMemoryDescriptor::withPhysicalAddress(
+-					    (IOPhysicalAddress)0x9D000000ULL, 0x00C00000ULL, kIODirectionInOut);
+-					if (smd != NULL) {
+-						IOMemoryMap *smap = smd->map();
+-						if (smap != NULL) {
+-							uint32_t *sp = (uint32_t *)smap->getVirtualAddress();
+-							if (sp != NULL) {
+-								for (uint32_t sy = 0; sy < 2340u; sy++) {
+-									uint32_t scol = (sy >= 200u) ? 0xFF00FF00u : 0xFFFFFFFFu;
+-									uint32_t *srow = sp + (uint64_t)sy * 1080u;
+-									for (uint32_t sx = 0; sx < 1080u; sx++) {
+-										srow[sx] = scol;
+-									}
+-								}
+-								__asm__ __volatile__("dsb sy" ::: "memory");
+-								if (who == 1u) {
+-									IOLog("SWEET WHO n=%u painted 9d000000 va=%p\n", who, sp);
+-								}
+-							}
+-							smap->release();
+-						}
+-						smd->release();
+-					}
+-				}
+-				uint32_t wsrc = sweet_mmio_rd32(0x0AE05014ULL);
+-				IOLog("SWEET WHO n=%u vig0src=%08x pptop=%08x ppcfg=%08x ctltop=%08x fl=%08x st=%08x ct=%u lc=%u\n",
+-				    who, wsrc,
+-				    sweet_mmio_rd32(0x0AE71000ULL), sweet_mmio_rd32(0x0AE71030ULL),
+-				    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
+-				    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
+-				    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
+-				    sweet_mmio_rd32(0x0AE6B800ULL + 0x298),
+-				    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0));
+-				if ((wsrc & 0xF0000000u) == 0x90000000u && (wsrc & 0xFFFu) == 0u) {
+-					IOMemoryDescriptor *wmd = IOMemoryDescriptor::withPhysicalAddress(
+-					    (IOPhysicalAddress)(uint64_t)wsrc, 0x00C00000ULL, kIODirectionInOut);
+-					if (wmd != NULL) {
+-						IOMemoryMap *wmap = wmd->map();
+-						if (wmap != NULL) {
+-							uint32_t *wp = (uint32_t *)wmap->getVirtualAddress();
+-							if (wp != NULL) {
+-								for (uint32_t wy = 0; wy < 2340u; wy++) {
+-									uint32_t wcol = (wy >= 200u) ? 0xFF00FF00u : 0xFFFFFFFFu;
+-									uint32_t *wrow = wp + (uint64_t)wy * 1080u;
+-									for (uint32_t wx = 0; wx < 1080u; wx++) {
+-										wrow[wx] = wcol;
+-									}
+-								}
+-								__asm__ __volatile__("dsb sy" ::: "memory");
+-								IOLog("SWEET WHO n=%u painted %08x va=%p\n", who, wsrc, wp);
+-							}
+-							wmap->release();
+-						}
+-						wmd->release();
+-					}
+-				}
+-				if (who == 1u) {
+-					/*
+-					 * 0260: ABL handed the pipe over with PP0 off
+-					 * (pptop=0 ppcfg=0), so nothing reaches the panel even
+-					 * though INTF keeps pulsing TE. Start the mixer in the
+-					 * documented order: CFG, TOP, FLUSH, START. Never START
+-					 * before FLUSH (run 202 wedged the CTL that way).
+-					 */
+-					sweet_mmio_wr32(0x0AE71030ULL, 0x80000001u);
+-					sweet_mmio_wr32(0x0AE71000ULL, 0x1u);
+-					sweet_mmio_wr32(0x0AE02000ULL + 0x018ULL, 0x1u);
+-					sweet_mmio_wr32(0x0AE02000ULL + 0x01CULL, 0x1u);
+-					IOLog("SWEET START: pptop=%08x ppcfg=%08x ctl=%08x fl=%08x st=%08x lc=%u\n",
+-					    sweet_mmio_rd32(0x0AE71000ULL), sweet_mmio_rd32(0x0AE71030ULL),
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x014),
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x018),
+-					    sweet_mmio_rd32(0x0AE02000ULL + 0x01C),
+-					    sweet_mmio_rd32(0x0AE6B800ULL + 0x2B0));
+-				}
+-			}
+-			if (paint2 == 300u) {
+-				IOLog("SWEET PAINT2 start fp=%llx rb=%u %ux%u\n",
+-				    (unsigned long long)fPixels, fRowBytes, fWidth, fHeight);
+-			}
+-			uint32_t pband = (paint2 / 8u) % 2340u;
+-			uint32_t piflag = ((uint64_t)fPixels != 0x9C000000ULL) ? 1u : 0u;
+-			uint32_t *pia = (uint32_t *)0xFFFFFE0002000000ULL;
+-			uint8_t *pib = (uint8_t *)fPixels;
+-			for (uint32_t py = 0; py < 2340u; py++) {
+-				uint32_t pcol = (py >= pband && py < pband + 160u) ? 0xFFFFFFFFu : 0xFF00FF00u;
+-				uint32_t *prow = pia + (uint64_t)py * 1080u;
+-				for (uint32_t px = 0; px < 1080u; px++) {
+-					prow[px] = pcol;
+-				}
+-				if (piflag != 0u) {
+-					uint32_t *prowb = (uint32_t *)(pib + (uint64_t)py * fRowBytes);
+-					for (uint32_t px = 0; px < fWidth; px++) {
+-						prowb[px] = pcol;
+-					}
+-				}
+-			}
+-			/*
+-			 * 0259: do not repoint VIG0 or kick CTL from here. Run 214 showed
+-			 * that a per-frame flush+start wedges the pipe at lc=876, so let
+-			 * autorefresh keep scanning whatever VIG0 already points at.
+-			 */
+-			return;
+-		}
+-		if (paint2 == 1320u) {
+-			IOLog("SWEET PAINT2 stop\n");
+-		}
+ 		static uint32_t latehex;
+ 		latehex++;
+ 		if (latehex == 11800u || latehex == 12100u) {
+@@ -7803,7 +9306,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		static uint32_t magentan;
+ 		magentan++;
+-		if (magentan >= 12000u && magentan < 12180u) {
++		if (magentan >= 120000u && magentan < 120180u) {	/* 0317: was 12000..12179 (t~2620 s) */
+ 			if (magentan == 12000u) {
+ 				IOLog("SWEET MAGENTA on\n");
+ 			}
+@@ -7946,6 +9449,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
+ 		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
+ 		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++		int32_t sw = (int32_t)get32(a, 8), sh = (int32_t)get32(a, 12);
+ 
+ 		if (!(mask & (1u << layer)) || id == 0) {
+ 			continue;
+@@ -8010,7 +9514,24 @@ AppleCLCD::present(const uint8_t *rec)
+ 		    s->memory == NULL || last > s->memory->getLength()) {
+ 			src = 0;
+ 		}
+-		if (src != 0 && bpe == 4) {
++		if (sw <= 0 || sw > (int32_t)s->width - sx) {
++			sw = w;
++		}
++		if (sh <= 0 || sh > (int32_t)s->height - sy) {
++			sh = h;
++		}
++		if (src != 0 && bpe == 4 && (sw != w || sh != h)) {
++			static uint32_t scalelog;
++			if (scalelog++ == 0) {
++				IOLog("SWEET FB: scaled %dx%d -> %dx%d at %d,%d\n", sw, sh, w, h, dx, dy);
++			}
++			for (int32_t y = 0; y < h; y++) {
++				int32_t syy = sy + (int32_t)(((int64_t)y * sh) / h);
++				copyRowScaled((uint32_t)dx, (uint32_t)(dy + y),
++				    (const uint32_t *)(src + s->offset + (uint64_t)syy * s->bytesPerRow + (uint64_t)sx * 4),
++				    (uint32_t)w, (uint32_t)sw);
++			}
++		} else if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+ 				copyRow((uint32_t)dx, (uint32_t)(dy + y),
+ 				    (const uint32_t *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+@@ -8019,6 +9540,26 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		s->release();
+ 	}
++	/* 0291/0296: same pixels, but the frame is *armed* here and fed by the
++	 * vsync timer (sweet_pf_batch, sweetfb_pfifobg pkts/s) so the presenter
++	 * never blocks for the 47 s a full LP frame costs.
++	 */
++	if (sweet_fb_pfifoloop != 0 && !fPowerOff && sweet_pf_chunk != 0 && gSweetPanelUp) {
++		static int tick;
++		if (++tick >= sweet_fb_pfifon) {
++			tick = 0;
++			if (!sweet_pf_running) {
++				sweet_pf_begin((const uint32_t *)fPixels, fRowBytes / 4u, fHeight);
++				IOLog("SWEET PFUI: 0296 frame armed by present %llu chunk=%u bg=%u\n",
++				    (unsigned long long)sweet_fb_swap_count, sweet_pf_chunk, sweet_pfbg);
++			}
++		}
++	}
++	/* 0288: the only path that puts real UI pixels in panel memory. */
++	if (sweet_fb_pushloop != 0 && !fPowerOff) {
++		sweet_push_frame(SWEET_PUSH_CHUNK64K, (const uint32_t *)fPixels,
++		    fRowBytes / 4u, fHeight);
++	}
+ }
+ 
+ bool
+@@ -8042,6 +9583,35 @@ IOMobileFramebufferUserClient::start(IOService *provider)
+ 	return true;
+ }
+ 
++IOReturn
++AppleCLCD::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++    __unused OSDictionary *properties, IOUserClient **handler)
++{
++	IOMobileFramebufferUserClient *client = new IOMobileFramebufferUserClient;
++	char name[32];
++
++	if (client == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (!client->initWithTask(owningTask, securityID, type)) {
++		client->release();
++		return kIOReturnBadArgument;
++	}
++	if (!client->attach(this)) {
++		client->release();
++		return kIOReturnError;
++	}
++	if (!client->start(this)) {
++		client->detach(this);
++		client->release();
++		return kIOReturnError;
++	}
++	proc_selfname(name, sizeof(name));
++	IOLog("SWEET FB: 0295 client opened by %s type %u\n", name, type);
++	*handler = client;
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ IOMobileFramebufferUserClient::clientClose(void)
+ {
+@@ -8166,6 +9736,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			bool off = args->scalarInput[0] == 0;
+ 			IOLockLock(fFB->fLock);
+ 			if (off && sweet_fb_ignorepower) {
++				IOLockUnlock(fFB->fLock);	/* 0313: was leaking fLock -> display thread deadlock */
+ 				IOLog("SWEET FB: display off ignored (sweetfb_ignorepower)\n");
+ 				break;
+ 			}
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 934ce58..fc4b1b6 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -386,6 +386,7 @@ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+ 
+ static SweetHIDButtons *gSweetButtons;
+ static SweetHIDTouch *gSweetTouch;
++static int gSweetPanelH = SWEET_PANEL_H;
+ 
+ bool
+ SweetHIDButtons::start(IOService *provider)
+@@ -459,10 +460,16 @@ SweetHIDTouch::start(IOService *provider)
+ 	}
+ 	int native = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
++	int panelH = SWEET_PANEL_H;
++	PE_parse_boot_argn("sweetpanelh", &panelH, sizeof(panelH));
++	if (panelH < 480 || panelH > 4096) {
++		panelH = SWEET_PANEL_H;
++	}
++	gSweetPanelH = panelH;
+ 	fLogicalW = native ? 1080 : 1125;
+-	fLogicalH = native ? SWEET_PANEL_H : 2499;
++	fLogicalH = native ? panelH : 2499;
+ 	fOffX = (fLogicalW - SWEET_PANEL_W) / 2;
+-	fOffY = (fLogicalH - SWEET_PANEL_H) / 2;
++	fOffY = (fLogicalH - panelH) / 2;
+ 	fCornerRadius = SWEET_DISPLAY_CORNER_DEFAULT;
+ 	PE_parse_boot_argn("sweetfb_corner_radius", &fCornerRadius, sizeof(fCornerRadius));
+ 	if (fCornerRadius > SWEET_DISPLAY_CORNER_MAX) {
+@@ -489,7 +496,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		return;
+ 	}
+ 	x = x < 0 ? 0 : (x > SWEET_PANEL_W - 1 ? SWEET_PANEL_W - 1 : x);
+-	y = y < 0 ? 0 : (y > SWEET_PANEL_H - 1 ? SWEET_PANEL_H - 1 : y);
++	y = y < 0 ? 0 : (y > gSweetPanelH - 1 ? gSweetPanelH - 1 : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+@@ -498,7 +505,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (fitW <= 0 || fitH <= 0) {
+ 		fitX = fitY = 0;
+ 		fitW = SWEET_PANEL_W;
+-		fitH = SWEET_PANEL_H;
++		fitH = gSweetPanelH;
+ 	}
+ 	/*
+ 	 * No contact starts in a masked corner of the image (SweetDisplayMask.h);
+@@ -533,7 +540,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	}
+ 	if (!was && down) {
+ 		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > SWEET_PANEL_W - 1 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > SWEET_PANEL_H - 1 - SWEET_TOUCH_EDGE_PX;
++		    y < SWEET_TOUCH_EDGE_PX || y > gSweetPanelH - 1 - SWEET_TOUCH_EDGE_PX;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+index 891abed..69ba62e 100644
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -224,6 +224,30 @@ host_info(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_type_num
+ 		basic_info->memory_size = machine_info.memory_size;
+ 		basic_info->cpu_type = slot_type(master_id);
+ 		basic_info->cpu_subtype = slot_subtype(master_id);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		{
++			/*
++			 * HackiOS/SWEET arm64e compat: report an arm64e host to userspace.
++			 * MobileGestalt answers the "arm64e" capability from host_info
++			 * (also hw.cpusubtype via sysctl_hw_generic), so installd's
++			 * MICapabilitiesManager accepts the arm64e-only system app
++			 * placeholders instead of failing MIInstallerErrorDomain 67.
++			 * Exec grading keeps using cpu_subtype().
++			 * Kill switch: sweet_report_arm64e=0.
++			 */
++			static int sweet_report_arm64e = -1;
++			if (sweet_report_arm64e < 0) {
++				int v = 1;
++				PE_parse_boot_argn("sweet_report_arm64e", &v, sizeof(v));
++				sweet_report_arm64e = v ? 1 : 0;
++			}
++			if (sweet_report_arm64e &&
++			    (basic_info->cpu_subtype == CPU_SUBTYPE_ARM64_V8 ||
++			    basic_info->cpu_subtype == CPU_SUBTYPE_ARM64_ALL)) {
++				basic_info->cpu_subtype = CPU_SUBTYPE_ARM64E;
++			}
++		}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+ 		basic_info->max_cpus = machine_info.max_cpus;
+ #if CONFIG_SCHED_SMT
+ 		if (sched_allow_NO_SMT_threads && current_task()->t_flags & TF_NO_SMT) {

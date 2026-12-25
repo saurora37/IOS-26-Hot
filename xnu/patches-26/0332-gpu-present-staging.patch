@@ -1,0 +1,227 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 09e4601..1474dce 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -55,6 +55,9 @@ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint
+ 	uint32_t *out_dx, uint32_t *out_dy, uint32_t *out_dw, uint32_t *out_dh);
+ void sweet_gpu_panel_stride(uint32_t stride);
+ void sweet_gpu_panel_size(uint32_t w, uint32_t h);
++int sweet_gpu_stage_enabled(void);
++void sweet_gpu_stage_copy(uintptr_t dst, uint32_t dst_stride, uint32_t src_stride,
++	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh);
+ int sweet_gpu_map_user(uint64_t *iova_out, const uint64_t *pages, uint32_t npages, uint32_t page_size);
+ int sweet_gpu_submit_user(uint64_t ib_iova, uint32_t dwords, uint32_t timeout_ms, uint32_t *fence_out);
+ 
+@@ -485,6 +488,7 @@ gpu_recover_locked(const char *why)
+ #define SSPP_VIG(n)     (MDP + 0x5000 + 0x2000ULL * (n))
+ #define SSPP_YSTRIDE0   0x24
+ #define CTL0_FLUSH      (MDP + 0x2000 + 0x18)
++#define CTL0_START      (MDP + 0x2000 + 0x1c)
+ 
+ /* ABL scans out through VIG0 + VIG1 (540 columns each); autorefresh picks a flushed change up. */
+ void
+@@ -493,7 +497,15 @@ sweet_gpu_panel_stride(uint32_t stride)
+ 	a6_wr(SSPP_VIG(0) + SSPP_YSTRIDE0, stride);
+ 	a6_wr(SSPP_VIG(1) + SSPP_YSTRIDE0, stride);
+ 	a6_wr(CTL0_FLUSH, 0x3);
+-	a6_log("panel stride %u\n", stride);
++	/* 0332: optional CTL_START kick + register read-back for the direct path. */
++	uint32_t kick = 0;
++	(void)PE_parse_boot_argn("sweetfb_gpukick", &kick, sizeof(kick));
++	if (kick) {
++		a6_wr(CTL0_START, 0x1);
++	}
++	a6_log("panel stride %u (rb vig0=%08x vig1=%08x flush=%08x start=%08x kick=%u)\n", stride,
++	    a6_rd(SSPP_VIG(0) + SSPP_YSTRIDE0), a6_rd(SSPP_VIG(1) + SSPP_YSTRIDE0),
++	    a6_rd(CTL0_FLUSH), a6_rd(CTL0_START), kick);
+ }
+ 
+ /* ---- surfaces ---- */
+@@ -659,6 +671,22 @@ gpudiag_flags(void)
+ 	return flags;
+ }
+ 
++/* 0332: staging mode (boot-arg sweetfb_gpustage=1). The GPU blits into the pool's 4352-pitch
++ * staging image, then the CPU copies the presented rectangle row by row into the panel buffer
++ * at its original ABL pitch (4320), so the DPU keeps scanning the stride it already uses. */
++int
++sweet_gpu_stage_enabled(void)
++{
++	static int stage = -1;
++	if (stage < 0) {
++		uint32_t v = 0;
++		(void)PE_parse_boot_argn("sweetfb_gpustage", &v, sizeof(v));
++		stage = v ? 1 : 0;
++		a6_log("GPUDIAG gpustage=%d\n", stage);
++	}
++	return stage;
++}
++
+ /*
+  * Blit the mapped surface's rectangle (sx, sy, sw, sh) scaled onto the
+  * destination rectangle (dx, dy, dw, dh) of the panel (rows of fb_pitch
+@@ -712,7 +740,8 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 	struct a6_blit frame = {
+ 		.src_iova = SLOT_IOVA(s) + offset, .src_w = w, .src_h = h, .src_pitch = pitch,
+ 		.sx = sx, .sy = sy, .sw = sw, .sh = sh,
+-		.dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch,
++		.dst_iova = sweet_gpu_stage_enabled() ? (A6_GVA_POOL + DISPLAY_STAGE_OFF) : A6_GVA_FB,
++		.dst_pitch = fb_pitch,
+ 		.dx = dx, .dy = dy, .dw = dw, .dh = dh, .filter = !(diag & 1u),
+ 	};
+ 	{
+@@ -737,7 +766,8 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 		dim = 255;
+ 	}
+ 	uint32_t n = 0;
+-	if (dim > 0) {
++	bool stage = sweet_gpu_stage_enabled() != 0;
++	if (dim > 0 || stage) {
+ 		/*
+ 		 * Tear-free AMOLED software dimming: scale into DISPLAY_STAGE_OFF, blend the
+ 		 * translucent black dim tile (and optional rounded-corner mattes) off-screen,
+@@ -753,6 +783,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 		struct a6_blit sframe = frame;
+ 		sframe.dst_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF;
+ 		n += a6_blit_ib(&gpu, &sframe, ib + n);
++		if (dim > 0) {
+ 		struct a6_blit dim_blit = {
+ 			.src_iova = A6_GVA_POOL + DISPLAY_DIM_OFF + (uint64_t)dim * DISPLAY_DIM_STRIDE,
+ 			.src_w = DISPLAY_DIM_TILE, .src_h = DISPLAY_DIM_TILE, .src_pitch = DISPLAY_DIM_PITCH,
+@@ -762,6 +793,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 			.blend = true,
+ 		};
+ 		n += a6_blit_ib(&gpu, &dim_blit, ib + n);
++		}
+ 		if (ext) {
+ 			uint32_t top = frame.dy, bottom = frame.dy + frame.dh - ext;
+ 			for (uint32_t corner = 0; corner < 4; corner++) {
+@@ -778,14 +810,16 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 				n += a6_blit_ib(&gpu, &matte, ib + n);
+ 			}
+ 		}
+-		struct a6_blit copy_all = {
+-			.src_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF,
+-			.src_w = panel_w, .src_h = panel_h, .src_pitch = fb_pitch,
+-			.sx = frame.dx, .sy = frame.dy, .sw = frame.dw, .sh = frame.dh,
+-			.dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch,
+-			.dx = frame.dx, .dy = frame.dy, .dw = frame.dw, .dh = frame.dh,
+-		};
+-		n += a6_blit_ib(&gpu, &copy_all, ib + n);
++		if (!stage) {
++			struct a6_blit copy_all = {
++				.src_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF,
++				.src_w = panel_w, .src_h = panel_h, .src_pitch = fb_pitch,
++				.sx = frame.dx, .sy = frame.dy, .sw = frame.dw, .sh = frame.dh,
++				.dst_iova = A6_GVA_FB, .dst_pitch = fb_pitch,
++				.dx = frame.dx, .dy = frame.dy, .dw = frame.dw, .dh = frame.dh,
++			};
++			n += a6_blit_ib(&gpu, &copy_all, ib + n);
++		}
+ 	} else if (ext) {
+ 		if (display_mask_radius != corner_radius) {
+ 			display_mask_build(corner_radius, ext);
+@@ -850,6 +884,10 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 		present_fence[k] = a6_submit_ib_async(&gpu, a6_pool_va(PRESENT_IB(k)), n, 100);
+ 		gpu_owner_locked(present_fence[k], 0);
+ 		rc = present_fence[k] ? 0 : -1;
++		if (rc == 0 && stage) {
++			/* 0332: the CPU copies the stage to the panel right after this returns. */
++			rc = present_wait_locked(k, "present-stage");
++		}
+ 		present_next++;
+ 	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+@@ -873,6 +911,29 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 	return rc;
+ }
+ 
++/* 0332: copy the GPU-rendered rectangle out of the staging image (src_stride pitch in the pool)
++ * into the CPU-visible panel buffer (dst_stride). Invalidates the stage lines first: the GPU
++ * wrote memory, any CPU cache line still holding the pool's old contents must go. */
++void
++sweet_gpu_stage_copy(uintptr_t dst, uint32_t dst_stride, uint32_t src_stride,
++	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh)
++{
++	if (!dst || !sweet_gpu_stage_enabled() || !pool_kva || dw == 0 || dh == 0 ||
++	    dx + dw > panel_w || dy + dh > panel_h || dst_stride < panel_w * 4 ||
++	    src_stride < panel_w * 4) {
++		return;
++	}
++	uint8_t *stagep = (uint8_t *)(pool_kva + DISPLAY_STAGE_OFF);
++	uint8_t *dstp = (uint8_t *)dst;
++	uint64_t first = (uint64_t)dy * src_stride + (uint64_t)dx * 4;
++	uint64_t last = (uint64_t)(dy + dh - 1) * src_stride + (uint64_t)(dx + dw) * 4;
++	flush_dcache64((addr64_t)(uintptr_t)(stagep + first), (unsigned)(last - first), FALSE);
++	for (uint32_t y = 0; y < dh; y++) {
++		uint64_t off = (uint64_t)(dy + y) * src_stride + (uint64_t)dx * 4;
++		memcpy(dstp + (uint64_t)(dy + y) * dst_stride + (uint64_t)dx * 4, stagep + off, (size_t)dw * 4);
++	}
++}
++
+ /* ---- buffers and submissions for Metal (iokit/Kernel/arm/SweetAccelerator.cpp) ---- */
+ 
+ #define USER_VA_BASE    0x200000000ULL  /* above the surface slots */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 647c185..e2d89e7 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -51,6 +51,9 @@ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint
+ 	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh,
+ 	uint32_t *out_dx, uint32_t *out_dy, uint32_t *out_dw, uint32_t *out_dh);
+ void sweet_gpu_panel_stride(uint32_t stride);
++int sweet_gpu_stage_enabled(void);
++void sweet_gpu_stage_copy(uintptr_t dst, uint32_t dst_stride, uint32_t src_stride,
++	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh);
+ void sweet_gpu_panel_size(uint32_t w, uint32_t h);
+ extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+ extern volatile uint32_t sweet_backlight_alpha;
+@@ -9106,17 +9109,22 @@ AppleCLCD::presentGPU(const uint8_t *rec)
+ 		s->release();
+ 		return gpu_fallback(6, "GPU mapping failed");
+ 	}
++	bool stage = sweet_gpu_stage_enabled() != 0;
++	uint32_t gpu_stride = sweet_fb_gpustride ? sweet_fb_gpustride : SWEET_FB_GPU_ROWBYTES;
+ 	if (!fGPU) {
+-		uint32_t stride = sweet_fb_gpustride ? sweet_fb_gpustride : SWEET_FB_GPU_ROWBYTES;
+ 		IOLockLock(fLock);
+-		sweet_gpu_panel_stride(stride);
+-		fRowBytes = stride;
+-		if (!sweet_fb_nobzero) {
+-			bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
++		if (!stage) {
++			/* 0332: direct mode only -- switch the DPU scanout stride to the GPU pitch. */
++			sweet_gpu_panel_stride(gpu_stride);
++			fRowBytes = gpu_stride;
++			if (!sweet_fb_nobzero) {
++				bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
++			}
+ 		}
+ 		fGPU = true;
+ 		IOLockUnlock(fLock);
+-		IOLog("SWEET FB: GPU present stride %u (arg %u, nobzero %d)\n", stride, sweet_fb_gpustride, sweet_fb_nobzero);
++		IOLog("SWEET FB: GPU present stage=%d stride %u (arg %u, nobzero %d)\n", (int)stage,
++		    stage ? gpu_stride : fRowBytes, sweet_fb_gpustride, sweet_fb_nobzero);
+ 	}
+ 	static int always_clean = -1;
+ 	if (always_clean < 0) {
+@@ -9135,7 +9143,7 @@ AppleCLCD::presentGPU(const uint8_t *rec)
+ 	}
+ 	uint32_t odx = 0, ody = 0, odw = 0, odh = 0;
+ 	int rc = sweet_gpu_present(slot, kva, s->offset, s->width, s->height, s->bytesPerRow,
+-	    fRowBytes, fCornerRadius, (uint32_t)sx, (uint32_t)sy, (uint32_t)sw, (uint32_t)sh,
++	    stage ? gpu_stride : fRowBytes, fCornerRadius, (uint32_t)sx, (uint32_t)sy, (uint32_t)sw, (uint32_t)sh,
+ 	    (uint32_t)dx, (uint32_t)dy, (uint32_t)w, (uint32_t)h, &odx, &ody, &odw, &odh);
+ 	if (rc) {
+ 		static uint32_t rdn;
+@@ -9151,6 +9159,10 @@ AppleCLCD::presentGPU(const uint8_t *rec)
+ 	if (rc) {
+ 		return gpu_fallback(7, "GPU blit failed");
+ 	}
++	if (stage) {
++		/* 0332: GPU wrote the pool stage; copy the rectangle into the panel buffer at fRowBytes. */
++		sweet_gpu_stage_copy((uintptr_t)fPixels, fRowBytes, gpu_stride, odx, ody, odw, odh);
++	}
+ 	sweet_display_fit_x = (int)odx;
+ 	sweet_display_fit_y = (int)ody;
+ 	sweet_display_fit_w = (int)odw;

@@ -1,0 +1,687 @@
+--- a/bsd/dev/sweet_camera_preview.h
++++ b/bsd/dev/sweet_camera_preview.h
+@@ -3,8 +3,9 @@
+  * Cold-read backend adapted from yfl520/hackios-raphael's
+  * hakios.raphael-preview.h: every read powers the IMX586, runs one bounded
+  * RAW10 frame capture through PHY0/CSID0/RDI0/IFE0/SMMU, powers down, and
+- * returns the header plus RAW10 pixels. Front sensor, persistent session,
+- * and pop-up motor paths are intentionally omitted.
++ * returns the header plus RAW10 pixels. With boot-arg cam_session=1 a persistent
++ * worker keeps sensor/PHY/CSID/IFE/SMMU streaming into three reserved slots
++ * instead. Front sensor, actuator, and pop-up motor paths are intentionally omitted.
+  */
+ #include "sweet_camera_abi.h"
+ 
+@@ -27,6 +28,11 @@
+ 	return ns / 1000000ull;
+ }
+ 
++#include "sweet_camera_queue.h"
++#include "sweet_camera_content.h"
++#include "sweet_camera_rear-engine.h"
++#include "sweet_camera_session.h"
++
+ struct raphael_preview_shot {
+ 	struct raphael_sensor sensor;
+ 	bool retain;
+@@ -102,13 +108,18 @@
+ 		say("raphael-camera: no contiguous memory for preview pool\n");
+ 		return false;
+ 	}
+-	if (!frames_alloc(4000, 3000, RAW10_STRIDE(4000), 1)) {
++	(void)raphael_session_init();
++	if (!raphael_session_enabled && !frames_alloc(4000, 3000, RAW10_STRIDE(4000), 1)) {
+ 		return false;
+ 	}
+ 	camdev_make();
+ 	raphael_preview_ready = camdev_made;
+-	say("raphael-camera: rear live-read preview %s; fresh RAW per read, bounded warmup, low frame rate\n",
+-	    raphael_preview_ready ? "registered" : "FAILED");
++	if (raphael_session_enabled)
++		say("raphael-camera: rear live-read preview %s; persistent session (cam_session=1), three slots\n",
++		    raphael_preview_ready ? "registered" : "FAILED");
++	else
++		say("raphael-camera: rear live-read preview %s; fresh RAW per read, bounded warmup, low frame rate\n",
++		    raphael_preview_ready ? "registered" : "FAILED");
+ 	say("raphael-camera: preview warmup=%u\n", raphael_frame_warmup);
+ 	return raphael_preview_ready;
+ }
+@@ -164,6 +175,10 @@
+ 		lck_mtx_unlock(&raphael_preview_lock);
+ 		return EIO;
+ 	}
++	if (raphael_session_enabled) {
++		lck_mtx_unlock(&raphael_preview_lock);
++		return raphael_session_read(uio);
++	}
+ 	user_ssize_t request = uio_resid(uio);
+ 	struct hakios_camera_frame f = { 0 };
+ 	struct raphael_preview_shot p = { 0 };
+@@ -281,6 +296,7 @@
+ 		raphael_preview_frame = length;
+ 		raphael_preview_lines = c.a < 4 ? 4 : c.a > length - 48 ? length - 48 : c.a;
+ 		raphael_preview_gain = c.b < 288 ? 288 : c.b > 4096 ? 4096 : c.b;
++		if (raphael_session_enabled) raphael_session_pending = true;
+ 	} else if (c.command == HAKIOS_CAMERA_SENSOR) {
+ 		if ((c.b == ~0u || c.b == 0) && c.a == 1) error = 0;
+ 		else error = ENODEV;
+@@ -298,17 +314,27 @@
+ static int
+ camdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
+-	if (broken) return EIO;
++	lck_mtx_lock(&raphael_preview_lock);
++	if (broken) {
++		lck_mtx_unlock(&raphael_preview_lock);
++		return EIO;
++	}
+ 	ios_open = true;
+ 	raphael_preview_held = false;
++	wakeup(&raphael_session_wanted);
++	lck_mtx_unlock(&raphael_preview_lock);
+ 	return 0;
+ }
+ 
+ static int
+ camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
++	lck_mtx_lock(&raphael_preview_lock);
+ 	ios_open = false;
+ 	raphael_preview_held = false;
++	wakeup(&raphael_session_wanted);
++	wakeup(&raphael_session_queue);
++	lck_mtx_unlock(&raphael_preview_lock);
+ 	return 0;
+ }
+ 
+diff --git a/bsd/dev/sweet_camera_queue.h b/bsd/dev/sweet_camera_queue.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_queue.h
+@@ -0,0 +1,82 @@
++/* Three-slot SOF/WM_DONE frame queue for the persistent raphael rear session.
++ * All calls hold raphael_preview_lock; no MMIO or allocation here.
++ */
++#ifndef SWEET_CAMERA_QUEUE_INCLUDED
++#define SWEET_CAMERA_QUEUE_INCLUDED
++#define RAPHAEL_SLOTS 3
++enum { RQ_FREE, RQ_WRITING, RQ_QUEUED, RQ_READY, RQ_READING };
++struct raphael_queue_slot {
++	unsigned state;
++	uint64_t sequence, time;
++	uint32_t lines, gain, length;
++};
++struct raphael_queue {
++	struct raphael_queue_slot slot[RAPHAEL_SLOTS];
++	int writing, queued;
++	uint64_t completed, given, overwritten;
++};
++
++static void
++raphael_queue_init(struct raphael_queue *q)
++{
++	bzero(q, sizeof(*q));
++	q->writing = 0; q->queued = 0;
++	q->slot[0].state = RQ_QUEUED;
++}
++
++static bool
++raphael_queue_done(struct raphael_queue *q, uint64_t time,
++    uint32_t lines, uint32_t gain, uint32_t length, unsigned warmup)
++{
++	struct raphael_queue_slot *s = &q->slot[q->writing];
++	q->completed++;
++	/* No SOF seen or no next address: the writer may reuse this place.
++	 * Never let a reader see such a buffer. */
++	if (q->writing == q->queued || s->state != RQ_WRITING) return false;
++	s->sequence = q->completed; s->time = time;
++	s->lines = lines; s->gain = gain; s->length = length;
++	s->state = q->completed >= warmup ? RQ_READY : RQ_FREE;
++	return s->state == RQ_READY;
++}
++
++/* Return next slot to program. A queued slot can never be read. */
++static int
++raphael_queue_sof(struct raphael_queue *q)
++{
++	if (q->queued < 0) return -1;
++	if (q->slot[q->queued].state != RQ_QUEUED) return -1;
++	q->writing = q->queued; q->queued = -1;
++	q->slot[q->writing].state = RQ_WRITING;
++	int next = -1;
++	for (unsigned i = 0; i < RAPHAEL_SLOTS; i++) {
++		if ((int)i == q->writing || q->slot[i].state == RQ_READING) continue;
++		if (next < 0 || q->slot[i].sequence < q->slot[next].sequence) next = (int)i;
++	}
++	if (next < 0) return -1;
++	if (q->slot[next].state == RQ_READY) q->overwritten++;
++	q->slot[next].state = RQ_QUEUED;
++	q->queued = next;
++	return next;
++}
++
++static int
++raphael_queue_take(struct raphael_queue *q)
++{
++	int take = -1;
++	for (unsigned i = 0; i < RAPHAEL_SLOTS; i++) {
++		if (q->slot[i].state != RQ_READY || q->slot[i].sequence <= q->given) continue;
++		if (take < 0 || q->slot[i].sequence > q->slot[take].sequence) take = (int)i;
++	}
++	if (take >= 0) {
++		q->slot[take].state = RQ_READING; q->given = q->slot[take].sequence;
++	}
++	return take;
++}
++
++static void
++raphael_queue_release(struct raphael_queue *q, unsigned index)
++{
++	if (index < RAPHAEL_SLOTS && q->slot[index].state == RQ_READING)
++		q->slot[index].state = RQ_FREE;
++}
++#endif
+diff --git a/bsd/dev/sweet_camera_content.h b/bsd/dev/sweet_camera_content.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_content.h
+@@ -0,0 +1,39 @@
++/* Exact byte counts, eight bytes at a time with scalar integer operations.
++ * No SIMD/FPU state in kernel context, no sampling of the RAW frame. */
++#ifndef SWEET_CAMERA_CONTENT_H
++#define SWEET_CAMERA_CONTENT_H
++struct raphael_content_counts { unsigned zero, written_rows; };
++
++static unsigned
++raphael_zero_bytes(uint64_t word)
++{
++	const uint64_t low = 0x7f7f7f7f7f7f7f7full;
++	/* The low-seven-bit additions cannot carry into adjacent bytes. Unlike
++	 * (x-0x0101...) & ~x, this mask has no false positives after a zero byte. */
++	uint64_t high = ~(((word & low) + low) | word | low);
++	return (unsigned)(((high >> 7) * 0x0101010101010101ull) >> 56);
++}
++
++static struct raphael_content_counts
++raphael_content_count(const uint8_t *raw, unsigned stride, unsigned rows,
++    unsigned row_bytes, unsigned minimum_written)
++{
++	struct raphael_content_counts result = {0};
++	for (unsigned y = 0; y < rows; y++) {
++		const uint8_t *line = raw + (size_t)y * stride;
++		unsigned written = 0, x = 0;
++		for (; x + 8 <= row_bytes; x += 8) {
++			uint64_t word;
++			__builtin_memcpy(&word, line + x, sizeof(word));
++			result.zero += raphael_zero_bytes(word);
++			written += 8 - raphael_zero_bytes(word ^ 0xa5a5a5a5a5a5a5a5ull);
++		}
++		for (; x < row_bytes; x++) {
++			result.zero += line[x] == 0;
++			written += line[x] != 0xa5;
++		}
++		result.written_rows += written > minimum_written;
++	}
++	return result;
++}
++#endif
+diff --git a/bsd/dev/sweet_camera_rear-engine.h b/bsd/dev/sweet_camera_rear-engine.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_rear-engine.h
+@@ -0,0 +1,133 @@
++/* Persistent rear capture engine for raphael: holds SMMU, IFE, CSID, bridge
++ * and saved register state across frames so the sensor stays streaming.
++ * Setup/teardown mirrors sweet_camera_frame.h's verified single-shot path.
++ */
++#ifndef SWEET_CAMERA_REAR_ENGINE_H
++#define SWEET_CAMERA_REAR_ENGINE_H
++enum { RAPHAEL_REAR_REG_COUNT = sizeof(raphael_frame_registers) / sizeof(raphael_frame_registers[0]) };
++struct raphael_rear_engine {
++	vm_offset_t gc, tables;
++	uint64_t root_pa;
++	vm_size_t table_alloc;
++	struct raphael_frame_reg saved[RAPHAEL_REAR_REG_COUNT];
++	uint32_t bridge_saved[2];
++	bool bridge_dirty[2], path_dirty, locked, ok;
++	bool stopped, paths_clean, mmu_clean, bridge_clean;
++	struct raphael_smmu mmu;
++};
++
++static bool
++raphael_rear_engine_map(struct raphael_rear_engine *e, vm_offset_t buffer, uint64_t buffer_bytes,
++    uint32_t first_address, uint32_t frame_bytes)
++{
++	e->stopped = e->paths_clean = e->mmu_clean = e->bridge_clean = true;
++	e->gc = raphael_camera_map(0x00100000, 0x10000);
++	csid = raphael_camera_map(CSID_PHYS, 0x1000);
++	ife = raphael_camera_map(IFE_PHYS, 0x4000);
++	if (!e->gc || !csid || !ife || !hakios_raphael_camera_data_ready()) return false;
++	/* Reset-done masks alone (top31, bus0 bit0) are idle reset defaults.
++	 * Save/mask/restore these; all DMA/other IRQ ownership stays refused. */
++	if ((rd(csid + 0x600) & 1) || (rd(ife + IFE_IRQ_MASK0) & ~0x80000000u) || rd(ife + IFE_IRQ_MASK1) ||
++	    (rd(ife + 0x2044) & ~1u) || rd(ife + 0x2048) || rd(ife + 0x204c) ||
++	    rd(csid + 0x24) || rd(csid + 0x74) || (rd(ife + 0x2210) & 1)) {
++		say("raphael-camera: frame preflight busy TPG=%#x IFE-mask=%#x/%#x BUS-mask=%#x/%#x/%#x CSID-mask=%#x/%#x WMheader=%#x\n",
++		    rd(csid + 0x600), rd(ife + IFE_IRQ_MASK0), rd(ife + IFE_IRQ_MASK1),
++		    rd(ife + 0x2044), rd(ife + 0x2048), rd(ife + 0x204c),
++		    rd(csid + 0x24), rd(csid + 0x74), rd(ife + 0x2210));
++		return false;
++	}
++	for (unsigned i = 0; i < 4; i++)
++		if ((rd(ife + 0x2208 + 0x100 * i) & 1) ||
++		    (rd(csid + 0x200 + 0x100 * i) & 0x80000000u) ||
++		    rd(csid + 0x34 + 0x10 * i)) {
++			say("raphael-camera: frame preflight WM/RDI%u busy cfg=%#x/%#x mask=%#x\n",
++			    i, rd(ife + 0x2208 + 0x100 * i), rd(csid + 0x200 + 0x100 * i),
++			    rd(csid + 0x34 + 0x10 * i));
++			return false;
++		}
++	for (unsigned i = 0; i < RAPHAEL_REAR_REG_COUNT; i++) {
++		e->saved[i].vfe = raphael_frame_registers[i].vfe;
++		e->saved[i].offset = raphael_frame_registers[i].offset;
++		e->saved[i].saved = rd((e->saved[i].vfe ? ife : csid) + e->saved[i].offset);
++	}
++	e->bridge_saved[0] = rd(e->gc + 0xb030);
++	e->bridge_saved[1] = rd(e->gc + 0xb034);
++	e->ok = true;
++	unsigned count = 2 + (unsigned)((buffer_bytes + 0x1fffff) >> 21);
++	e->table_alloc = round_page(count * 4096);
++	uint64_t physical[RAPHAEL_MAX_TABLE_PAGES] = {0};
++	if (count > RAPHAEL_MAX_TABLE_PAGES ||
++	    kmem_alloc(kernel_map, &e->tables, e->table_alloc, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) e->ok = false;
++	if (e->ok) {
++		for (unsigned i = 0; i < count; i++) physical[i] = kvtophys(e->tables + 4096 * i);
++		e->ok = raphael_camera_pages((uint64_t *)e->tables, count * 4096, physical, count,
++		    kvtophys(buffer), buffer_bytes);
++	}
++	if (e->ok) {
++		raphael_frame_cache(e->tables, e->table_alloc, 1);
++		lck_mtx_lock(&hakios_smmu_lock); e->locked = true;
++		e->root_pa = physical[0];
++		e->ok = raphael_smmu_begin(&e->mmu, physical[0]);
++	}
++	for (unsigned i = 0; i < 2 && e->ok; i++) {
++		vm_offset_t at = e->gc + 0xb030 + 4 * i;
++		/* Preserve an already enabled bridge; only undo our own enables. */
++		if (!(e->bridge_saved[i] & 1)) {
++			e->bridge_dirty[i] = true;
++			wr(at, rd(at) | 1); __sync_synchronize();
++		}
++		e->ok = raphael_clock_wait(at, 0x80000001u, 1);
++	}
++	if (e->ok) {
++		/* Mark before invoking existing helpers, including partial setup. */
++		e->path_dirty = true; csid_running = ife_running = true;
++		e->ok = blk_put(ife, "IFE reset-mask", IFE_IRQ_MASK0, 0, true) &&
++		    blk_put(ife, "IFE bus reset-mask", 0x2044, 0, true) &&
++		    csid_config(0, 4, 0x3210, 0, 4000, 3000, false) &&
++		    ife_config(first_address, frame_bytes, 0);
++	}
++	return e->ok;
++}
++
++static bool
++raphael_rear_engine_end(struct raphael_rear_engine *e, bool stopped)
++{
++	e->stopped = stopped;
++	if (e->path_dirty) {
++		spin_us(40000);
++		show_paths("Raphael DMA end");
++		paths_down();
++		e->paths_clean = e->stopped && !rd(ife + WM0_CFG) &&
++		    !(rd(csid + CSID_RDI0_CFG0) & 0x80000000u) &&
++		    wait_reg(csid, CSID_RDI0_STATUS, 1, 1, 100000);
++		if (e->paths_clean) for (unsigned i = RAPHAEL_REAR_REG_COUNT; i--;) {
++			vm_offset_t base = e->saved[i].vfe ? ife : csid;
++			/* All saved enables were preflighted inactive. */
++			if (!blk_put(base, e->saved[i].vfe ? "IFE restore" : "CSID restore",
++			    e->saved[i].offset, e->saved[i].saved, true)) e->paths_clean = false;
++		}
++		wr(ife + IFE_REG_UPDATE, 2); __sync_synchronize();
++	}
++	if (e->locked) {
++		e->mmu_clean = e->paths_clean && e->stopped && raphael_smmu_end(&e->mmu);
++		if (e->mmu_clean) {
++			lck_mtx_unlock(&hakios_smmu_lock);
++			e->locked = false;
++		}
++	}
++	if (e->mmu_clean && e->paths_clean && e->stopped) {
++		for (unsigned i = 2; i--;) if (e->bridge_dirty[i]) {
++			vm_offset_t at = e->gc + 0xb030 + 4 * i;
++			wr(at, (rd(at) & ~1u) | (e->bridge_saved[i] & 1)); __sync_synchronize();
++			if (!raphael_clock_wait(at, 0x80000001u, 0x80000000u)) e->bridge_clean = false;
++		}
++	}
++	bool clean = e->stopped && e->paths_clean && e->mmu_clean && e->bridge_clean;
++	if (clean && e->tables) {
++		kmem_free(kernel_map, e->tables, e->table_alloc);
++		e->tables = 0; e->table_alloc = 0;
++	}
++	return clean;
++}
++#endif
+diff --git a/bsd/dev/sweet_camera_session.h b/bsd/dev/sweet_camera_session.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_session.h
+@@ -0,0 +1,317 @@
++/* Persistent raphael rear IMX586 session (boot-arg cam_session=1).
++ * A kernel worker keeps power/clocks/PHY/CSID/IFE/SMMU and the sensor streaming
++ * and writes frames round-robin into three reserved RAW10 slots. Reads copy one
++ * complete slot while capture continues; HAKIOS_CAMERA_EXPOSURE updates apply
++ * two frames later without stopping the stream.
++ */
++#ifndef SWEET_CAMERA_SESSION_H
++#define SWEET_CAMERA_SESSION_H
++#define RAPHAEL_RAW_BYTES (5008u * 3000u)
++#define RAPHAEL_SLOT_BYTES (round_page(RAPHAEL_RAW_BYTES) + PAGE_SIZE)
++#define RAPHAEL_FRAME_TIMEOUT_MS 1500
++extern kern_return_t thread_terminate(thread_t thread);
++
++static bool raphael_session_enabled, raphael_session_pending;
++static bool raphael_session_wanted, raphael_session_active;
++static bool raphael_session_streaming, raphael_session_reading, raphael_session_copying;
++static volatile bool raphael_session_exit;
++static uint64_t raphael_session_last_read, raphael_session_delivered, raphael_session_number;
++static vm_offset_t raphael_session_pool;
++static vm_size_t raphael_session_bytes;
++static struct raphael_queue raphael_session_queue;
++static unsigned raphael_session_content_drops;
++static struct {
++	struct raphael_sensor sensor;
++	struct raphael_rear_engine engine;
++	struct raphael_capture_clocks clocks;
++	struct raphael_phy phy;
++	bool retain;
++} raphael_session_hw;
++
++static bool
++raphael_session_controls(struct raphael_sensor *s, struct raphael_i2c_bus *bus,
++    uint32_t lines, uint32_t gain, uint32_t length)
++{
++	uint16_t code = (uint16_t)(1024u - 262144u / gain);
++	const struct { uint16_t address, value; } controls[] = {
++		{ 0x340, (uint16_t)length }, { 0x202, (uint16_t)lines }, { 0x204, code }
++	};
++	bool ok = raphael_sensor_apply(s, bus, R586_HOLDON);
++	for (unsigned i = 0; i < 3 && ok; i++)
++		ok = raphael_sensor_write(bus, controls[i].address, controls[i].value >> 8) &&
++		    raphael_sensor_write(bus, controls[i].address + 1, controls[i].value & 255);
++	bool released = raphael_sensor_apply(s, bus, R586_HOLDOFF);
++	if (!ok || !released) return false;
++	for (unsigned i = 0; i < 3; i++) {
++		uint8_t v[2] = { 0 };
++		if (!raphael_sensor_read(bus, controls[i].address, v, 2) ||
++		    ((unsigned)v[0] << 8 | v[1]) != controls[i].value) return false;
++	}
++	return true;
++}
++
++static bool
++raphael_session_run(struct raphael_i2c_bus *bus, __unused void *opaque)
++{
++	struct raphael_sensor *sensor = &raphael_session_hw.sensor;
++	struct raphael_rear_engine *engine = &raphael_session_hw.engine;
++	engine->stopped = engine->paths_clean = engine->mmu_clean = engine->bridge_clean = true;
++	uint32_t lines, gain, length, next_lines, next_gain, next_length;
++	uint64_t apply_from = 0, began = ios_ms(), last_frame = began;
++	lck_mtx_lock(&raphael_preview_lock);
++	lines = raphael_preview_lines; gain = raphael_preview_gain; length = raphael_preview_frame;
++	next_lines = lines; next_gain = gain; next_length = length;
++	raphael_session_pending = false;
++	raphael_queue_init(&raphael_session_queue);
++	lck_mtx_unlock(&raphael_preview_lock);
++	memset((void *)raphael_session_pool, 0xa5, raphael_session_bytes);
++	raphael_frame_cache(raphael_session_pool, raphael_session_bytes, 0);
++	bool ok = raphael_sensor_prepare(sensor, bus) &&
++	    raphael_session_controls(sensor, bus, lines, gain, length) &&
++	    raphael_capture_clocks_begin(&raphael_session_hw.clocks) &&
++	    raphael_phy_begin(&raphael_session_hw.phy) &&
++	    raphael_rear_engine_map(engine, raphael_session_pool, raphael_session_bytes,
++	        FRAME_ADDRESSES, RAPHAEL_RAW_BYTES);
++	uint32_t crc = ok ? rd(csid + CSID_CSI2_RX_CRC) : 0;
++	if (ok) {
++		wr(ife + IFE_IRQ_CLEAR0, RDI0_SOF); wr(ife + IFE_IRQ_GLOBAL_CLEAR, 1);
++		wr(ife + BUS_IRQ_CLEAR1, WM0_DONE); wr(ife + BUS_IRQ_GLOBAL_CLEAR, 1);
++		__sync_synchronize();
++		ok = !(rd(ife + BUS_IRQ_STATUS1) & WM0_DONE) && raphael_sensor_start(sensor, bus);
++	}
++	lck_mtx_lock(&raphael_preview_lock);
++	raphael_session_streaming = ok;
++	lck_mtx_unlock(&raphael_preview_lock);
++	wakeup(&raphael_session_queue);
++	say("raphael-camera: session=%llu start=%u, persistent sensor/PHY, three reserved slots; setup=%llu ms\n",
++	    raphael_session_number, ok, ios_ms() - began);
++	last_frame = ios_ms();
++	while (ok) {
++		delay_for_interval(1, NSEC_PER_MSEC);
++		uint64_t now = ios_ms();
++		lck_mtx_lock(&raphael_preview_lock);
++		bool end = raphael_session_exit || !ios_open || broken ||
++		    (!raphael_session_copying && now - raphael_session_last_read > 3000);
++		lck_mtx_unlock(&raphael_preview_lock);
++		if (end) break;
++		if (now - last_frame > RAPHAEL_FRAME_TIMEOUT_MS) {
++			say("raphael-camera: session=%llu frame timeout\n", raphael_session_number);
++			ok = false;
++			break;
++		}
++		uint32_t top = rd(ife + IFE_IRQ_STATUS0), bus_irq = rd(ife + BUS_IRQ_STATUS1);
++		if ((rd(engine->mmu.cb + 0x58) & 0xc00001feu) || rd(ife + IFE_VIOLATION_STATUS) ||
++		    rd(csid + CSID_CSI2_RX_CRC) != crc) {
++			say("raphael-camera: session=%llu fault mmu=%#x violation=%#x crc=%u/%u\n",
++			    raphael_session_number, rd(engine->mmu.cb + 0x58),
++			    rd(ife + IFE_VIOLATION_STATUS), rd(csid + CSID_CSI2_RX_CRC), crc);
++			ok = false;
++			break;
++		}
++		if (!(top & RDI0_SOF) && !(bus_irq & WM0_DONE)) continue;
++		/* Publish only complete frames with the expected CSI packet length. */
++		if ((bus_irq & WM0_DONE) &&
++		    (rd(csid + CSID_RDI0_BYTES_PING) != 15000000 ||
++		    (raphael_session_queue.completed > 0 && rd(csid + CSID_RDI0_BYTES_PONG) != 15000000))) {
++			say("raphael-camera: session=%llu packet length ping=%u pong=%u\n",
++			    raphael_session_number, rd(csid + CSID_RDI0_BYTES_PING),
++			    rd(csid + CSID_RDI0_BYTES_PONG));
++			ok = false;
++			break;
++		}
++		wr(ife + IFE_IRQ_CLEAR0, top & RDI0_SOF); wr(ife + IFE_IRQ_GLOBAL_CLEAR, 1);
++		wr(ife + BUS_IRQ_CLEAR1, bus_irq & WM0_DONE); wr(ife + BUS_IRQ_GLOBAL_CLEAR, 1);
++		__sync_synchronize();
++		lck_mtx_lock(&raphael_preview_lock);
++		if (bus_irq & WM0_DONE) {
++			last_frame = now;
++			if (apply_from && raphael_session_queue.completed + 1 >= apply_from) {
++				lines = next_lines; gain = next_gain; length = next_length; apply_from = 0;
++			}
++			(void)raphael_queue_done(&raphael_session_queue, mach_absolute_time(),
++			    lines, gain, length, raphael_frame_warmup);
++		}
++		if (top & RDI0_SOF) {
++			int next = raphael_queue_sof(&raphael_session_queue);
++			if (next < 0) ok = false;
++			else {
++				wr(ife + WM0_IMAGE_ADDR,
++				    (uint32_t)(FRAME_ADDRESSES + (uint64_t)next * RAPHAEL_SLOT_BYTES));
++				wr(ife + IFE_REG_UPDATE, 2); __sync_synchronize();
++			}
++		}
++		/* One in-flight exposure update. It takes effect two frames later. */
++		bool update = ok && (bus_irq & WM0_DONE) && raphael_session_pending && !apply_from;
++		if (update) {
++			next_lines = raphael_preview_lines; next_gain = raphael_preview_gain;
++			next_length = raphael_preview_frame; raphael_session_pending = false;
++		}
++		uint64_t count = raphael_session_queue.completed;
++		lck_mtx_unlock(&raphael_preview_lock);
++		if (bus_irq & WM0_DONE) wakeup(&raphael_session_queue);
++		if (update && (next_lines != lines || next_gain != gain || next_length != length)) {
++			ok = raphael_session_controls(sensor, bus, next_lines, next_gain, next_length);
++			if (ok) apply_from = count + 2;
++		}
++		if ((bus_irq & WM0_DONE) && count % 300 == 0)
++			say("raphael-camera: session=%llu completed=%llu delivered=%llu elapsed=%llu ms gain=%u lines=%u frame-lines=%u\n",
++			    raphael_session_number, count, raphael_session_delivered, now - began,
++			    gain, lines, length);
++	}
++	/* Reader memory remains pinned; no new reader is admitted during teardown. */
++	lck_mtx_lock(&raphael_preview_lock);
++	raphael_session_streaming = false;
++	lck_mtx_unlock(&raphael_preview_lock);
++	wakeup(&raphael_session_queue);
++	bool stopped = raphael_sensor_stop(sensor, bus);
++	bool clean = raphael_rear_engine_end(engine, stopped);
++	if (clean) clean = raphael_phy_end(&raphael_session_hw.phy);
++	if (clean) clean = raphael_capture_clocks_end(&raphael_session_hw.clocks);
++	raphael_session_hw.retain = !clean;
++	say("raphael-camera: session=%llu end ok=%u stopped=%u cleanup=%u completed=%llu delivered=%llu elapsed=%llu ms\n",
++	    raphael_session_number, ok, stopped, clean, raphael_session_queue.completed,
++	    raphael_session_delivered, ios_ms() - began);
++	return ok && clean;
++}
++
++static void
++raphael_session_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	for (;;) {
++		lck_mtx_lock(&raphael_preview_lock);
++		while (!raphael_session_exit && !raphael_preview_fault &&
++		    !(ios_open && raphael_session_wanted && !raphael_session_copying)) {
++			struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
++			(void)msleep(&raphael_session_wanted, &raphael_preview_lock, PZERO,
++			    "raphael-camera-idle", &ts);
++		}
++		if (raphael_session_exit || raphael_preview_fault) {
++			lck_mtx_unlock(&raphael_preview_lock);
++			break;
++		}
++		raphael_session_wanted = false; raphael_session_active = true;
++		raphael_session_number++; raphael_session_delivered = 0;
++		bzero(&raphael_session_hw, sizeof(raphael_session_hw));
++		lck_mtx_unlock(&raphael_preview_lock);
++		uint64_t bytes = 0;
++		const uint8_t *table = sweet_camera_table(&bytes);
++		bool ok = raphael_sensor_load(&raphael_session_hw.sensor, table, bytes) &&
++		    raphael_camera_rear_probe(raphael_session_run, NULL, &raphael_session_hw.retain);
++		lck_mtx_lock(&raphael_preview_lock);
++		raphael_session_active = false; raphael_session_streaming = false;
++		if (!ok) raphael_preview_fault = true;
++		lck_mtx_unlock(&raphael_preview_lock);
++		wakeup(&raphael_session_queue);
++	}
++	thread_terminate(current_thread());
++}
++
++static bool
++raphael_session_init(void)
++{
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("cam_session", &enabled, sizeof(enabled)) || !enabled) return true;
++	raphael_session_bytes = RAPHAEL_SLOTS * RAPHAEL_SLOT_BYTES;
++	if (raphael_session_bytes > RAPHAEL_MAX_FRAME_BYTES ||
++	    kmem_alloc_contig(kernel_map, &raphael_session_pool, raphael_session_bytes, PAGE_MASK, 0, 0,
++	        KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		say("raphael-camera: persistent session pool allocation failed (%llu bytes)\n",
++		    (uint64_t)raphael_session_bytes);
++		return false;
++	}
++	thread_t thread;
++	if (kernel_thread_start(raphael_session_thread, NULL, &thread) != KERN_SUCCESS) {
++		say("raphael-camera: persistent session thread failed\n");
++		kmem_free(kernel_map, raphael_session_pool, raphael_session_bytes);
++		raphael_session_pool = 0;
++		return false;
++	}
++	thread_deallocate(thread);
++	raphael_session_enabled = true;
++	say("raphael-camera: persistent rear session enabled; pool=%llu, slot=%llu bytes\n",
++	    (uint64_t)raphael_session_bytes, (uint64_t)RAPHAEL_SLOT_BYTES);
++	return true;
++}
++
++static int
++raphael_session_read(struct uio *uio)
++{
++	int slot = -1, error = 0;
++	uint64_t began = ios_ms(), acquired = began, cached = began, checked = began, copied = began;
++	struct hakios_camera_frame f = { 0 };
++	lck_mtx_lock(&raphael_preview_lock);
++	/* Serialize readers, including time spent asleep waiting for a frame. */
++	if (raphael_session_reading) {
++		lck_mtx_unlock(&raphael_preview_lock);
++		return EBUSY;
++	}
++	raphael_session_reading = true;
++	raphael_session_last_read = began;
++	for (;;) {
++		if (!ios_open || broken || raphael_preview_fault || raphael_session_exit) { error = EIO; break; }
++		if (raphael_session_streaming) slot = raphael_queue_take(&raphael_session_queue);
++		if (slot >= 0) break;
++		if (!raphael_session_active) {
++			raphael_session_wanted = true; wakeup(&raphael_session_wanted);
++		}
++		if (ios_ms() - began > 5000) { error = EAGAIN; break; }
++		struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
++		error = msleep(&raphael_session_queue, &raphael_preview_lock, PZERO | PCATCH,
++		    "raphael-camera-frame", &ts);
++		if (error && error != EWOULDBLOCK) break;
++		error = 0; raphael_session_last_read = ios_ms();
++	}
++	if (slot >= 0) {
++		raphael_session_copying = true;
++		const struct raphael_queue_slot *p = &raphael_session_queue.slot[slot];
++		memcpy(f.magic, HAKIOS_CAMERA_MAGIC, 8); f.header_bytes = sizeof(f);
++		f.width = 4000; f.height = 3000; f.stride = 5008; f.format = 1; f.black = 64;
++		f.sequence = ++raphael_preview_sequence; f.time = p->time;
++		f.exposure_lines = p->lines; f.gain = p->gain; f.frame_lines = p->length;
++		f.line_ns = (uint32_t)(1000000000000ull / (30010ull * 3064));
++		f.gain_unity = 256; f.gain_max = 4096; f.frame_lines_min = 3064; f.frame_lines_max = 6112;
++		f.margin = 48; f.sensor = 1; f.focus = HAKIOS_CAMERA_NO_FOCUS;
++	}
++	lck_mtx_unlock(&raphael_preview_lock);
++	if (slot >= 0) {
++		vm_offset_t at = raphael_session_pool + (uint64_t)slot * RAPHAEL_SLOT_BYTES;
++		acquired = ios_ms();
++		raphael_frame_cache(at, RAPHAEL_RAW_BYTES, 2);
++		cached = ios_ms();
++		const uint8_t *raw = (const uint8_t *)at;
++		struct raphael_content_counts counts = raphael_content_count(raw, 5008, 3000, 5000, 4000);
++		checked = ios_ms();
++		/* Flat/overexposed scenes remain valid. Stale sentinel rows and zero
++		 * buffers do not reach the ISP; this read can retry without a latch. */
++		if (counts.zero >= 14000000 || counts.written_rows != 3000) {
++			if (++raphael_session_content_drops <= 3 || raphael_session_content_drops % 30 == 0)
++				say("raphael-camera: session content drop=%u zero=%u written-rows=%u; retry\n",
++				    raphael_session_content_drops, counts.zero, counts.written_rows);
++			error = EAGAIN;
++		}
++		if (!error) error = uiomove((caddr_t)&f, (int)MIN(sizeof(f), (size_t)uio_resid(uio)), uio);
++		if (!error && uio_resid(uio) > 0)
++			error = uiomove((caddr_t)at, (int)MIN((uint64_t)RAPHAEL_RAW_BYTES,
++			    (uint64_t)uio_resid(uio)), uio);
++		copied = ios_ms();
++	}
++	lck_mtx_lock(&raphael_preview_lock);
++	if (slot >= 0) {
++		raphael_queue_release(&raphael_session_queue, (unsigned)slot);
++		if (!error) raphael_session_delivered++;
++	}
++	raphael_session_reading = raphael_session_copying = false;
++	raphael_session_last_read = ios_ms();
++	if (raphael_session_wanted) wakeup(&raphael_session_wanted);
++	uint64_t delivered = raphael_session_delivered;
++	lck_mtx_unlock(&raphael_preview_lock);
++	if (!error && (delivered <= 3 || delivered % 100 == 0)) {
++		say("raphael-camera: session read=%llu seq=%llu slot=%d total=%llu ms gain=%u lines=%u\n",
++		    delivered, f.sequence, slot, ios_ms() - began, f.gain, f.exposure_lines);
++		say("raphael-camera: read phases seq=%llu wait=%llu cache=%llu content=%llu copy=%llu ms\n",
++		    f.sequence, acquired - began, cached - acquired, checked - cached, copied - checked);
++		raphael_camera_map_status(f.sequence);
++	}
++	return error;
++}
++#endif

@@ -1,0 +1,18 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 13ee83a..4fc246b 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1079,6 +1079,13 @@ stage_copy_one(uint32_t si, const struct sweet_stage_pending *sp, uintptr_t dst,
+ 		uint64_t off = (uint64_t)(dy + y) * src_stride + (uint64_t)dx * 4;
+ 		memcpy(dstp + (uint64_t)(dy + y) * dst_stride + (uint64_t)dx * 4, stagep + off, (size_t)dw * 4);
+ 	}
++	/* 0348: dst (fPixels) is the CPU-cacheable mapping the DPU scans through DRAM. memcpy leaves
++	 * the copied rows dirty in CPU cache, so the panel keeps scanning stale memory (white noise
++	 * bands / stale bottom rows) until those lines happen to evict. Clean+invalidate the copied
++	 * rectangle before the next vsync lets the DPU scan it. */
++	uint64_t dfirst = (uint64_t)dy * dst_stride + (uint64_t)dx * 4;
++	uint64_t dbytes = (uint64_t)(dh - 1) * dst_stride + (uint64_t)dw * 4;
++	flush_dcache64((addr64_t)(uintptr_t)(dstp + dfirst), (unsigned)dbytes, FALSE);
+ }
+ 
+ /* 0333: called every vsync tick (non-blocking): copy any staging frame whose fence has landed into

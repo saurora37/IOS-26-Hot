@@ -1,0 +1,190 @@
+--- a/bsd/dev/sweet_camera_preview.h
++++ b/bsd/dev/sweet_camera_preview.h
+@@ -13,6 +13,8 @@
+ static bool raphael_preview_ready, raphael_preview_fault;
+ static uint64_t raphael_preview_sequence;
+ static unsigned raphael_preview_rejections, raphael_preview_content_drops;
++static struct hakios_camera_frame raphael_preview_hold;
++static bool raphael_preview_held;
+ static uint32_t raphael_preview_lines = 3016, raphael_preview_gain = 2048, raphael_preview_frame = 3064;
+ static bool broken, ios_open, camdev_made;
+ 
+@@ -162,73 +164,95 @@
+ 		lck_mtx_unlock(&raphael_preview_lock);
+ 		return EIO;
+ 	}
+-	struct raphael_preview_shot p = {
+-		.lines = raphael_preview_lines,
+-		.gain = raphael_preview_gain,
+-		.length = raphael_preview_frame
+-	};
+-	uint64_t read_begin_ms = ios_ms();
+-	uint64_t size = 0;
+-	const uint8_t *table = sweet_camera_table(&size);
+-	bool ok = raphael_sensor_load(&p.sensor, table, size) &&
+-	    raphael_camera_rear_probe(raphael_preview_shot, &p, &p.retain);
+-	uint64_t read_end_ms = ios_ms();
+-	if (!ok) {
+-		raphael_preview_fault = true;
+-		say("raphael-camera: preview read failed; camera faulted until reboot\n");
+-		lck_mtx_unlock(&raphael_preview_lock);
+-		return EIO;
+-	}
+-	if (p.content_rejected) {
+-		if (++raphael_preview_content_drops <= 3 || raphael_preview_content_drops % 30 == 0) {
+-			say("raphael-camera: preview content drop=%u; full restoration verified, retry next read\n",
+-			    raphael_preview_content_drops);
++	user_ssize_t request = uio_resid(uio);
++	struct hakios_camera_frame f = { 0 };
++	struct raphael_preview_shot p = { 0 };
++	bool held = raphael_preview_held;
++	if (held) {
++		/* camera_test reads the 112-byte header first, then the full frame.  Serve the
++		 * full read from the capture that produced the header instead of powering the
++		 * sensor a second time for the same frame. */
++		raphael_preview_held = false;
++		f = raphael_preview_hold;
++	} else {
++		p.lines = raphael_preview_lines;
++		p.gain = raphael_preview_gain;
++		p.length = raphael_preview_frame;
++		uint64_t read_begin_ms = ios_ms();
++		uint64_t size = 0;
++		const uint8_t *table = sweet_camera_table(&size);
++		bool ok = raphael_sensor_load(&p.sensor, table, size) &&
++		    raphael_camera_rear_probe(raphael_preview_shot, &p, &p.retain);
++		uint64_t read_end_ms = ios_ms();
++		if (!ok) {
++			raphael_preview_fault = true;
++			say("raphael-camera: preview read failed; camera faulted until reboot\n");
++			lck_mtx_unlock(&raphael_preview_lock);
++			return EIO;
++		}
++		if (p.content_rejected) {
++			if (++raphael_preview_content_drops <= 3 || raphael_preview_content_drops % 30 == 0) {
++				say("raphael-camera: preview content drop=%u; full restoration verified, retry next read\n",
++				    raphael_preview_content_drops);
++			}
++			lck_mtx_unlock(&raphael_preview_lock);
++			return EAGAIN;
++		}
++		struct cam_header *h = (struct cam_header *)frames;
++		if (h->frames != 1 || h->width != 4000 || h->height != 3000 || h->stride != 5008) {
++			raphael_preview_fault = true;
++			say("raphael-camera: preview frame header invalid frames=%u %ux%u stride=%u\n",
++			    h->frames, h->width, h->height, h->stride);
++			lck_mtx_unlock(&raphael_preview_lock);
++			return EIO;
++		}
++		memcpy(f.magic, HAKIOS_CAMERA_MAGIC, 8);
++		f.header_bytes = sizeof(f);
++		f.width = 4000;
++		f.height = 3000;
++		f.stride = 5008;
++		f.format = 1;
++		f.bayer = 0;
++		f.black = 64;
++		f.sequence = ++raphael_preview_sequence;
++		f.time = mach_absolute_time();
++		f.exposure_lines = p.lines;
++		f.line_ns = (uint32_t)(1000000000000ull / (30010ull * 3064));
++		f.gain = p.gain;
++		f.gain_unity = 256;
++		f.gain_max = 4096;
++		f.frame_lines = p.length;
++		f.frame_lines_min = 3064;
++		f.frame_lines_max = 6112;
++		f.margin = 48;
++		f.sensor = 1;
++		f.focus = HAKIOS_CAMERA_NO_FOCUS;
++		raphael_preview_hold = f;
++		if (f.sequence <= 3 || f.sequence % 30 == 0) {
++			say("raphael-camera: read phases frame=%llu total=%llu parent-up=%llu sensor-table=%llu controls=%llu "
++			    "receiver-up=%llu capture=%llu receiver-down=%llu parent-down=%llu ms\n",
++			    f.sequence, read_end_ms - read_begin_ms, p.began_ms - read_begin_ms,
++			    p.prepared_ms - p.began_ms, p.controls_ms - p.prepared_ms,
++			    p.receiver_ms - p.controls_ms, p.capture_ms - p.receiver_ms,
++			    p.ended_ms - p.capture_ms, read_end_ms - p.ended_ms);
+ 		}
+-		lck_mtx_unlock(&raphael_preview_lock);
+-		return EAGAIN;
+ 	}
+ 	struct cam_header *h = (struct cam_header *)frames;
+-	if (h->frames != 1 || h->width != 4000 || h->height != 3000 || h->stride != 5008) {
+-		raphael_preview_fault = true;
+-		say("raphael-camera: preview frame header invalid frames=%u %ux%u stride=%u\n",
+-		    h->frames, h->width, h->height, h->stride);
+-		lck_mtx_unlock(&raphael_preview_lock);
+-		return EIO;
+-	}
+-	struct hakios_camera_frame f = { 0 };
+-	memcpy(f.magic, HAKIOS_CAMERA_MAGIC, 8);
+-	f.header_bytes = sizeof(f);
+-	f.width = 4000;
+-	f.height = 3000;
+-	f.stride = 5008;
+-	f.format = 1;
+-	f.bayer = 0;
+-	f.black = 64;
+-	f.sequence = ++raphael_preview_sequence;
+-	f.time = mach_absolute_time();
+-	f.exposure_lines = p.lines;
+-	f.line_ns = (uint32_t)(1000000000000ull / (30010ull * 3064));
+-	f.gain = p.gain;
+-	f.gain_unity = 256;
+-	f.gain_max = 4096;
+-	f.frame_lines = p.length;
+-	f.frame_lines_min = 3064;
+-	f.frame_lines_max = 6112;
+-	f.margin = 48;
+-	f.sensor = 1;
+-	f.focus = HAKIOS_CAMERA_NO_FOCUS;
+ 	int error = uiomove((caddr_t)&f, (int)MIN(sizeof(f), (size_t)uio_resid(uio)), uio);
+ 	if (error == 0 && uio_resid(uio) > 0) {
+ 		error = uiomove((caddr_t)(frames + CAM_HEADER_BYTES),
+ 		    (int)MIN((uint64_t)h->frame_bytes, (uint64_t)uio_resid(uio)), uio);
+ 	}
+-	if (f.sequence <= 3 || f.sequence % 30 == 0) {
+-		say("raphael-camera: read phases frame=%llu total=%llu parent-up=%llu sensor-table=%llu controls=%llu "
+-		    "receiver-up=%llu capture=%llu receiver-down=%llu parent-down=%llu ms\n",
+-		    f.sequence, read_end_ms - read_begin_ms, p.began_ms - read_begin_ms,
+-		    p.prepared_ms - p.began_ms, p.controls_ms - p.prepared_ms,
+-		    p.receiver_ms - p.controls_ms, p.capture_ms - p.receiver_ms,
+-		    p.ended_ms - p.capture_ms, read_end_ms - p.ended_ms);
++	if (error == 0 && request == (user_ssize_t)sizeof(f)) {
++		raphael_preview_hold = f;
++		raphael_preview_held = true;
++	} else {
++		raphael_preview_held = false;
++	}
++	if (held) {
++		say("raphael-camera: held frame=%llu reused; saved one cold capture\n", f.sequence);
++	}
++	if (!held && (f.sequence <= 3 || f.sequence % 30 == 0)) {
+ 		say("raphael-camera: live read frame=%llu result=%d lines=%u linear-gainQ8=%u frame-lines=%u\n",
+ 		    f.sequence, error, p.lines, p.gain, p.length);
+ 		raphael_camera_map_status(f.sequence);
+@@ -247,6 +271,7 @@
+ 		return EINVAL;
+ 	}
+ 	lck_mtx_lock(&raphael_preview_lock);
++	raphael_preview_held = false;
+ 	int error = 0;
+ 	if (!raphael_preview_ready || raphael_preview_fault) {
+ 		error = EIO;
+@@ -275,6 +300,7 @@
+ {
+ 	if (broken) return EIO;
+ 	ios_open = true;
++	raphael_preview_held = false;
+ 	return 0;
+ }
+ 
+@@ -282,6 +308,7 @@
+ camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+ {
+ 	ios_open = false;
++	raphael_preview_held = false;
+ 	return 0;
+ }
+ 

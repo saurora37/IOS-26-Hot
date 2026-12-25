@@ -1,0 +1,11 @@
+diff --git a/bsd/dev/sweet_camera.c b/bsd/dev/sweet_camera.c
+--- a/bsd/dev/sweet_camera.c
++++ b/bsd/dev/sweet_camera.c
+@@ -27,6 +27,7 @@
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <vm/vm_kern.h>
++#include <vm/vm_kern_xnu.h>
+ #include <vm/memory_types.h>
+ #include <libkern/libkern.h>
+ #include <mach/mach_types.h>

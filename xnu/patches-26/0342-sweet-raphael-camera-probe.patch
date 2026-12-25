@@ -1,0 +1,1344 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -124,6 +124,7 @@
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/sweet_camera.c			standard
+ bsd/dev/redwood_sta.c		standard
+ bsd/dev/redwood_net.c		standard
+ bsd/dev/redwood_apple80211.c	standard
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -63,6 +63,7 @@
+ extern void flame_wlan_init(void);
+ extern void sweet_gpu_init(void);
+ extern void sweet_usb_probe(void);
++extern void sweet_camera_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -680,6 +681,7 @@
+ 	rmx1931_torch_init();
+ 	rmx1931_haptic_init();
+ 	sweet_usb_probe();
++	sweet_camera_init();
+ 	return 0;
+ }
+ 
+diff --git a/bsd/dev/sweet_camera.c b/bsd/dev/sweet_camera.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera.c
+@@ -0,0 +1,342 @@
++/*
++ * SWEET raphael camera bring-up, stage A (read-only / bounded power / IMX586 ID).
++ *
++ * Ported from yfl520/hackios-raphael (same SM8150 raphael board):
++ *   kernel/bsd/dev/hakios.raphael-{mmio,power,rpmh,i2c,clocks,probe,camera,
++ *   id-probe,clock-votes}.h plus the small RPMh glue from hakios.wifi.c.
++ * The source headers are carried verbatim as sweet_camera_*.h so the register
++ * sequences and rollback checks stay auditable against upstream.
++ *
++ * Usage (boot-arg cam=N, exactly like upstream):
++ *   1  read-only platform inspection (GPIO/CAMCC/GCC registers)
++ *   2  plus read-only RPMh VRM requests (no power vote written)
++ *   3  bounded rear supply probe (reset low, MCLK off, full restore)
++ *   4  bounded rear IMX586 ID probe (power -> CCI0 0x1a reg 0x16 -> 0x0586)
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++static inline uint32_t
++rd(vm_offset_t address)
++{
++	return *(volatile uint32_t *)address;
++}
++
++static inline void
++wr(vm_offset_t address, uint32_t value)
++{
++	*(volatile uint32_t *)address = value;
++}
++
++static void
++spin_us(uint32_t us)
++{
++	uint64_t until;
++
++	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &until);
++	until += mach_absolute_time();
++	while (mach_absolute_time() < until) {
++	}
++}
++
++static void
++sleep_us(uint32_t us)
++{
++	spin_us(us);
++}
++
++static bool
++hakios_is_raphael(void)
++{
++	return true;
++}
++
++static int say(const char *format, ...) __printflike(1, 2);
++static int
++say(const char *format, ...)
++{
++	char line[300];
++	va_list list;
++	int length;
++
++	va_start(list, format);
++	length = vsnprintf(line, sizeof(line), format, list);
++	va_end(list);
++	printf("%s", line);
++	return length;
++}
++
++static int tell(const char *format, ...) __printflike(1, 2);
++static int
++tell(const char *format, ...)
++{
++	char line[300];
++	va_list list;
++	int length;
++
++	va_start(list, format);
++	length = vsnprintf(line, sizeof(line), format, list);
++	va_end(list);
++	printf("%s", line);
++	return length;
++}
++
++/* ---- RPMh / command DB (from hakios.wifi.c) ---- */
++#define CMD_DB_PHYS     0x85f20000UL
++#define CMD_DB_SIZE     0x20000UL
++
++struct cmd_db_slave {
++	uint16_t id, header_offset, data_offset, count, version, reserved[3];
++};
++struct cmd_db_header {
++	uint32_t version;
++	uint8_t magic[4];
++	struct cmd_db_slave slave[8];
++	uint32_t checksum, reserved;
++	uint8_t data[];
++};
++struct cmd_db_entry {
++	char id[8];
++	uint32_t priority[2];
++	uint32_t address;
++	uint16_t length, offset;
++};
++
++static const struct cmd_db_header *cmd_db;
++
++static bool
++cmd_db_there(void)
++{
++	if (cmd_db == NULL) {
++		cmd_db = (const struct cmd_db_header *)ml_io_map(CMD_DB_PHYS, CMD_DB_SIZE);
++	}
++	return cmd_db && cmd_db->magic[0] == 0xdb && cmd_db->magic[1] == 0x30 &&
++	    cmd_db->magic[2] == 0x03 && cmd_db->magic[3] == 0x0c;
++}
++
++static const struct cmd_db_entry *
++rpmh_resource(const char *name, uint32_t address)
++{
++	const struct cmd_db_entry *best = NULL;
++	char id[8] = { 0 };
++
++	if (!cmd_db_there()) {
++		return NULL;
++	}
++	if (name != NULL) {
++		size_t length = strlen(name);
++		if (length == 0 || length > sizeof(id)) return NULL;
++		memcpy(id, name, length);
++	}
++	for (unsigned s = 0; s < 8; s++) {
++		const struct cmd_db_slave *slave = &cmd_db->slave[s];
++		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(cmd_db->data + slave->header_offset);
++		if (slave->id == 0 || slave->count > 512 || (slave->header_offset & 3) ||
++		    (uint32_t)slave->header_offset + slave->count * sizeof(*entry) > CMD_DB_SIZE - __offsetof(struct cmd_db_header, data)) {
++			continue;
++		}
++		for (unsigned i = 0; i < slave->count; i++) {
++			if (name != NULL ? memcmp(entry[i].id, id, sizeof(id)) == 0 :
++			    entry[i].address <= address && address - entry[i].address < 0x10 &&
++			    (best == NULL || entry[i].address > best->address)) {
++				best = &entry[i];
++				if (name != NULL) return best;
++			}
++		}
++	}
++	return best;
++}
++
++struct cam_block {
++	const char *name;
++	uint32_t phys, size;
++	vm_offset_t base;
++};
++static struct cam_block rsc = { "rsc", 0x18220000, 0x10000, 0 };
++static void
++need(struct cam_block *b)
++{
++	if (b->base == 0) b->base = ml_io_map(b->phys, b->size);
++}
++
++#define RSC_TCS(n)      (0xd00 + 672 * (n))
++#define TCS_CONTROL     0x14
++#define TCS_STATUS      0x18
++#define TCS_ENABLED     0x1c
++#define TCS_COMMAND(c)  (0x30 + 20 * (c))
++
++static void
++settle(void)
++{
++	__asm__ volatile ("dsb sy");
++}
++
++static LCK_GRP_DECLARE(cam_rpmh_group, "sweet-camera-rpmh");
++static LCK_MTX_DECLARE(rpmh_lock, &cam_rpmh_group);
++
++static bool hakios_raphael_camera_power_begin(void);
++static bool hakios_raphael_camera_power_step(unsigned rail, bool restore);
++static bool hakios_raphael_camera_power_end(void);
++static void hakios_raphael_camera_clock_inspect(void);
++static bool hakios_raphael_camera_rpmh_read(const char *name, unsigned field, uint32_t *value);
++
++#include "sweet_camera_mmio.h"
++#include "sweet_camera_power.h"
++#include "sweet_camera_rpmh.h"
++#include "sweet_camera_i2c.h"
++#include "sweet_camera_clocks.h"
++#include "sweet_camera_probe.h"
++#include "sweet_camera_camera.h"
++#include "sweet_camera_id-probe.h"
++
++static struct raphael_power_state raphael_camera_power;
++static uint32_t raphael_camera_power_address[4];
++
++static bool
++raphael_camera_vote_read(void *ctx, unsigned rail, unsigned field, uint32_t *value)
++{
++	(void)ctx;
++	uint32_t raw = 0;
++	return rail < 4 && field < 3 && raphael_camera_power_address[rail] &&
++	    raphael_rpmh_read_locked(raphael_camera_power_address[rail] + 4 * field, &raw) &&
++	    raphael_rpmh_decode_vrm(raw, field, value);
++}
++
++static bool
++raphael_camera_vote_write(void *ctx, unsigned rail, unsigned field, uint32_t value)
++{
++	(void)ctx;
++	return rail < 4 && field < 3 && raphael_camera_power_address[rail] &&
++	    raphael_rpmh_write_locked(raphael_camera_power_address[rail] + 4 * field, value);
++}
++
++static const struct raphael_power_ops raphael_camera_power_ops = {
++	raphael_camera_vote_read, raphael_camera_vote_write,
++};
++
++static bool
++hakios_raphael_camera_power_begin(void)
++{
++	uint32_t cam = 0;
++	if (!PE_parse_boot_argn("cam", &cam, sizeof(cam)) ||
++	    (cam != 3 && cam != 4)) return false;
++	lck_mtx_lock(&rpmh_lock);
++	bool ok = !raphael_camera_power.active && !raphael_rpmh_faulted;
++	for (unsigned rail = 0; rail < 4 && ok; rail++) {
++		const struct cmd_db_entry *entry = rpmh_resource(raphael_power_rails[rail].name, 0);
++		ok = entry && ((entry->address >> 16) & 0xf) == 4 && !(entry->address & 0xff);
++		if (ok) {
++			raphael_camera_power_address[rail] = entry->address;
++			for (unsigned other = 0; other < rail; other++)
++				if (entry->address == raphael_camera_power_address[other]) ok = false;
++		}
++	}
++	if (ok) {
++		need(&rsc);
++		ok = rsc.base && raphael_power_begin(&raphael_camera_power, &raphael_camera_power_ops, NULL);
++	}
++	if (ok) for (unsigned rail = 0; rail < 4; rail++)
++		say("raphael-camera: saved %s request %u/%u/%u\n", raphael_power_rails[rail].name,
++		    raphael_camera_power.saved[rail][0], raphael_camera_power.saved[rail][1], raphael_camera_power.saved[rail][2]);
++	lck_mtx_unlock(&rpmh_lock);
++	return ok;
++}
++
++static bool
++hakios_raphael_camera_power_step(unsigned rail, bool restore)
++{
++	if (rail >= 4) return false;
++	lck_mtx_lock(&rpmh_lock);
++	bool ok = restore ? raphael_power_restore(&raphael_camera_power, &raphael_camera_power_ops, NULL, rail) :
++	    raphael_power_enable(&raphael_camera_power, &raphael_camera_power_ops, NULL, rail);
++	say("raphael-camera: %s %s request: %s (dirty=%#x)\n", raphael_power_rails[rail].name,
++	    restore ? "restore" : "enable", ok ? "verified" : "FAILED", raphael_camera_power.dirty[rail]);
++	lck_mtx_unlock(&rpmh_lock);
++	return ok;
++}
++
++static bool
++hakios_raphael_camera_power_end(void)
++{
++	lck_mtx_lock(&rpmh_lock);
++	bool ok = raphael_power_end(&raphael_camera_power);
++	lck_mtx_unlock(&rpmh_lock);
++	return ok;
++}
++
++static void
++hakios_raphael_camera_clock_inspect(void)
++{
++	static const char *const names[] = { "mmcx.lvl", "mx.lvl", "CN0" };
++	lck_mtx_lock(&rpmh_lock);
++	need(&rsc);
++	for (unsigned i = 0; i < 3; i++) {
++		const struct cmd_db_entry *entry = rpmh_resource(names[i], 0);
++		uint32_t raw = 0;
++		bool ok = rsc.base && entry && raphael_rpmh_read_locked(entry->address, &raw);
++		say("raphael-camera: clock prerequisite %s address=%#x raw=%#x %s\n",
++		    names[i], entry ? entry->address : 0, raw, ok ? "read" : "FAILED");
++	}
++	lck_mtx_unlock(&rpmh_lock);
++}
++
++static bool
++hakios_raphael_camera_rpmh_read(const char *name, unsigned field, uint32_t *value)
++{
++	if (!name || !value || field > 2 ||
++	    (strcmp(name, "bobc1") && strcmp(name, "smpc8") &&
++	    strcmp(name, "smpa5") && strcmp(name, "ldoa17"))) return false;
++	lck_mtx_lock(&rpmh_lock);
++	const struct cmd_db_entry *entry = rpmh_resource(name, 0);
++	bool ok = entry && ((entry->address >> 16) & 0xf) == 4 && !(entry->address & 0xff);
++	if (ok) {
++		need(&rsc);
++		uint32_t raw = 0;
++		ok = rsc.base && raphael_rpmh_read_locked(entry->address + 4 * field, &raw) &&
++		    raphael_rpmh_decode_vrm(raw, field, value);
++	}
++	lck_mtx_unlock(&rpmh_lock);
++	return ok;
++}
++
++#include "sweet_camera_clock-votes.h"
++
++void
++sweet_camera_init(void)
++{
++	uint32_t cam = 0;
++
++	if (!PE_parse_boot_argn("cam", &cam, sizeof(cam)) || cam == 0) {
++		return;
++	}
++	printf("SWEET CAMERA: init cam=%u (raphael stage A)\n", cam);
++	if (cam == 1 || cam == 2) {
++		raphael_camera_inspect();
++		if (cam == 2) raphael_camera_power_inspect();
++	} else if (cam == 3) {
++		raphael_camera_supply_probe();
++	} else if (cam == 4) {
++		uint32_t cycles = 1;
++		PE_parse_boot_argn("cam_cycles", &cycles, sizeof(cycles));
++		if (cycles < 1 || cycles > 2) {
++			printf("raphael-camera: invalid bounded ID cycle count %u\n", cycles);
++		} else {
++			for (unsigned cycle = 0; cycle < cycles; cycle++) {
++				printf("raphael-camera: rear ID power cycle %u/%u\n", cycle + 1, cycles);
++				if (!raphael_camera_id_probe()) break;
++				if (cycle + 1 < cycles) spin_us(20000);
++			}
++		}
++	} else {
++		printf("SWEET CAMERA: cam=%u not implemented in stage A\n", cam);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_camera_mmio.h b/bsd/dev/sweet_camera_mmio.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_mmio.h
+@@ -0,0 +1,61 @@
++/* ml_io_map() consumes permanent VA in XNU's bounded io_submap. Repeated
++ * rear captures must reuse those mappings, not allocate them every frame.
++ * Cache virtual mappings only: each operation still snapshots/validates the
++ * live registers and retains the existing power/clock/DMA rollback order.
++ */
++static LCK_GRP_DECLARE(raphael_mmio_group, "raphael-camera-mmio");
++static LCK_MTX_DECLARE(raphael_mmio_lock, &raphael_mmio_group);
++static struct {
++	vm_offset_t physical, virtual;
++	vm_size_t bytes;
++} raphael_mmio[272]; /* up to 256 SMMU contexts plus camera register blocks */
++static unsigned raphael_mmio_count;
++static uint64_t raphael_mmio_bytes;
++
++static vm_offset_t
++raphael_camera_map(vm_offset_t physical, vm_size_t bytes)
++{
++	if (!bytes || physical > ~(vm_offset_t)0 - bytes) return 0;
++	vm_offset_t base = trunc_page(physical);
++	vm_size_t offset = physical - base;
++	if (bytes > ~(vm_size_t)0 - offset - PAGE_MASK) return 0;
++	vm_size_t span = round_page(bytes + offset);
++	lck_mtx_lock(&raphael_mmio_lock);
++	for (unsigned i = 0; i < raphael_mmio_count; i++) {
++		if (base < raphael_mmio[i].physical) continue;
++		vm_offset_t delta = base - raphael_mmio[i].physical;
++		if (delta <= raphael_mmio[i].bytes && span <= raphael_mmio[i].bytes - delta) {
++			vm_offset_t result = raphael_mmio[i].virtual + delta + offset;
++			lck_mtx_unlock(&raphael_mmio_lock);
++			return result;
++		}
++	}
++	if (raphael_mmio_count == sizeof(raphael_mmio) / sizeof(raphael_mmio[0])) {
++		lck_mtx_unlock(&raphael_mmio_lock);
++		say("raphael-camera: MMIO cache full; refuse another permanent map\n");
++		return 0;
++	}
++	vm_offset_t mapped = ml_io_map(base, span);
++	if (mapped) {
++		unsigned i = raphael_mmio_count++;
++		raphael_mmio[i].physical = base;
++		raphael_mmio[i].virtual = mapped;
++		raphael_mmio[i].bytes = span;
++		raphael_mmio_bytes += span;
++		say("raphael-camera: MMIO cached physical=%#llx bytes=%llu maps=%u total=%llu\n",
++		    (unsigned long long)base, (unsigned long long)span,
++		    raphael_mmio_count, (unsigned long long)raphael_mmio_bytes);
++	}
++	lck_mtx_unlock(&raphael_mmio_lock);
++	return mapped ? mapped + offset : 0;
++}
++
++static void
++raphael_camera_map_status(uint64_t sequence)
++{
++	lck_mtx_lock(&raphael_mmio_lock);
++	say("raphael-camera: MMIO status frame=%llu maps=%u total=%llu\n",
++	    (unsigned long long)sequence, raphael_mmio_count,
++	    (unsigned long long)raphael_mmio_bytes);
++	lck_mtx_unlock(&raphael_mmio_lock);
++}
+diff --git a/bsd/dev/sweet_camera_power.h b/bsd/dev/sweet_camera_power.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_power.h
+@@ -0,0 +1,97 @@
++/* Raphael IMX586 regulator request lifecycle; no PMIC/MMIO addresses here.
++ * Source: live FDT and pinned SM8150 rpmh-regulator.c. Values are this DRV's
++ * requests, not physical aggregated voltage. The adapter serializes all calls.
++ * An attempted write is dirty even when its completion or readback fails.
++ */
++struct raphael_power_ops {
++	bool (*read)(void *, unsigned, unsigned, uint32_t *);
++	bool (*write)(void *, unsigned, unsigned, uint32_t);
++};
++
++struct raphael_power_state {
++	uint32_t saved[4][3];
++	unsigned dirty[4];
++	bool active, failed;
++};
++
++static const struct {
++	const char *name;
++	uint32_t minimum_mv, maximum_mv, mode;
++	bool set_mode;
++} raphael_power_rails[] = {
++	{ "ldoa17", 3100, 3100, 7, true },
++	{ "bobc1", 3008, 4000, 2, true },
++	{ "smpa5", 1904, 2040, 0, false },
++	{ "smpc8", 1352, 1352, 6, true },
++};
++
++static bool
++raphael_power_begin(struct raphael_power_state *s, const struct raphael_power_ops *ops, void *ctx)
++{
++	if (!s || !ops || !ops->read || !ops->write || s->active) return false;
++	for (unsigned rail = 0; rail < 4; rail++) {
++		s->dirty[rail] = 0;
++		for (unsigned field = 0; field < 3; field++)
++			if (!ops->read(ctx, rail, field, &s->saved[rail][field])) return false;
++		if (s->saved[rail][0] > raphael_power_rails[rail].maximum_mv ||
++		    s->saved[rail][1] > 1 || s->saved[rail][2] > 7 ||
++		    (s->saved[rail][1] && s->saved[rail][0] < raphael_power_rails[rail].minimum_mv)) return false;
++	}
++	s->failed = false;
++	s->active = true;
++	return true;
++}
++
++static bool
++raphael_power_put(struct raphael_power_state *s, const struct raphael_power_ops *ops, void *ctx,
++    unsigned rail, unsigned field, uint32_t value)
++{
++	uint32_t back = 0;
++	/* Record before attempting the command: it may take effect and then fail. */
++	s->dirty[rail] |= 1u << field;
++	if (!ops->write(ctx, rail, field, value) || !ops->read(ctx, rail, field, &back) || back != value) {
++		s->failed = true;
++		return false;
++	}
++	return true;
++}
++
++static bool
++raphael_power_enable(struct raphael_power_state *s, const struct raphael_power_ops *ops, void *ctx, unsigned rail)
++{
++	if (!s || !s->active || s->failed || rail >= 4 || s->dirty[rail]) return false;
++	uint32_t voltage = s->saved[rail][0];
++	if (voltage < raphael_power_rails[rail].minimum_mv) voltage = raphael_power_rails[rail].minimum_mv;
++	/* Never lower an existing request on the shared rail. No mode table on S5. */
++	if (voltage != s->saved[rail][0] && !raphael_power_put(s, ops, ctx, rail, 0, voltage)) return false;
++	if (raphael_power_rails[rail].set_mode && s->saved[rail][2] < raphael_power_rails[rail].mode &&
++	    !raphael_power_put(s, ops, ctx, rail, 2, raphael_power_rails[rail].mode)) return false;
++	if (!s->saved[rail][1] && !raphael_power_put(s, ops, ctx, rail, 1, 1)) return false;
++	return true;
++}
++
++static bool
++raphael_power_restore(struct raphael_power_state *s, const struct raphael_power_ops *ops, void *ctx, unsigned rail)
++{
++	if (!s || !s->active || rail >= 4) return false;
++	/* If originally disabled, first remove our enable request before reducing
++	 * voltage/mode. Originally enabled consumers retain that enable request. */
++	const unsigned off_order[] = { 1, 2, 0 }, on_order[] = { 0, 2, 1 };
++	const unsigned *order = s->saved[rail][1] ? on_order : off_order;
++	for (unsigned i = 0; i < 3; i++) {
++		unsigned field = order[i];
++		if (!(s->dirty[rail] & (1u << field))) continue;
++		if (!raphael_power_put(s, ops, ctx, rail, field, s->saved[rail][field])) return false;
++		s->dirty[rail] &= ~(1u << field);
++	}
++	return true;
++}
++
++static bool
++raphael_power_end(struct raphael_power_state *s)
++{
++	if (!s || !s->active) return false;
++	for (unsigned rail = 0; rail < 4; rail++) if (s->dirty[rail]) return false;
++	s->active = false;
++	return true;
++}
+diff --git a/bsd/dev/sweet_camera_rpmh.h b/bsd/dev/sweet_camera_rpmh.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_rpmh.h
+@@ -0,0 +1,87 @@
++/* SM8150 RPMh bounded single-command transaction, included by hakios.wifi.c.
++ * Register/protocol source: qcom-rpmh-mailbox.c and rpmh.c, LineageOS
++ * android_kernel_xiaomi_sm8150 59220a048d04516e7fe1dfc094507930166a1e60.
++ * Caller holds rpmh_lock; writes through the existing Wi-Fi path use it too.
++ * READ and WRITE preserve the TCS configuration after a completed transfer.
++ * A timed out command is never overwritten, including by the Wi-Fi writer.
++ * Resource and voltage restrictions belong to the board power manager.
++ */
++static bool raphael_rpmh_faulted;
++
++/* VRM VOTE values include RESP_REQ at bit31. It is control metadata, not
++ * voltage/enable/mode. Field masks: Qualcomm AOP vrm_vt_hwio.h (670) and
++ * downstream rpmh-regulator.c value limits; confirmed by SM8150 ICNSS readback. */
++static bool
++raphael_rpmh_decode_vrm(uint32_t raw, unsigned field, uint32_t *value)
++{
++	static const uint32_t masks[] = { 0x1fff, 1, 7 };
++	if (!value || field > 2 || (raw & ~(masks[field] | 0x80000000u))) return false;
++	*value = raw & masks[field];
++	return true;
++}
++
++static bool
++raphael_rpmh_transfer_locked(uint32_t address, uint32_t data, bool write, uint32_t *value)
++{
++	vm_offset_t tcs = rsc.base + RSC_TCS(1);
++	uint32_t ctl = rd(tcs + TCS_CONTROL), enabled = rd(tcs + TCS_ENABLED);
++	if (raphael_rpmh_faulted || !value || (address & 3) ||
++	    rd(tcs + TCS_STATUS) == 0 || enabled || (ctl & (1u << 24)) ||
++	    (rd(rsc.base + RSC_TCS(0) + 4) & 2)) return false;
++	uint32_t old_msg = rd(tcs + TCS_COMMAND(0));
++	uint32_t old_addr = rd(tcs + TCS_COMMAND(0) + 4);
++	uint32_t old_data = rd(tcs + TCS_COMMAND(0) + 8);
++	uint32_t old_wait = rd(tcs + 0x10);
++	uint32_t old_irq = rd(rsc.base + RSC_TCS(0));
++	wr(tcs + TCS_CONTROL, ctl & ~((1u << 24) | (1u << 16)));
++	/* Length=8, response requested; WRITE is bit16. */
++	wr(tcs + TCS_COMMAND(0), write ? 0x10108 : 0x108);
++	wr(tcs + TCS_COMMAND(0) + 4, address);
++	wr(tcs + TCS_COMMAND(0) + 8, write ? data : 0);
++	wr(tcs + 0x10, 1);
++	wr(tcs + TCS_ENABLED, 1);
++	wr(rsc.base + RSC_TCS(0), old_irq | 2);
++	settle();
++	wr(tcs + TCS_CONTROL, 1u << 16);
++	wr(tcs + TCS_CONTROL, (1u << 16) | (1u << 24));
++	bool done = false;
++	for (unsigned i = 0; i < 2000; i++) {
++		if (rd(rsc.base + RSC_TCS(0) + 4) & 2) { done = true; break; }
++		sleep_us(50);
++	}
++	uint32_t status = rd(tcs + TCS_COMMAND(0) + 12);
++	bool ok = done && (status & 0x10100) == 0x10100;
++	if (ok) *value = write ? data : rd(tcs + TCS_COMMAND(0) + 16);
++	/* An unfinished transfer must not have its command overwritten or reused.
++	 * Keep this TCS quarantined until reboot, including for Wi-Fi writes. */
++	if (!done) {
++		raphael_rpmh_faulted = true;
++		tell("camera: RPMh %s %#x timed out; TCS1 quarantined until reboot\n", write ? "write" : "read", address);
++		wr(rsc.base + RSC_TCS(0), old_irq);
++		return false;
++	}
++	wr(tcs + TCS_CONTROL, 1u << 16);
++	wr(tcs + TCS_CONTROL, 0);
++	wr(tcs + TCS_ENABLED, 0);
++	wr(rsc.base + RSC_TCS(0) + 8, 2);
++	wr(tcs + TCS_COMMAND(0), old_msg);
++	wr(tcs + TCS_COMMAND(0) + 4, old_addr);
++	wr(tcs + TCS_COMMAND(0) + 8, old_data);
++	wr(tcs + 0x10, old_wait);
++	wr(tcs + TCS_CONTROL, ctl);
++	wr(rsc.base + RSC_TCS(0), old_irq);
++	return ok;
++}
++
++static bool
++raphael_rpmh_read_locked(uint32_t address, uint32_t *value)
++{
++	return raphael_rpmh_transfer_locked(address, 0, false, value);
++}
++
++static bool
++raphael_rpmh_write_locked(uint32_t address, uint32_t value)
++{
++	uint32_t accepted;
++	return raphael_rpmh_transfer_locked(address, value, true, &accepted);
++}
+diff --git a/bsd/dev/sweet_camera_i2c.h b/bsd/dev/sweet_camera_i2c.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_i2c.h
+@@ -0,0 +1,138 @@
++/* Rear CCI0 bus over SM8150 GPIO17/18. No front-camera/motor access.
++ * Pin bases are supplied by the board layer; SM8150 has several TLMM tiles.
++ * Open drain: drive LOW or release to input, never drive HIGH. All changes
++ * are restored after success, NACK, stuck bus, or clock-stretch timeout.
++ * This file does not switch supplies, clocks or reset. Write-only transfers
++ * are used by the separate, validated rear-sensor table executor.
++ */
++struct raphael_i2c_bus {
++	vm_offset_t sda, scl;
++	uint32_t cfg[2], io[2];
++};
++
++enum raphael_i2c_result {
++	RAPHAEL_I2C_OK, RAPHAEL_I2C_ARGUMENT, RAPHAEL_I2C_BUSY,
++	RAPHAEL_I2C_STRETCH, RAPHAEL_I2C_NACK,
++};
++
++static void
++raphael_i2c_line(struct raphael_i2c_bus *b, unsigned pin, bool release)
++{
++	vm_offset_t base = pin ? b->scl : b->sda;
++	wr(base + 4, 0);
++	/* Pull up, function GPIO, 2mA; preserve unrelated high configuration bits. */
++	wr(base, (b->cfg[pin] & ~0x3ffu) | 3u | (release ? 0 : 0x200u));
++}
++
++static bool
++raphael_i2c_level(struct raphael_i2c_bus *b, unsigned pin)
++{
++	return (rd((pin ? b->scl : b->sda) + 4) & 1) != 0;
++}
++
++static bool
++raphael_i2c_clock_high(struct raphael_i2c_bus *b)
++{
++	raphael_i2c_line(b, 1, true);
++	for (unsigned i = 0; i < 100; i++) {
++		if (raphael_i2c_level(b, 1)) { spin_us(5); return true; }
++		spin_us(5);
++	}
++	return false;
++}
++
++static bool
++raphael_i2c_start(struct raphael_i2c_bus *b)
++{
++	raphael_i2c_line(b, 0, true);
++	spin_us(5);
++	if (!raphael_i2c_clock_high(b)) return false;
++	if (!raphael_i2c_level(b, 0)) return false;
++	raphael_i2c_line(b, 0, false);
++	spin_us(5);
++	raphael_i2c_line(b, 1, false);
++	spin_us(5);
++	return true;
++}
++
++static bool
++raphael_i2c_stop(struct raphael_i2c_bus *b)
++{
++	raphael_i2c_line(b, 1, false);
++	raphael_i2c_line(b, 0, false);
++	spin_us(5);
++	if (!raphael_i2c_clock_high(b)) return false;
++	raphael_i2c_line(b, 0, true);
++	spin_us(5);
++	return raphael_i2c_level(b, 0);
++}
++
++static enum raphael_i2c_result
++raphael_i2c_bit(struct raphael_i2c_bus *b, bool out, bool *in)
++{
++	raphael_i2c_line(b, 0, out);
++	spin_us(5);
++	if (!raphael_i2c_clock_high(b)) return RAPHAEL_I2C_STRETCH;
++	*in = raphael_i2c_level(b, 0);
++	raphael_i2c_line(b, 1, false);
++	spin_us(5);
++	return RAPHAEL_I2C_OK;
++}
++
++static enum raphael_i2c_result
++raphael_i2c_send(struct raphael_i2c_bus *b, uint8_t byte)
++{
++	bool in;
++	for (int bit = 7; bit >= 0; bit--) {
++		enum raphael_i2c_result result = raphael_i2c_bit(b, (byte >> bit) & 1, &in);
++		if (result) return result;
++	}
++	enum raphael_i2c_result result = raphael_i2c_bit(b, true, &in);
++	return result ? result : in ? RAPHAEL_I2C_NACK : RAPHAEL_I2C_OK;
++}
++
++static enum raphael_i2c_result
++raphael_i2c_receive(struct raphael_i2c_bus *b, bool more, uint8_t *value)
++{
++	uint8_t byte = 0;
++	bool in;
++	for (unsigned bit = 0; bit < 8; bit++) {
++		enum raphael_i2c_result result = raphael_i2c_bit(b, true, &in);
++		if (result) return result;
++		byte = (uint8_t)((byte << 1) | in);
++	}
++	enum raphael_i2c_result result = raphael_i2c_bit(b, !more, &in);
++	if (!result) *value = byte;
++	return result;
++}
++
++static enum raphael_i2c_result
++raphael_i2c_transfer(struct raphael_i2c_bus *b, uint8_t address,
++    const uint8_t *out, unsigned out_count, uint8_t *in, unsigned in_count)
++{
++	if (!b || !b->sda || !b->scl || b->sda == b->scl || address > 0x7f ||
++	    !out || !out_count || out_count > 32 || (in_count && !in) || in_count > 32)
++		return RAPHAEL_I2C_ARGUMENT;
++	b->cfg[0] = rd(b->sda); b->cfg[1] = rd(b->scl);
++	b->io[0] = rd(b->sda + 4); b->io[1] = rd(b->scl + 4);
++	enum raphael_i2c_result result = RAPHAEL_I2C_BUSY;
++	bool started = false;
++	raphael_i2c_line(b, 0, true);
++	raphael_i2c_line(b, 1, true);
++	spin_us(5);
++	if (!raphael_i2c_level(b, 0) || !raphael_i2c_level(b, 1)) goto restore;
++	if (!raphael_i2c_start(b)) goto restore;
++	started = true;
++	result = raphael_i2c_send(b, (uint8_t)(address << 1));
++	for (unsigned i = 0; i < out_count && !result; i++) result = raphael_i2c_send(b, out[i]);
++	if (!result && in_count && !raphael_i2c_start(b)) result = RAPHAEL_I2C_STRETCH;
++	if (!result && in_count) result = raphael_i2c_send(b, (uint8_t)((address << 1) | 1));
++	for (unsigned i = 0; i < in_count && !result; i++)
++		result = raphael_i2c_receive(b, i + 1 < in_count, &in[i]);
++restore:
++	if (started && !raphael_i2c_stop(b) && !result) result = RAPHAEL_I2C_STRETCH;
++	/* Restore the output latch before the original output-enable/pin function. */
++	wr(b->sda + 4, b->io[0] & 2); wr(b->scl + 4, b->io[1] & 2);
++	wr(b->sda, b->cfg[0]); wr(b->scl, b->cfg[1]);
++	return result;
++}
+diff --git a/bsd/dev/sweet_camera_clocks.h b/bsd/dev/sweet_camera_clocks.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_clocks.h
+@@ -0,0 +1,126 @@
++/* Raphael sensor-ID clocks only. SM8150 camcc/gcc and live pinctrl, not
++ * POCO addresses. No PLL, HF AXI, PHY, CSID, VFE or front motor changes.
++ * Keep parent votes if a child cannot be stopped/collapsed on rollback.
++ */
++static bool hakios_raphael_camera_clock_votes(bool restore);
++
++struct raphael_camera_clocks {
++	vm_offset_t cc, gc, pin;
++	uint32_t ahb, xo, gdsc, cfg, gpio, branch;
++	bool votes, ahb_dirty, xo_dirty, domain_dirty, cfg_dirty, branch_dirty, pin_dirty;
++};
++
++static bool
++raphael_clock_wait(vm_offset_t address, uint32_t mask, uint32_t expected)
++{
++	for (unsigned i = 0; i < 1000; i++) {
++		if ((rd(address) & mask) == expected) return true;
++		spin_us(10);
++	}
++	say("raphael-camera: clock timeout at %#llx raw=%#x mask=%#x expected=%#x\n",
++	    (unsigned long long)address, rd(address), mask, expected);
++	return false;
++}
++
++static bool
++raphael_clock_bits(vm_offset_t address, uint32_t mask, uint32_t value)
++{
++	wr(address, (rd(address) & ~mask) | (value & mask));
++	uint32_t actual = rd(address);
++	bool ok = (actual & mask) == (value & mask);
++	if (!ok) say("raphael-camera: clock readback %#llx got=%#x mask=%#x expected=%#x\n",
++	    (unsigned long long)address, actual, mask, value);
++	return ok;
++}
++
++static bool
++raphael_camera_clocks_begin(struct raphael_camera_clocks *c)
++{
++	c->cc = raphael_camera_map(0x0ad00000, 0x10000);
++	c->gc = raphael_camera_map(0x00100000, 0x10000);
++	c->pin = raphael_camera_map(0x0390d000, 0x1000); /* GPIO13 NORTH */
++	if (!c->cc || !c->gc || !c->pin) return false;
++	c->ahb = rd(c->gc + 0xb008); c->xo = rd(c->gc + 0xb044);
++	c->gdsc = rd(c->cc + 0xc1bc); c->cfg = rd(c->cc + 0x5008);
++	c->branch = rd(c->cc + 0x501c); c->gpio = rd(c->pin);
++	/* Require an idle software-controlled domain and unowned MCLK/pin.
++	 * A live owner or pending RCG update must not be commandeered. */
++	if ((c->gdsc & 0x80000003u) != 1 || (c->branch & 1) ||
++	    (rd(c->cc + 0x5004) & 3) || (c->gpio & 0x23cu) || (rd(c->pin + 4) & 2)) {
++		say("raphael-camera: clock snapshot busy gdsc=%#x branch=%#x gpio=%#x\n", c->gdsc, c->branch, c->gpio);
++		return false;
++	}
++	/* Mark before calling: a request may have taken effect even if its
++	 * completion/readback failed. End must attempt the saved vote. */
++	c->votes = true;
++	if (!hakios_raphael_camera_clock_votes(false)) return false;
++	c->ahb_dirty = true;
++	if (!raphael_clock_bits(c->gc + 0xb008, 1, 1)) return false;
++	c->xo_dirty = true;
++	if (!raphael_clock_bits(c->gc + 0xb044, 1, 1)) return false;
++	/* These GCC branches use BRANCH_HALT_DELAY, not a halt-bit poll. */
++	spin_us(10);
++	c->domain_dirty = true;
++	if ((rd(c->cc + 0xc1bc) & 2) || !raphael_clock_bits(c->cc + 0xc1bc, 1, 0) ||
++	    (rd(c->cc + 0xc1bc) & 3)) return false;
++	spin_us(1); /* >= eight XO cycles */
++	if (!raphael_clock_wait(c->cc + 0xc1bc, 0x80000000u, 0x80000000u)) return false;
++	spin_us(2); /* staggered memory powerup */
++	c->cfg_dirty = true;
++	/* source BI_TCXO=0, HID=2*1-1, M/N bypass: 19.2 MHz. */
++	if (!raphael_clock_bits(c->cc + 0x5008, 0x371f, 1)) return false;
++	wr(c->cc + 0x5004, rd(c->cc + 0x5004) | 1);
++	if (!raphael_clock_wait(c->cc + 0x5004, 1, 0)) return false;
++	c->branch_dirty = true;
++	if (!raphael_clock_bits(c->cc + 0x501c, 1, 1) ||
++	    !raphael_clock_wait(c->cc + 0x501c, 0x80000000u, 0)) return false;
++	c->pin_dirty = true;
++	/* live DT: cam_mclk function1, no pull, 2mA, output-enable clear. */
++	if (!raphael_clock_bits(c->pin, 0x3ff, 4)) return false;
++	say("raphael-camera: Titan powered, MCLK0 configured XO19.2MHz GPIO13 2mA\n");
++	return true;
++}
++
++static bool
++raphael_camera_clocks_end(struct raphael_camera_clocks *c)
++{
++	bool ok = true;
++	if (c->pin_dirty) {
++		if (!raphael_clock_bits(c->pin, 0x3ff, c->gpio)) ok = false;
++		else c->pin_dirty = false;
++	}
++	if (c->branch_dirty) {
++		if (!raphael_clock_bits(c->cc + 0x501c, 1, c->branch) ||
++		    !raphael_clock_wait(c->cc + 0x501c, 0x80000000u, 0x80000000u)) return false;
++		c->branch_dirty = false;
++	}
++	if (c->cfg_dirty) {
++		/* Do not rewrite a command while a previous update is pending. */
++		if (!raphael_clock_wait(c->cc + 0x5004, 1, 0) ||
++		    !raphael_clock_bits(c->cc + 0x5008, 0x371f, c->cfg)) return false;
++		wr(c->cc + 0x5004, rd(c->cc + 0x5004) | 1);
++		if (!raphael_clock_wait(c->cc + 0x5004, 1, 0)) return false;
++		c->cfg_dirty = false;
++	}
++	if (c->domain_dirty) {
++		if ((rd(c->cc + 0xc1bc) & 2) || !raphael_clock_bits(c->cc + 0xc1bc, 1, c->gdsc) ||
++		    (rd(c->cc + 0xc1bc) & 3) != 1) return false;
++		spin_us(1);
++		if (!raphael_clock_wait(c->cc + 0xc1bc, 0x80000000u, 0)) return false;
++		c->domain_dirty = false;
++	}
++	if (c->xo_dirty) {
++		if (!raphael_clock_bits(c->gc + 0xb044, 1, c->xo)) ok = false;
++		else c->xo_dirty = false;
++	}
++	if (c->ahb_dirty) {
++		if (!raphael_clock_bits(c->gc + 0xb008, 1, c->ahb)) ok = false;
++		else c->ahb_dirty = false;
++	}
++	spin_us(10); /* GCC BRANCH_HALT_DELAY on disable as well as enable. */
++	if (c->votes) {
++		if (!hakios_raphael_camera_clock_votes(true)) ok = false;
++		else c->votes = false;
++	}
++	return ok;
++}
+diff --git a/bsd/dev/sweet_camera_probe.h b/bsd/dev/sweet_camera_probe.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_probe.h
+@@ -0,0 +1,81 @@
++/* Bounded rear-sensor supply test. cam=3 leaves MCLK/reset unreleased.
++ * No front motor or sensor register writes. All pin changes are restored.
++ */
++static bool hakios_raphael_camera_power_begin(void);
++static bool hakios_raphael_camera_power_step(unsigned rail, bool restore);
++static bool hakios_raphael_camera_power_end(void);
++static void hakios_raphael_camera_clock_inspect(void);
++
++struct raphael_probe_pin {
++	vm_offset_t base;
++	uint32_t cfg, io;
++};
++
++static bool
++raphael_probe_gpio(struct raphael_probe_pin *p, bool high)
++{
++	wr(p->base + 4, (p->io & ~2u) | (high ? 2u : 0));
++	wr(p->base, (p->cfg & ~0x3ffu) | 0x200u);
++	spin_us(5);
++	return (rd(p->base) & 0x3ffu) == 0x200u && ((rd(p->base + 4) >> 1) & 1) == high;
++}
++
++static void
++raphael_camera_supply_probe(void)
++{
++	struct raphael_probe_pin pins[3] = { 0 };
++	const uint32_t addresses[] = { 0x0351c000, 0x0395a000, 0x03961000 };
++	bool gpio_dirty = false, ok = true, clean = true;
++	say("raphael-camera: bounded rear supply probe; reset held low, MCLK remains off\n");
++	for (unsigned i = 0; i < 3; i++) {
++		pins[i].base = raphael_camera_map(addresses[i], 0x1000);
++		if (!pins[i].base) return;
++		pins[i].cfg = rd(pins[i].base);
++		pins[i].io = rd(pins[i].base + 4);
++		/* Do not take over a pin with a live function or active output. */
++		if ((pins[i].cfg & 0x23cu) || (pins[i].io & 2u)) {
++			say("raphael-camera: rear pin %#x already in use; supplies untouched\n", addresses[i]);
++			return;
++		}
++	}
++	vm_offset_t cc = raphael_camera_map(0x0ad00000, 0x10000);
++	vm_offset_t gc = raphael_camera_map(0x00100000, 0x10000);
++	if (!cc || !gc || (rd(cc + 0x501c) & 1)) return;
++	say("raphael-camera: GCC camera AHB=%#x XO=%#x HF=%#x\n", rd(gc + 0xb008), rd(gc + 0xb044), rd(gc + 0xb030));
++	hakios_raphael_camera_clock_inspect();
++	if (!hakios_raphael_camera_power_begin()) {
++		say("raphael-camera: supply snapshot rejected; no power changes\n");
++		return;
++	}
++	gpio_dirty = true;
++	for (unsigned i = 0; i < 3 && ok; i++) ok = raphael_probe_gpio(&pins[i], false);
++	if (ok) ok = hakios_raphael_camera_power_step(0, false);
++	if (ok) spin_us(5000);
++	if (ok) ok = hakios_raphael_camera_power_step(1, false);
++	if (ok) ok = hakios_raphael_camera_power_step(2, false);
++	if (ok) ok = hakios_raphael_camera_power_step(3, false);
++	if (ok) ok = raphael_probe_gpio(&pins[1], true);
++	if (ok) ok = raphael_probe_gpio(&pins[2], true);
++	if (ok) {
++		spin_us(135);
++		say("raphael-camera: rear supplies verified; reset is low, no ID read attempted\n");
++	}
++	/* Follow the board's shutdown order even after a partial operation. */
++	if (gpio_dirty) {
++		if (!raphael_probe_gpio(&pins[0], false)) clean = false;
++		spin_us(2000);
++		if (!raphael_probe_gpio(&pins[2], false)) clean = false;
++		if (!raphael_probe_gpio(&pins[1], false)) clean = false;
++	}
++	for (unsigned rail = 4; rail--;) {
++		if (rail == 0) spin_us(20000);
++		if (!hakios_raphael_camera_power_step(rail, true)) clean = false;
++	}
++	if (!hakios_raphael_camera_power_end()) clean = false;
++	if (gpio_dirty) for (unsigned i = 0; i < 3; i++) {
++		wr(pins[i].base + 4, pins[i].io & 2u);
++		wr(pins[i].base, pins[i].cfg);
++		if (rd(pins[i].base) != pins[i].cfg || (rd(pins[i].base + 4) & 2u) != (pins[i].io & 2u)) clean = false;
++	}
++	say("raphael-camera: supply probe %s; restore %s\n", ok ? "completed" : "FAILED", clean ? "verified" : "FAILED; reboot required");
++}
+diff --git a/bsd/dev/sweet_camera_camera.h b/bsd/dev/sweet_camera_camera.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_camera.h
+@@ -0,0 +1,65 @@
++/* Raphael rear-camera platform inspection. No register writes or motor action.
++ * Wiring: saved live-device.dtb camera0/CCI0/clock_camcc/titan_top_gdsc.
++ * GPIO tiles: LineageOS/android_kernel_xiaomi_sm8150,
++ * 59220a048d04516e7fe1dfc094507930166a1e60, pinctrl-sm8150.c.
++ * Clock offsets: same commit, camcc-sm8150.c (MCLK0 19.2 MHz from XO).
++ * This is a diagnostic stage, not a sensor-powered or image-capture driver.
++ */
++static bool hakios_raphael_camera_rpmh_read(const char *name, unsigned field, uint32_t *value);
++
++static void
++raphael_camera_inspect(void)
++{
++	static const struct {
++		unsigned gpio;
++		uint32_t physical;
++		const char *role;
++	} pins[] = {
++		{ 13, 0x0390d000, "rear MCLK0" },
++		{ 17, 0x03911000, "CCI0 SDA" },
++		{ 18, 0x03912000, "CCI0 SCL" },
++		{ 28, 0x0351c000, "rear reset" },
++		{ 90, 0x0395a000, "rear VDIG enable" },
++		{ 97, 0x03961000, "camera VIO enable" },
++	};
++	say("raphael-camera: read-only rear platform inspection; front motor untouched\n");
++	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
++		vm_offset_t p = raphael_camera_map(pins[i].physical, 0x1000);
++		if (!p) {
++			say("raphael-camera: gpio%u map failed\n", pins[i].gpio);
++			return;
++		}
++		uint32_t cfg = rd(p), io = rd(p + 4);
++		say("raphael-camera: gpio%u %s at %#x cfg=%#x io=%#x function=%u output=%u level=%u\n",
++		    pins[i].gpio, pins[i].role, pins[i].physical, cfg, io, (cfg >> 2) & 15, (cfg >> 9) & 1, io & 1);
++	}
++	vm_offset_t cc = raphael_camera_map(0x0ad00000, 0x10000);
++	if (!cc) {
++		say("raphael-camera: CAMCC map failed\n");
++		return;
++	}
++	say("raphael-camera: CAMCC titan_top=%#x MCLK0 cmd=%#x cfg=%#x branch=%#x\n",
++	    rd(cc + 0xc1bc), rd(cc + 0x5004), rd(cc + 0x5008), rd(cc + 0x501c));
++	say("raphael-camera: inspection complete; sensor ID and frames not tested\n");
++}
++
++/* cam=2 adds ePCB READs of the camera's VRM resources. Writing the TCS command
++ * mailbox is necessary to read RPMh; its WRITE flag remains clear. */
++static void
++raphael_camera_power_inspect(void)
++{
++	static const char *const names[] = { "ldoa17", "bobc1", "smpa5", "smpc8" };
++	for (unsigned i = 0; i < 4; i++) {
++		uint32_t values[3] = { 0 };
++		bool ok = true;
++		for (unsigned field = 0; field < 3 && ok; field++)
++			ok = hakios_raphael_camera_rpmh_read(names[i], field, &values[field]);
++		if (!ok) {
++			say("raphael-camera: %s RPMh read failed; no power vote made\n", names[i]);
++			return;
++		}
++		say("raphael-camera: %s RPMh read voltage=%#x enable=%#x mode=%#x; interpretation unverified\n",
++		    names[i], values[0], values[1], values[2]);
++	}
++	say("raphael-camera: RPMh read-only stage complete; sensor remains unpowered by this driver\n");
++}
+diff --git a/bsd/dev/sweet_camera_id-probe.h b/bsd/dev/sweet_camera_id-probe.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_id-probe.h
+@@ -0,0 +1,85 @@
++/* cam=4: one bounded rear IMX586 identification, then shutdown/restore.
++ * Uses the supply/pin helpers above. No streaming, capture or lens/motor.
++ */
++static bool
++raphael_camera_rear_probe(bool (*operation)(struct raphael_i2c_bus *, void *), void *context,
++    bool *retain_power)
++{
++	struct raphael_probe_pin pins[5] = { 0 };
++	const uint32_t addresses[] = { 0x0351c000, 0x0395a000, 0x03961000, 0x03911000, 0x03912000 };
++	struct raphael_camera_clocks clocks = { 0 };
++	struct raphael_i2c_bus bus = { 0 };
++	bool ok = true, clean = true;
++	uint8_t id[2] = { 0 }, where[2] = { 0, 0x16 };
++	say("raphael-camera: bounded rear IMX586 ID probe; no capture or front motor\n");
++	for (unsigned i = 0; i < 5; i++) {
++		pins[i].base = raphael_camera_map(addresses[i], 0x1000);
++		if (!pins[i].base) return false;
++		pins[i].cfg = rd(pins[i].base); pins[i].io = rd(pins[i].base + 4);
++		if ((pins[i].cfg & 0x23cu) || (pins[i].io & 2u)) {
++			say("raphael-camera: ID pin %#x busy; no supply changes\n", addresses[i]);
++			return false;
++		}
++	}
++	bus.sda = pins[3].base; bus.scl = pins[4].base;
++	hakios_raphael_camera_clock_inspect();
++	if (!hakios_raphael_camera_power_begin()) return false;
++	for (unsigned i = 0; i < 3 && ok; i++) ok = raphael_probe_gpio(&pins[i], false);
++	if (ok) ok = hakios_raphael_camera_power_step(0, false);
++	if (ok) spin_us(5000);
++	if (ok) ok = hakios_raphael_camera_power_step(1, false);
++	if (ok) ok = hakios_raphael_camera_power_step(2, false);
++	if (ok) ok = hakios_raphael_camera_power_step(3, false);
++	if (ok) ok = raphael_probe_gpio(&pins[1], true);
++	if (ok) ok = raphael_probe_gpio(&pins[2], true);
++	if (ok) { spin_us(135); ok = raphael_camera_clocks_begin(&clocks); }
++	if (ok) { spin_us(10000); ok = raphael_probe_gpio(&pins[0], true); }
++	if (ok) {
++		spin_us(2000);
++		enum raphael_i2c_result result = RAPHAEL_I2C_NACK;
++		unsigned attempt;
++		for (attempt = 0; attempt < 20; attempt++) {
++			result = raphael_i2c_transfer(&bus, 0x1a, where, 2, id, 2);
++			if (result != RAPHAEL_I2C_NACK) break;
++			spin_us(2000);
++		}
++		ok = result == RAPHAEL_I2C_OK && id[0] == 5 && id[1] == 0x86;
++		say("raphael-camera: IMX586 real ID result=%u bytes=%02x%02x attempts=%u %s\n",
++		    result, id[0], id[1], attempt < 20 ? attempt + 1 : 20, ok ? "MATCH" : "FAILED");
++	}
++	if (ok && operation) ok = operation(&bus, context);
++	if (retain_power && *retain_power) {
++		(void)raphael_probe_gpio(&pins[0], false);
++		spin_us(2000); /* hold the sensor reset even if stream-off failed */
++		say("raphael-camera: capture cleanup FAILED; keep parent clocks/power; reboot required\n");
++		return false;
++	}
++	/* Sensor shutdown order from this phone's module, including failures. */
++	if (!raphael_probe_gpio(&pins[0], false)) clean = false;
++	spin_us(2000);
++	if (!raphael_camera_clocks_end(&clocks)) clean = false;
++	if (!raphael_probe_gpio(&pins[2], false)) clean = false;
++	if (!raphael_probe_gpio(&pins[1], false)) clean = false;
++	for (unsigned rail = 4; rail--;) {
++		if (rail == 0) spin_us(20000);
++		if (!hakios_raphael_camera_power_step(rail, true)) clean = false;
++	}
++	if (!hakios_raphael_camera_power_end()) clean = false;
++	for (unsigned i = 0; i < 5; i++) {
++		if (i < 3) {
++			wr(pins[i].base + 4, pins[i].io & 2u);
++			wr(pins[i].base, pins[i].cfg);
++		}
++		if (rd(pins[i].base) != pins[i].cfg ||
++		    (rd(pins[i].base + 4) & 2u) != (pins[i].io & 2u)) clean = false;
++	}
++	say("raphael-camera: rear ID probe %s; restore %s\n", ok ? "MATCHED" : "FAILED",
++	    clean ? "verified" : "FAILED; reboot required");
++	return ok && clean;
++}
++
++static bool
++raphael_camera_id_probe(void)
++{
++	return raphael_camera_rear_probe(NULL, NULL, NULL);
++}
+diff --git a/bsd/dev/sweet_camera_clock-votes.h b/bsd/dev/sweet_camera_clock-votes.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_clock-votes.h
+@@ -0,0 +1,182 @@
++/* Included by Wi-Fi after command-db/RPMh helpers. This sensor-ID stage
++ * requires an already established full CN0 configuration-path vote and
++ * adequate existing MX/CX requests. It never changes shared bus votes.
++ * Only MMCX may be raised and is restored after the Titan domain collapses.
++ */
++static uint32_t raphael_camera_mmcx_address, raphael_camera_mmcx_saved;
++static bool raphael_camera_mmcx_dirty;
++
++static bool hakios_raphael_camera_capture_ready(void);
++static void hakios_raphael_camera_data_inspect(void);
++static bool hakios_raphael_camera_data_ready(void);
++
++static bool
++raphael_camera_arc_level(const struct cmd_db_entry *entry, unsigned minimum,
++    unsigned *selected, unsigned *count, uint16_t levels[16])
++{
++	if (!entry || !selected || !count || !levels || ((entry->address >> 16) & 15) != 3 ||
++	    (entry->address & 15) || !entry->length || (entry->length & 1) || entry->length > 32) return false;
++	const unsigned limit = CMD_DB_SIZE - __offsetof(struct cmd_db_header, data);
++	if (!cmd_db) return false;
++	for (unsigned s = 0; s < 8; s++) {
++		const struct cmd_db_slave *slave = &cmd_db->slave[s];
++		if (!slave->id || slave->count > 512 || (slave->header_offset & 3) ||
++		    slave->header_offset + slave->count * sizeof(*entry) > limit) continue;
++		uintptr_t first = (uintptr_t)cmd_db->data + slave->header_offset;
++		uintptr_t at = (uintptr_t)entry;
++		if (at < first || at - first >= slave->count * sizeof(*entry) ||
++		    (at - first) % sizeof(*entry)) continue;
++		unsigned offset = slave->data_offset + entry->offset;
++		if (offset > limit || entry->length > limit - offset) return false;
++		const uint8_t *aux = cmd_db->data + offset;
++		*count = 0; *selected = 16;
++		for (unsigned i = 0; i < entry->length / 2u; i++) {
++			unsigned level = aux[2 * i] | aux[2 * i + 1] << 8;
++			if (i && !level) break;
++			if ((!i && level) || (i && level <= levels[i - 1])) return false;
++			levels[i] = (uint16_t)level;
++			(*count)++;
++			if (*selected == 16 && level >= minimum) *selected = i;
++		}
++		return *selected < *count;
++	}
++	return false;
++}
++
++static bool
++hakios_raphael_camera_clock_votes(bool restore)
++{
++	if (!hakios_is_raphael()) return false;
++	lck_mtx_lock(&rpmh_lock);
++	bool ok = false;
++	uint32_t raw = 0;
++	if (restore) {
++		ok = !raphael_camera_mmcx_dirty ||
++		    (raphael_rpmh_write_locked(raphael_camera_mmcx_address, raphael_camera_mmcx_saved) &&
++		    raphael_rpmh_read_locked(raphael_camera_mmcx_address, &raw) &&
++		    !(raw & ~0x8000000fu) && (raw & 15) == raphael_camera_mmcx_saved);
++		if (ok) raphael_camera_mmcx_dirty = false;
++		tell("raphael-camera: MMCX original request restore %s\n", ok ? "verified" : "FAILED");
++		goto done;
++	}
++	if (raphael_camera_mmcx_dirty || !raphael_camera_power.active || raphael_rpmh_faulted) goto done;
++	const struct cmd_db_entry *cn0 = rpmh_resource("CN0", 0);
++	/* Full existing CN0 peak vote was read as 0x20003fff on this phone.
++	 * Require it rather than guessing a new bandwidth or disturbing USB. */
++	if (!cn0 || ((cn0->address >> 16) & 15) != 5 ||
++	    !raphael_rpmh_read_locked(cn0->address, &raw) || (raw & 0x20003fff) != 0x20003fff) goto done;
++	static const char *const names[] = { "mx.lvl", "cx.lvl", "mmcx.lvl" };
++	const unsigned minimums[] = { 128, 64, 64 };
++	for (unsigned i = 0; i < 3; i++) {
++		const struct cmd_db_entry *entry = rpmh_resource(names[i], 0);
++		unsigned selected = 16, count = 0;
++		uint16_t levels[16] = { 0 };
++		if (!raphael_camera_arc_level(entry, minimums[i], &selected, &count, levels) ||
++		    !raphael_rpmh_read_locked(entry->address, &raw) || (raw & ~0x8000000fu) || (raw & 15) >= count) goto done;
++		unsigned saved = raw & 15;
++		tell("raphael-camera: %s request index=%u level=%u minimum=%u index=%u\n",
++		    names[i], saved, levels[saved], minimums[i], selected);
++		if (i < 2) { if (levels[saved] < minimums[i]) goto done; continue; }
++		raphael_camera_mmcx_address = entry->address;
++		raphael_camera_mmcx_saved = saved;
++		if (saved < selected) {
++			raphael_camera_mmcx_dirty = true;
++			if (!raphael_rpmh_write_locked(entry->address, selected) ||
++			    !raphael_rpmh_read_locked(entry->address, &raw) || (raw & ~0x8000000fu) || (raw & 15) != selected) goto done;
++		}
++	}
++	ok = true;
++done:
++	if (!ok && !restore) tell("raphael-camera: clock prerequisite rejected before GDSC/MCLK\n");
++	lck_mtx_unlock(&rpmh_lock);
++	return ok;
++}
++
++/* PLL0 1200 MHz and its ~1300 MHz calibration require MX SVS_L1=192;
++ * lite IFE400/CAMNOC266 require MMCX SVS=128 (raw command DB levels).
++ * This probe only accepts existing votes; it never changes shared requests.
++ * CN0 covers configuration, not a claim that DMA bandwidth is established.
++ */
++static bool
++hakios_raphael_camera_capture_ready(void)
++{
++	if (!hakios_is_raphael()) return false;
++	lck_mtx_lock(&rpmh_lock);
++	bool ok = raphael_camera_power.active && !raphael_rpmh_faulted;
++	const char *names[] = { "mx.lvl", "mmcx.lvl" };
++	const unsigned minimum[] = { 192, 128 };
++	for (unsigned i = 0; i < 2 && ok; i++) {
++		const struct cmd_db_entry *entry = rpmh_resource(names[i], 0);
++		unsigned selected = 16, count = 0;
++		uint16_t levels[16] = { 0 };
++		uint32_t raw = 0;
++		ok = raphael_camera_arc_level(entry, minimum[i], &selected, &count, levels) &&
++		    raphael_rpmh_read_locked(entry->address, &raw) &&
++		    !(raw & ~0x8000000fu) && (raw & 15) < count &&
++		    levels[raw & 15] >= minimum[i];
++		tell("raphael-camera: capture prerequisite %s raw=%#x minimum=%u %s\n",
++		    names[i], raw, minimum[i], ok ? "verified" : "FAILED");
++	}
++	lck_mtx_unlock(&rpmh_lock);
++	return ok;
++}
++
++/* BCM auxiliary bytes are unit32, width16, VCD8, reserved8. Read only.
++ * Resolve through command DB; never guess addresses or saturate requests.
++ */
++static bool
++raphael_camera_data_query(bool require)
++{
++	if (!hakios_is_raphael()) return false;
++	lck_mtx_lock(&rpmh_lock);
++	bool ok = raphael_camera_power.active && !raphael_rpmh_faulted;
++	const char *names[] = { "MM1", "MM0", "SH0", "MC0", "ACV" };
++	const unsigned node_width[] = { 32, 32, 16, 4, 0 };
++	const unsigned limit = CMD_DB_SIZE - __offsetof(struct cmd_db_header, data);
++	for (unsigned n = 0; n < 5; n++) {
++		const struct cmd_db_entry *e = rpmh_resource(names[n], 0);
++		const uint8_t *aux = NULL;
++		if (!e || !cmd_db || e->length != 8 || ((e->address >> 16) & 15) != 5) { ok = false; continue; }
++		for (unsigned i = 0; i < 8; i++) {
++			const struct cmd_db_slave *s = &cmd_db->slave[i];
++			if (!s->id || s->count > 512 || (s->header_offset & 3) ||
++			    s->header_offset + s->count * sizeof(*e) > limit) continue;
++			uintptr_t first = (uintptr_t)cmd_db->data + s->header_offset, at = (uintptr_t)e;
++			if (at < first || at - first >= s->count * sizeof(*e) || (at-first) % sizeof(*e)) continue;
++			unsigned offset = s->data_offset + e->offset;
++			if (offset <= limit && e->length <= limit - offset) aux = cmd_db->data + offset;
++		}
++		uint32_t raw = 0;
++		if (!aux || !raphael_rpmh_read_locked(e->address, &raw)) { ok = false; continue; }
++		uint32_t unit = aux[0] | (uint32_t)aux[1] << 8 | (uint32_t)aux[2] << 16 | (uint32_t)aux[3] << 24;
++		unsigned width = aux[4] | aux[5] << 8;
++		tell("raphael-camera: data BCM %s address=%#x unit=%u width=%u VCD=%u reserved=%u original=%#x READ ONLY\n",
++		    names[n], e->address, unit, width, aux[6], aux[7], raw);
++		if (require) {
++			/* Invert msm_bus_arb_rpmh.c max_ib scaling for each path
++			 * node: rawY * unit * node_buswidth / bcm_width. Reuse an
++			 * adequate original request; never change shared bus votes. */
++			uint64_t capacity = n < 4 && width ?
++			    (uint64_t)(raw & 0x3fff) * unit * node_width[n] / width : 0;
++			bool enough = (raw & 0x20000000u) && !aux[7] &&
++			    (n == 4 ? (raw & 8) != 0 : unit && width && capacity >= 3000000000ull);
++			tell("raphael-camera: data BCM %s original peak-equivalent=%llu B/s minimum3GB/s %s\n",
++			    names[n], (unsigned long long)capacity, enough ? "verified" : "FAILED");
++			ok &= enough;
++		}
++	}
++	lck_mtx_unlock(&rpmh_lock);
++	return ok;
++}
++
++static void
++hakios_raphael_camera_data_inspect(void)
++{
++	(void)raphael_camera_data_query(false);
++}
++
++static bool
++hakios_raphael_camera_data_ready(void)
++{
++	return raphael_camera_data_query(true);
++}

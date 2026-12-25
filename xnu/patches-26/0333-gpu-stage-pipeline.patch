@@ -1,0 +1,282 @@
+diff --git a/bsd/dev/sweet_a6xx.h b/bsd/dev/sweet_a6xx.h
+index b0d0334..0078483 100644
+--- a/bsd/dev/sweet_a6xx.h
++++ b/bsd/dev/sweet_a6xx.h
+@@ -32,7 +32,7 @@
+ #include <stdbool.h>
+ #endif
+ 
+-#define A6_POOL_SIZE		0x1000000ull
++#define A6_POOL_SIZE		0x2000000ull
+ #define A6_POOL_ALIGN		0x200000ull
+ #define A6_OFF_ZAP_META		0x0a0000ull
+ #define A6_OFF_GT_L1		0x100000ull
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 1474dce..ca6bc62 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -56,8 +56,7 @@ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint
+ void sweet_gpu_panel_stride(uint32_t stride);
+ void sweet_gpu_panel_size(uint32_t w, uint32_t h);
+ int sweet_gpu_stage_enabled(void);
+-void sweet_gpu_stage_copy(uintptr_t dst, uint32_t dst_stride, uint32_t src_stride,
+-	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh);
++void sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride);
+ int sweet_gpu_map_user(uint64_t *iova_out, const uint64_t *pages, uint32_t npages, uint32_t page_size);
+ int sweet_gpu_submit_user(uint64_t ib_iova, uint32_t dwords, uint32_t timeout_ms, uint32_t *fence_out);
+ 
+@@ -576,11 +575,11 @@ sweet_gpu_map_surface(uint64_t key, const uint64_t *pages, uint32_t npages, uint
+ static uint32_t present_fence[PRESENT_SLOTS];   /* of the present last queued from each IB slot */
+ static uint32_t present_next;
+ 
+-/* With sweet_gpu_lock: the present from IB slot k has landed (or the GPU was reset). 0, or -1 if reset. */
++/* With sweet_gpu_lock held: wait for fence f (or recover the GPU). 0, or -1 if reset. */
+ static int
+-present_wait_locked(uint32_t k, const char *why)
++wait_fence_locked(uint32_t f, const char *why)
+ {
+-	while (present_fence[k] && !a6_fence_done(&gpu, present_fence[k])) {
++	while (f && !a6_fence_done(&gpu, f)) {
+ 		if (gpu_hung_locked(500)) {
+ 			gpu_recover_locked(why);
+ 			return -1;
+@@ -591,6 +590,13 @@ present_wait_locked(uint32_t k, const char *why)
+ 	}
+ 	return 0;
+ }
++
++/* With sweet_gpu_lock: the present from IB slot k has landed (or the GPU was reset). 0, or -1 if reset. */
++static int
++present_wait_locked(uint32_t k, const char *why)
++{
++	return wait_fence_locked(present_fence[k], why);
++}
+ /* The panel the DPU is scanning (SweetFramebuffer::start sets the real mode; default = first board). */
+ static uint32_t panel_w = 1080;
+ static uint32_t panel_h = 2400;
+@@ -611,7 +617,24 @@ sweet_gpu_panel_size(uint32_t w, uint32_t h)
+ #define DISPLAY_MASK_SIDE	256u
+ #define DISPLAY_MASK_DIM	(DISPLAY_MASK_SIDE * 2)
+ #define DISPLAY_MASK_PITCH	(DISPLAY_MASK_DIM * 4)
+-#define DISPLAY_STAGE_OFF	0x600000ULL	/* panel-sized staging image */
++#define DISPLAY_STAGE_OFF	0x600000ULL	/* panel-sized staging image, slot 0 */
++#define DISPLAY_STAGE_STRIDE	0xA00000ULL	/* ~10 MB per staging slot (64 KB aligned) */
++#define DISPLAY_STAGE_SLOTS	2u
++#define DISPLAY_STAGE_OFF1	(DISPLAY_STAGE_OFF + DISPLAY_STAGE_STRIDE)	/* slot 1 = 0x1000000 */
++
++/* 0333: the GPU writes one staging slot while the CPU copies the previous finished frame from the
++ * other slot at the next vsync. The pending frame's fence is checked, never waited on, in the flush. */
++struct sweet_stage_pending {
++	uint32_t fence;
++	uint32_t dx, dy, dw, dh;
++	uint32_t src_stride;
++	uint32_t seq;
++	bool valid;
++};
++static struct sweet_stage_pending stage_pend[DISPLAY_STAGE_SLOTS];
++static uint32_t stage_next, stage_seq, stage_dropped;
++static uint32_t stage_stat_n;
++static uint64_t stage_stat_abs;
+ 
+ static uint32_t display_mask_radius;
+ static bool display_dim_built;
+@@ -706,7 +729,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ {
+ 	if (!gpu_ready || s < 0 || s >= SLOTS || !slot[s].npages || w == 0 || h == 0 ||
+ 	    (pitch & 63) || (fb_pitch & 63) || fb_pitch < panel_w * 4 ||
+-	    DISPLAY_STAGE_OFF + (uint64_t)fb_pitch * panel_h > A6_POOL_SIZE ||
++	    DISPLAY_STAGE_OFF1 + (uint64_t)fb_pitch * panel_h > A6_POOL_SIZE ||
+ 	    sw == 0 || sh == 0 || dw == 0 || dh == 0 ||
+ 	    sx > w || sw > w - sx || sy > h || sh > h - sy ||
+ 	    dx > panel_w || dw > panel_w - dx || dy > panel_h || dh > panel_h - dy) {
+@@ -767,6 +790,23 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 	}
+ 	uint32_t n = 0;
+ 	bool stage = sweet_gpu_stage_enabled() != 0;
++	uint32_t stage_si = 0;
++	uint64_t stage_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF;
++	if (stage) {
++		uint32_t si = stage_next & (DISPLAY_STAGE_SLOTS - 1u);
++		stage_si = si;
++		if (stage_pend[si].valid) {
++			/* The slot is still in flight (or not flushed yet): never overwrite it. Usually this is
++			 * the frame from two presents ago and its fence has long landed; wait for it only then. */
++			if (wait_fence_locked(stage_pend[si].fence, "stage-reuse") != 0) {
++				lck_mtx_unlock(&sweet_gpu_lock);
++				return -1;
++			}
++			stage_pend[si].valid = false;
++			stage_dropped++;
++		}
++		stage_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF + (uint64_t)si * DISPLAY_STAGE_STRIDE;
++	}
+ 	if (dim > 0 || stage) {
+ 		/*
+ 		 * Tear-free AMOLED software dimming: scale into DISPLAY_STAGE_OFF, blend the
+@@ -781,14 +821,14 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 			display_mask_radius = corner_radius;
+ 		}
+ 		struct a6_blit sframe = frame;
+-		sframe.dst_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF;
++		sframe.dst_iova = stage_iova;
+ 		n += a6_blit_ib(&gpu, &sframe, ib + n);
+ 		if (dim > 0) {
+ 		struct a6_blit dim_blit = {
+ 			.src_iova = A6_GVA_POOL + DISPLAY_DIM_OFF + (uint64_t)dim * DISPLAY_DIM_STRIDE,
+ 			.src_w = DISPLAY_DIM_TILE, .src_h = DISPLAY_DIM_TILE, .src_pitch = DISPLAY_DIM_PITCH,
+ 			.sw = DISPLAY_DIM_TILE, .sh = DISPLAY_DIM_TILE,
+-			.dst_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF, .dst_pitch = fb_pitch,
++			.dst_iova = stage_iova, .dst_pitch = fb_pitch,
+ 			.dx = frame.dx, .dy = frame.dy, .dw = frame.dw, .dh = frame.dh,
+ 			.blend = true,
+ 		};
+@@ -849,7 +889,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 				.src_w = DISPLAY_MASK_DIM, .src_h = DISPLAY_MASK_DIM, .src_pitch = DISPLAY_MASK_PITCH,
+ 				.sx = (corner & 1) * DISPLAY_MASK_SIDE, .sy = (corner >> 1) * DISPLAY_MASK_SIDE,
+ 				.sw = ext, .sh = ext,
+-				.dst_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF, .dst_pitch = fb_pitch,
++				.dst_iova = stage_iova, .dst_pitch = fb_pitch,
+ 				.dx = (corner & 1) ? frame.dx + frame.dw - ext : frame.dx,
+ 				.dy = (corner & 2) ? bottom : top,
+ 				.dw = ext, .dh = ext, .blend = true,
+@@ -885,8 +925,16 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 		gpu_owner_locked(present_fence[k], 0);
+ 		rc = present_fence[k] ? 0 : -1;
+ 		if (rc == 0 && stage) {
+-			/* 0332: the CPU copies the stage to the panel right after this returns. */
+-			rc = present_wait_locked(k, "present-stage");
++			/* 0333: do not wait here -- vsyncFired() flushes the finished slot at the next tick. */
++			stage_pend[stage_si].fence = present_fence[k];
++			stage_pend[stage_si].dx = frame.dx;
++			stage_pend[stage_si].dy = frame.dy;
++			stage_pend[stage_si].dw = frame.dw;
++			stage_pend[stage_si].dh = frame.dh;
++			stage_pend[stage_si].src_stride = fb_pitch;
++			stage_pend[stage_si].seq = ++stage_seq;
++			stage_pend[stage_si].valid = true;
++			stage_next++;
+ 		}
+ 		present_next++;
+ 	}
+@@ -911,19 +959,18 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 	return rc;
+ }
+ 
+-/* 0332: copy the GPU-rendered rectangle out of the staging image (src_stride pitch in the pool)
+- * into the CPU-visible panel buffer (dst_stride). Invalidates the stage lines first: the GPU
+- * wrote memory, any CPU cache line still holding the pool's old contents must go. */
+-void
+-sweet_gpu_stage_copy(uintptr_t dst, uint32_t dst_stride, uint32_t src_stride,
+-	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh)
++/* 0333: copy one finished staging slot into the panel buffer. Called with sweet_gpu_lock held.
++ * The GPU wrote memory: invalidate the CPU's stage cache lines before reading. */
++static void
++stage_copy_one(uint32_t si, const struct sweet_stage_pending *sp, uintptr_t dst,
++	uint32_t dst_stride, uint32_t src_stride)
+ {
+-	if (!dst || !sweet_gpu_stage_enabled() || !pool_kva || dw == 0 || dh == 0 ||
+-	    dx + dw > panel_w || dy + dh > panel_h || dst_stride < panel_w * 4 ||
+-	    src_stride < panel_w * 4) {
++	uint32_t dx = sp->dx, dy = sp->dy, dw = sp->dw, dh = sp->dh;
++	if (!dst || dw == 0 || dh == 0 || dx + dw > panel_w || dy + dh > panel_h ||
++	    dst_stride < panel_w * 4 || src_stride < panel_w * 4) {
+ 		return;
+ 	}
+-	uint8_t *stagep = (uint8_t *)(pool_kva + DISPLAY_STAGE_OFF);
++	uint8_t *stagep = (uint8_t *)(pool_kva + DISPLAY_STAGE_OFF + (uint64_t)si * DISPLAY_STAGE_STRIDE);
+ 	uint8_t *dstp = (uint8_t *)dst;
+ 	uint64_t first = (uint64_t)dy * src_stride + (uint64_t)dx * 4;
+ 	uint64_t last = (uint64_t)(dy + dh - 1) * src_stride + (uint64_t)(dx + dw) * 4;
+@@ -934,6 +981,53 @@ sweet_gpu_stage_copy(uintptr_t dst, uint32_t dst_stride, uint32_t src_stride,
+ 	}
+ }
+ 
++/* 0333: called every vsync tick (non-blocking): copy any staging frame whose fence has landed into
++ * the panel buffer, in submission order. If the newest frame is not done yet it stays pending and
++ * is picked up on a later tick; a new present only waits for a slot two frames old. */
++void
++sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride)
++{
++	if (!dst || !sweet_gpu_stage_enabled() || !pool_kva || dst_stride < panel_w * 4) {
++		return;
++	}
++	uint64_t t0 = mach_absolute_time();
++	uint32_t did = 0;
++	lck_mtx_lock(&sweet_gpu_lock);
++	for (;;) {
++		int pick = -1;
++		for (uint32_t i = 0; i < DISPLAY_STAGE_SLOTS; i++) {
++			if (stage_pend[i].valid && (pick < 0 || stage_pend[i].seq < stage_pend[pick].seq)) {
++				pick = (int)i;
++			}
++		}
++		if (pick < 0) {
++			break;
++		}
++		uint32_t f = stage_pend[pick].fence;
++		if (f && !a6_fence_done(&gpu, f)) {
++			break;	/* fences are in order; nothing newer is ready either */
++		}
++		struct sweet_stage_pending sp = stage_pend[pick];
++		stage_pend[pick].valid = false;
++		stage_copy_one((uint32_t)pick, &sp, dst, dst_stride, sp.src_stride);
++		did++;
++	}
++	lck_mtx_unlock(&sweet_gpu_lock);
++	uint64_t t1 = mach_absolute_time();
++	if (did) {
++		stage_stat_abs += t1 - t0;
++		stage_stat_n += did;
++		if (stage_stat_n >= 300) {
++			uint64_t total_ns;
++			absolutetime_to_nanoseconds(stage_stat_abs, &total_ns);
++			a6_log("stage: %u copies, avg flush %llu us, dropped total %u\n",
++			    stage_stat_n, total_ns / 1000 / stage_stat_n, stage_dropped);
++			stage_stat_abs = 0;
++			stage_stat_n = 0;
++		}
++	}
++}
++
+ /* ---- buffers and submissions for Metal (iokit/Kernel/arm/SweetAccelerator.cpp) ---- */
+ 
+ #define USER_VA_BASE    0x200000000ULL  /* above the surface slots */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e2d89e7..8da8e5e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -52,8 +52,7 @@ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint
+ 	uint32_t *out_dx, uint32_t *out_dy, uint32_t *out_dw, uint32_t *out_dh);
+ void sweet_gpu_panel_stride(uint32_t stride);
+ int sweet_gpu_stage_enabled(void);
+-void sweet_gpu_stage_copy(uintptr_t dst, uint32_t dst_stride, uint32_t src_stride,
+-	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh);
++void sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride);
+ void sweet_gpu_panel_size(uint32_t w, uint32_t h);
+ extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+ extern volatile uint32_t sweet_backlight_alpha;
+@@ -8746,6 +8745,12 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 	}
+ 	IOLockUnlock(fb->fLock);
++	/* 0333: flush any finished staging frame from the GPU before submitting this tick's present. */
++	if (sweet_gpu_stage_enabled()) {
++		IOLockLock(fb->fPresentLock);
++		sweet_gpu_stage_flush((uintptr_t)fb->fPixels, fb->fRowBytes);
++		IOLockUnlock(fb->fPresentLock);
++	}
+ 	if (rec != NULL) {
+ 		IOLockLock(fb->fPresentLock);
+ 		uint64_t t0 = mach_absolute_time();
+@@ -9159,10 +9164,7 @@ AppleCLCD::presentGPU(const uint8_t *rec)
+ 	if (rc) {
+ 		return gpu_fallback(7, "GPU blit failed");
+ 	}
+-	if (stage) {
+-		/* 0332: GPU wrote the pool stage; copy the rectangle into the panel buffer at fRowBytes. */
+-		sweet_gpu_stage_copy((uintptr_t)fPixels, fRowBytes, gpu_stride, odx, ody, odw, odh);
+-	}
++	/* 0333: the GPU stage is copied to fPixels asynchronously by vsyncFired() once its fence lands. */
+ 	sweet_display_fit_x = (int)odx;
+ 	sweet_display_fit_y = (int)ody;
+ 	sweet_display_fit_w = (int)odw;

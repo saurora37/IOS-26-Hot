@@ -1,0 +1,118 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index ca6bc62..7ed9526 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -57,6 +57,7 @@ void sweet_gpu_panel_stride(uint32_t stride);
+ void sweet_gpu_panel_size(uint32_t w, uint32_t h);
+ int sweet_gpu_stage_enabled(void);
+ void sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride);
++void sweet_gpu_stage_cancel(void);
+ int sweet_gpu_map_user(uint64_t *iova_out, const uint64_t *pages, uint32_t npages, uint32_t page_size);
+ int sweet_gpu_submit_user(uint64_t ib_iova, uint32_t dwords, uint32_t timeout_ms, uint32_t *fence_out);
+ 
+@@ -456,6 +457,8 @@ gpu_hung_locked(uint32_t hang_ms)
+ 	return ns > hang_ms * 1000000ULL;
+ }
+ 
++static void sweet_stage_cancel_locked(void);
++
+ /* Soft reset + CP re-init; everything queued is lost, its fences complete at once (waiters return). */
+ static void
+ gpu_recover_locked(const char *why)
+@@ -477,6 +480,8 @@ gpu_recover_locked(const char *why)
+ 		gpu_ready = false;
+ 	}
+ 	a6_fence_force(&gpu);
++	/* Staging slots still marked pending belong to lost work: never copy them after recovery. */
++	sweet_stage_cancel_locked();
+ 	progress_fence = gpu.fence;
+ 	progress_abs = mach_absolute_time();
+ }
+@@ -636,6 +641,16 @@ static uint32_t stage_next, stage_seq, stage_dropped;
+ static uint32_t stage_stat_n;
+ static uint64_t stage_stat_abs;
+ 
++/* With sweet_gpu_lock held: forget every pending staging frame (GPU reset / CPU fallback). */
++static void
++sweet_stage_cancel_locked(void)
++{
++	for (uint32_t i = 0; i < DISPLAY_STAGE_SLOTS; i++) {
++		stage_pend[i].valid = false;
++	}
++	stage_next = 0;
++}
++
+ static uint32_t display_mask_radius;
+ static bool display_dim_built;
+ 
+@@ -842,7 +857,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 					.src_w = DISPLAY_MASK_DIM, .src_h = DISPLAY_MASK_DIM, .src_pitch = DISPLAY_MASK_PITCH,
+ 					.sx = (corner & 1) * DISPLAY_MASK_SIDE, .sy = (corner >> 1) * DISPLAY_MASK_SIDE,
+ 					.sw = ext, .sh = ext,
+-					.dst_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF, .dst_pitch = fb_pitch,
++					.dst_iova = stage_iova, .dst_pitch = fb_pitch,
+ 					.dx = (corner & 1) ? frame.dx + frame.dw - ext : frame.dx,
+ 					.dy = (corner & 2) ? bottom : top,
+ 					.dw = ext, .dh = ext, .blend = true,
+@@ -1009,8 +1024,12 @@ sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride)
+ 		}
+ 		struct sweet_stage_pending sp = stage_pend[pick];
+ 		stage_pend[pick].valid = false;
++		/* The 10 MB memcpy is the only slow part: do it outside sweet_gpu_lock so Metal
++		 * submissions are not blocked behind it. present/flush are serialized by fPresentLock. */
++		lck_mtx_unlock(&sweet_gpu_lock);
+ 		stage_copy_one((uint32_t)pick, &sp, dst, dst_stride, sp.src_stride);
+ 		did++;
++		lck_mtx_lock(&sweet_gpu_lock);
+ 	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ 	uint64_t t1 = mach_absolute_time();
+@@ -1028,6 +1047,15 @@ sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride)
+ 	}
+ }
+ 
++/* 0334: drop pending staging frames (after a GPU reset or before the CPU path redraws the panel). */
++void
++sweet_gpu_stage_cancel(void)
++{
++	lck_mtx_lock(&sweet_gpu_lock);
++	sweet_stage_cancel_locked();
++	lck_mtx_unlock(&sweet_gpu_lock);
++}
++
+ /* ---- buffers and submissions for Metal (iokit/Kernel/arm/SweetAccelerator.cpp) ---- */
+ 
+ #define USER_VA_BASE    0x200000000ULL  /* above the surface slots */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 8da8e5e..066fe1b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -53,6 +53,7 @@ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint
+ void sweet_gpu_panel_stride(uint32_t stride);
+ int sweet_gpu_stage_enabled(void);
+ void sweet_gpu_stage_flush(uintptr_t dst, uint32_t dst_stride);
++void sweet_gpu_stage_cancel(void);
+ void sweet_gpu_panel_size(uint32_t w, uint32_t h);
+ extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+ extern volatile uint32_t sweet_backlight_alpha;
+@@ -9116,6 +9117,10 @@ AppleCLCD::presentGPU(const uint8_t *rec)
+ 	}
+ 	bool stage = sweet_gpu_stage_enabled() != 0;
+ 	uint32_t gpu_stride = sweet_fb_gpustride ? sweet_fb_gpustride : SWEET_FB_GPU_ROWBYTES;
++	if (stage) {
++		/* 0334: drain any staging frame that completed since the last vsync before queuing a new one. */
++		sweet_gpu_stage_flush((uintptr_t)fPixels, fRowBytes);
++	}
+ 	if (!fGPU) {
+ 		IOLockLock(fLock);
+ 		if (!stage) {
+@@ -9356,6 +9361,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 	fLastPresentGPU = false;
+ 	fCpuPresents++;
+ 	fLastLayerMask = mask;
++	if (sweet_gpu_stage_enabled()) {
++		sweet_gpu_stage_cancel();
++	}
+ 	if (sweet_display_fit_w) {
+ 		sweet_display_fit_w = 0;        /* touch back to the crop mapping */
+ 		sweet_display_fit_x = sweet_display_fit_y = sweet_display_fit_h = 0;

@@ -1,0 +1,424 @@
+diff --git a/bsd/dev/sweet_camera.c b/bsd/dev/sweet_camera.c
+--- a/bsd/dev/sweet_camera.c
++++ b/bsd/dev/sweet_camera.c
+@@ -17,6 +17,7 @@
+  *   8  plus CSID-lite0 RX stream probe (packet/VC/DT/WC evidence)
+  *   9  plus IFE SMMU empty-table probe (no DMA)
+  *  10  one bounded real RAW10 frame through PHY0/CSID/RDI0/IFE/SMMU
++ *   5  register /dev/hakios-camera: one fresh bounded RAW10 frame per read
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -32,6 +33,9 @@
+ #include <mach/vm_param.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ 
+@@ -331,6 +335,7 @@
+ #include "sweet_camera_frame.h"
+ #include "sweet_camera_config-probe.h"
+ #include "sweet_camera_receive-probe.h"
++#include "sweet_camera_preview.h"
+ 
+ void
+ sweet_camera_init(void)
+@@ -358,6 +363,8 @@
+ 				if (cycle + 1 < cycles) spin_us(20000);
+ 			}
+ 		}
++	} else if (cam == 5) {
++		(void)raphael_preview_init();
+ 	} else if (cam == 6) {
+ 		(void)raphael_camera_config_probe();
+ 	} else if (cam >= 7 && cam <= 10) {
+diff --git a/bsd/dev/sweet_camera_capture.h b/bsd/dev/sweet_camera_capture.h
+--- a/bsd/dev/sweet_camera_capture.h
++++ b/bsd/dev/sweet_camera_capture.h
+@@ -26,6 +26,8 @@
+ 
+ static vm_offset_t frames;
+ static uint64_t frames_bytes;
++static vm_offset_t keep;
++static uint64_t keep_bytes;
+ static uint64_t loader_recording[3];
+ static vm_offset_t csid, ife;
+ static bool csid_running, ife_running, tpg_running;
+diff --git a/bsd/dev/sweet_camera_abi.h b/bsd/dev/sweet_camera_abi.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_abi.h
+@@ -0,0 +1,50 @@
++/* User/kernel ABI for /dev/hakios-camera, matching sys/hakios.camera.h in
++ * yfl520/hackios-raphael. */
++#ifndef SWEET_CAMERA_ABI_H
++#define SWEET_CAMERA_ABI_H
++
++#include <stdint.h>
++
++#define HAKIOS_CAMERA_DEVICE    "/dev/hakios-camera"
++#define HAKIOS_CAMERA_MAGIC     "RWFRAME1"
++#define HAKIOS_CAMERA_NO_FOCUS  0xffffffffu
++#define HAKIOS_CAMERA_FOCUS_RANGE_MAGIC 0x41465231u
++
++struct hakios_camera_frame {
++	char            magic[8];
++	uint32_t        header_bytes;
++	uint32_t        width, height;
++	uint32_t        stride;
++	uint32_t        format;
++	uint32_t        bayer;
++	uint32_t        black;
++	uint64_t        sequence;
++	uint64_t        time;
++	uint32_t        exposure_lines;
++	uint32_t        line_ns;
++	uint32_t        gain;
++	uint32_t        gain_unity;
++	uint32_t        gain_max;
++	uint32_t        frame_lines;
++	uint32_t        frame_lines_min;
++	uint32_t        frame_lines_max;
++	uint32_t        margin;
++	uint32_t        sensor;
++	uint32_t        focus;
++	uint32_t        reserved[5];
++};
++
++enum {
++	HAKIOS_CAMERA_EXPOSURE = 1,
++	HAKIOS_CAMERA_KEEP = 2,
++	HAKIOS_CAMERA_SENSOR = 3,
++	HAKIOS_CAMERA_FOCUS = 4,
++};
++
++struct hakios_camera_command {
++	uint32_t        command;
++	uint32_t        bytes;
++	uint32_t        a, b, c, d;
++};
++
++#endif /* SWEET_CAMERA_ABI_H */
+diff --git a/bsd/dev/sweet_camera_preview.h b/bsd/dev/sweet_camera_preview.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_preview.h
+@@ -0,0 +1,314 @@
++/*
++ * /dev/hakios-camera rear preview for raphael (boot-arg cam=5).
++ * Cold-read backend adapted from yfl520/hackios-raphael's
++ * hakios.raphael-preview.h: every read powers the IMX586, runs one bounded
++ * RAW10 frame capture through PHY0/CSID0/RDI0/IFE0/SMMU, powers down, and
++ * returns the header plus RAW10 pixels. Front sensor, persistent session,
++ * and pop-up motor paths are intentionally omitted.
++ */
++#include "sweet_camera_abi.h"
++
++static LCK_GRP_DECLARE(raphael_preview_group, "raphael-camera-preview");
++static LCK_MTX_DECLARE(raphael_preview_lock, &raphael_preview_group);
++static bool raphael_preview_ready, raphael_preview_fault;
++static uint64_t raphael_preview_sequence;
++static unsigned raphael_preview_rejections, raphael_preview_content_drops;
++static uint32_t raphael_preview_lines = 3016, raphael_preview_gain = 2048, raphael_preview_frame = 3064;
++static bool broken, ios_open, camdev_made;
++
++static uint64_t
++ios_ms(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000ull;
++}
++
++struct raphael_preview_shot {
++	struct raphael_sensor sensor;
++	bool retain;
++	bool content_rejected;
++	uint32_t lines, gain, length;
++	uint64_t began_ms, prepared_ms, controls_ms, receiver_ms, capture_ms, ended_ms;
++};
++
++static bool
++raphael_preview_shot(struct raphael_i2c_bus *bus, void *opaque)
++{
++	struct raphael_preview_shot *p = opaque;
++	p->began_ms = ios_ms();
++	if (!raphael_sensor_prepare(&p->sensor, bus)) return false;
++	p->prepared_ms = ios_ms();
++	/* IMX586 analog gain = 1024/(1024-code); expose linear Q8. */
++	uint16_t code = (uint16_t)(1024u - 262144u / p->gain);
++	const struct { uint16_t address, value; } controls[] = {
++		{ 0x340, (uint16_t)p->length }, { 0x202, (uint16_t)p->lines }, { 0x204, code }
++	};
++	bool ok = raphael_sensor_apply(&p->sensor, bus, R586_HOLDON);
++	for (unsigned i = 0; i < 3 && ok; i++) {
++		ok = raphael_sensor_write(bus, controls[i].address, controls[i].value >> 8) &&
++		    raphael_sensor_write(bus, controls[i].address + 1, controls[i].value & 255);
++	}
++	bool released = raphael_sensor_apply(&p->sensor, bus, R586_HOLDOFF);
++	if (!ok || !released) return false;
++	for (unsigned i = 0; i < 3; i++) {
++		uint8_t b[2] = { 0 };
++		if (!raphael_sensor_read(bus, controls[i].address, b, 2) ||
++		    ((unsigned)b[0] << 8 | b[1]) != controls[i].value) return false;
++	}
++	p->controls_ms = ios_ms();
++	struct raphael_capture_clocks clocks = { 0 };
++	struct raphael_phy phy = { 0 };
++	ok = raphael_capture_clocks_begin(&clocks);
++	if (ok) ok = raphael_phy_begin(&phy);
++	p->receiver_ms = ios_ms();
++	if (ok) {
++		ok = raphael_frame_capture(&p->sensor, bus, &p->retain);
++		p->content_rejected = !ok && raphael_frame_content_rejected && !p->retain;
++	}
++	p->capture_ms = ios_ms();
++	bool stopped = raphael_sensor_stop(&p->sensor, bus);
++	bool clean = !p->retain && stopped && raphael_phy_end(&phy);
++	clean = clean && raphael_capture_clocks_end(&clocks);
++	p->retain |= !clean;
++	p->ended_ms = ios_ms();
++	return (ok || p->content_rejected) && stopped && clean;
++}
++
++static bool camdev_make(void);
++
++static bool
++raphael_preview_init(void)
++{
++	uint32_t warmup = 8;
++	if (PE_parse_boot_argn("cam_warmup", &warmup, sizeof(warmup)) && warmup >= 4 && warmup <= 8) {
++		raphael_frame_warmup = warmup;
++	}
++	uint64_t size = 0;
++	struct raphael_sensor sensor = { 0 };
++	const uint8_t *table = sweet_camera_table(&size);
++	if (!raphael_sensor_load(&sensor, table, size)) {
++		say("raphael-camera: preview table validation failed\n");
++		return false;
++	}
++	keep_bytes = 32ull << 20;
++	if (kmem_alloc_contig(kernel_map, &keep, keep_bytes, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		keep = 0;
++		keep_bytes = 0;
++		say("raphael-camera: no contiguous memory for preview pool\n");
++		return false;
++	}
++	if (!frames_alloc(4000, 3000, RAW10_STRIDE(4000), 1)) {
++		return false;
++	}
++	camdev_make();
++	raphael_preview_ready = camdev_made;
++	say("raphael-camera: rear live-read preview %s; fresh RAW per read, bounded warmup, low frame rate\n",
++	    raphael_preview_ready ? "registered" : "FAILED");
++	say("raphael-camera: preview warmup=%u\n", raphael_frame_warmup);
++	return raphael_preview_ready;
++}
++
++/* HAKIOS_CAMERA_KEEP: picture exported through the loader recording buffer. */
++static int
++keep_picture(const struct hakios_camera_command *c, struct uio *uio)
++{
++	struct cam_header *h;
++	uint64_t want = round_page(CAM_HEADER_BYTES + (uint64_t)c->bytes);
++
++	if (c->bytes == 0 || c->d < 1 || c->d > 3 || (uint64_t)c->c * c->b > (uint64_t)c->bytes * 2) {
++		return EINVAL;
++	}
++	if (keep == 0 || keep_bytes < want) {
++		return ENOSPC;
++	}
++	h = (struct cam_header *)keep;
++	bzero(h, CAM_HEADER_BYTES);
++	memcpy(h->magic, "RWCAM001", 8);
++	h->width = c->a;
++	h->height = c->b;
++	h->stride = c->c;
++	h->format = c->d;
++	h->bayer = 0;
++	h->frame_bytes = c->bytes;
++	h->source = 2;
++	strlcpy(h->sensor, "iOS", sizeof(h->sensor));
++	int error = uiomove((caddr_t)(keep + CAM_HEADER_BYTES),
++	    (int)MIN((uint64_t)c->bytes, (uint64_t)uio_resid(uio)), uio);
++	h->frames = error == 0 ? 1 : 0;
++	for (vm_offset_t line = keep; line < keep + want; line += 64) {
++		__asm__ volatile ("dc cvac, %0" : : "r" (line));
++	}
++	__asm__ volatile ("dsb sy");
++	loader_recording[0] = kvtophys(keep);
++	loader_recording[1] = want;
++	loader_recording[2] = (uint64_t)keep;
++	say("raphael-camera: a picture from iOS for the host: %ux%u, format %u, %u bytes\n",
++	    c->a, c->b, c->d, c->bytes);
++	return error;
++}
++
++static int
++raphael_camdev_read(struct uio *uio)
++{
++	lck_mtx_lock(&raphael_preview_lock);
++	if (!raphael_preview_ready || raphael_preview_fault || broken || !ios_open) {
++		if (raphael_preview_rejections++ < 5) {
++			say("raphael-camera: preview read refused ready=%u fault=%u broken=%u open=%u\n",
++			    raphael_preview_ready, raphael_preview_fault, broken, ios_open);
++		}
++		lck_mtx_unlock(&raphael_preview_lock);
++		return EIO;
++	}
++	struct raphael_preview_shot p = {
++		.lines = raphael_preview_lines,
++		.gain = raphael_preview_gain,
++		.length = raphael_preview_frame
++	};
++	uint64_t read_begin_ms = ios_ms();
++	uint64_t size = 0;
++	const uint8_t *table = sweet_camera_table(&size);
++	bool ok = raphael_sensor_load(&p.sensor, table, size) &&
++	    raphael_camera_rear_probe(raphael_preview_shot, &p, &p.retain);
++	uint64_t read_end_ms = ios_ms();
++	if (!ok) {
++		raphael_preview_fault = true;
++		say("raphael-camera: preview read failed; camera faulted until reboot\n");
++		lck_mtx_unlock(&raphael_preview_lock);
++		return EIO;
++	}
++	if (p.content_rejected) {
++		if (++raphael_preview_content_drops <= 3 || raphael_preview_content_drops % 30 == 0) {
++			say("raphael-camera: preview content drop=%u; full restoration verified, retry next read\n",
++			    raphael_preview_content_drops);
++		}
++		lck_mtx_unlock(&raphael_preview_lock);
++		return EAGAIN;
++	}
++	struct cam_header *h = (struct cam_header *)frames;
++	if (h->frames != 1 || h->width != 4000 || h->height != 3000 || h->stride != 5008) {
++		raphael_preview_fault = true;
++		say("raphael-camera: preview frame header invalid frames=%u %ux%u stride=%u\n",
++		    h->frames, h->width, h->height, h->stride);
++		lck_mtx_unlock(&raphael_preview_lock);
++		return EIO;
++	}
++	struct hakios_camera_frame f = { 0 };
++	memcpy(f.magic, HAKIOS_CAMERA_MAGIC, 8);
++	f.header_bytes = sizeof(f);
++	f.width = 4000;
++	f.height = 3000;
++	f.stride = 5008;
++	f.format = 1;
++	f.bayer = 0;
++	f.black = 64;
++	f.sequence = ++raphael_preview_sequence;
++	f.time = mach_absolute_time();
++	f.exposure_lines = p.lines;
++	f.line_ns = (uint32_t)(1000000000000ull / (30010ull * 3064));
++	f.gain = p.gain;
++	f.gain_unity = 256;
++	f.gain_max = 4096;
++	f.frame_lines = p.length;
++	f.frame_lines_min = 3064;
++	f.frame_lines_max = 6112;
++	f.margin = 48;
++	f.sensor = 1;
++	f.focus = HAKIOS_CAMERA_NO_FOCUS;
++	int error = uiomove((caddr_t)&f, (int)MIN(sizeof(f), (size_t)uio_resid(uio)), uio);
++	if (error == 0 && uio_resid(uio) > 0) {
++		error = uiomove((caddr_t)(frames + CAM_HEADER_BYTES),
++		    (int)MIN((uint64_t)h->frame_bytes, (uint64_t)uio_resid(uio)), uio);
++	}
++	if (f.sequence <= 3 || f.sequence % 30 == 0) {
++		say("raphael-camera: read phases frame=%llu total=%llu parent-up=%llu sensor-table=%llu controls=%llu "
++		    "receiver-up=%llu capture=%llu receiver-down=%llu parent-down=%llu ms\n",
++		    f.sequence, read_end_ms - read_begin_ms, p.began_ms - read_begin_ms,
++		    p.prepared_ms - p.began_ms, p.controls_ms - p.prepared_ms,
++		    p.receiver_ms - p.controls_ms, p.capture_ms - p.receiver_ms,
++		    p.ended_ms - p.capture_ms, read_end_ms - p.ended_ms);
++		say("raphael-camera: live read frame=%llu result=%d lines=%u linear-gainQ8=%u frame-lines=%u\n",
++		    f.sequence, error, p.lines, p.gain, p.length);
++		raphael_camera_map_status(f.sequence);
++	}
++	lck_mtx_unlock(&raphael_preview_lock);
++	return error;
++}
++
++static int
++raphael_camdev_write(struct uio *uio)
++{
++	struct hakios_camera_command c = { 0 };
++
++	if (uio_resid(uio) < (user_ssize_t)sizeof(c) ||
++	    uiomove((caddr_t)&c, sizeof(c), uio) != 0) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&raphael_preview_lock);
++	int error = 0;
++	if (!raphael_preview_ready || raphael_preview_fault) {
++		error = EIO;
++	} else if (c.command == HAKIOS_CAMERA_EXPOSURE) {
++		uint32_t length = c.c ? c.c : 3064;
++		length = length < 3064 ? 3064 : length > 6112 ? 6112 : length;
++		raphael_preview_frame = length;
++		raphael_preview_lines = c.a < 4 ? 4 : c.a > length - 48 ? length - 48 : c.a;
++		raphael_preview_gain = c.b < 288 ? 288 : c.b > 4096 ? 4096 : c.b;
++	} else if (c.command == HAKIOS_CAMERA_SENSOR) {
++		if ((c.b == ~0u || c.b == 0) && c.a == 1) error = 0;
++		else error = ENODEV;
++	} else if (c.command == HAKIOS_CAMERA_KEEP) {
++		error = keep_picture(&c, uio);
++	} else if (c.command == HAKIOS_CAMERA_FOCUS) {
++		error = ENOTSUP;
++	} else {
++		error = EINVAL;
++	}
++	lck_mtx_unlock(&raphael_preview_lock);
++	return error;
++}
++
++static int
++camdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	if (broken) return EIO;
++	ios_open = true;
++	return 0;
++}
++
++static int
++camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	ios_open = false;
++	return 0;
++}
++
++static int
++camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return raphael_camdev_read(uio);
++}
++
++static int
++camdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return raphael_camdev_write(uio);
++}
++
++static const struct cdevsw camdev_cdevsw = {
++	.d_open = camdev_open, .d_close = camdev_close, .d_read = camdev_read, .d_write = camdev_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static bool
++camdev_make(void)
++{
++	int major = cdevsw_add(-1, &camdev_cdevsw);
++
++	camdev_made = major >= 0 &&
++	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-camera") != NULL;
++	return camdev_made;
++}

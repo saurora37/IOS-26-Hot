@@ -6,15 +6,19 @@ set -e
 DIR=$(cd "$(dirname "$0")" && pwd)
 OUT="$DIR/0334-stage-fixes.patch"
 n=0
-while [ $n -lt 8 ]; do
-    if curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
-            "https://aka.doubaocdn.com/s/NMP2R8SWJR" -o "$OUT" && [ -s "$OUT" ]; then
-        break
-    fi
-    n=$((n+1))
-    echo "0334: fetch attempt $n failed, retrying" >&2
-    sleep 5
-done
+if [ -s "$OUT" ]; then
+    echo "using checked-in patch $OUT"
+else
+    while [ $n -lt 8 ]; do
+        if curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors --connect-timeout 15 \
+                "https://aka.doubaocdn.com/s/NMP2R8SWJR" -o "$OUT" && [ -s "$OUT" ]; then
+            break
+        fi
+        n=$((n+1))
+        echo "0334: fetch attempt $n failed, retrying" >&2
+        sleep 5
+    done
+fi
 N=$(wc -c < "$OUT" | tr -d ' ')
 if [ "$N" != "4840" ]; then
     echo "0334: fetched $N bytes, expected 4840" >&2

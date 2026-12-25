@@ -1,0 +1,1761 @@
+diff --git a/bsd/dev/sweet_camera.c b/bsd/dev/sweet_camera.c
+--- a/bsd/dev/sweet_camera.c
++++ b/bsd/dev/sweet_camera.c
+@@ -12,6 +12,11 @@
+  *   2  plus read-only RPMh VRM requests (no power vote written)
+  *   3  bounded rear supply probe (reset low, MCLK off, full restore)
+  *   4  bounded rear IMX586 ID probe (power -> CCI0 0x1a reg 0x16 -> 0x0586)
++ *   6  bounded IMX586 mode-table configure (R586TB01 embedded, stream off)
++ *   7  stopped-sensor capture clocks + PHY0 v1.1 four-lane configure/restore
++ *   8  plus CSID-lite0 RX stream probe (packet/VC/DT/WC evidence)
++ *   9  plus IFE SMMU empty-table probe (no DMA)
++ *  10  one bounded real RAW10 frame through PHY0/CSID/RDI0/IFE/SMMU
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -19,6 +24,12 @@
+ #include <sys/errno.h>
+ #include <kern/clock.h>
+ #include <kern/locks.h>
++#include <kern/thread.h>
++#include <vm/vm_kern.h>
++#include <vm/memory_types.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ 
+@@ -227,7 +238,7 @@
+ {
+ 	uint32_t cam = 0;
+ 	if (!PE_parse_boot_argn("cam", &cam, sizeof(cam)) ||
+-	    (cam != 3 && cam != 4)) return false;
++	    cam < 3 || cam > 10) return false;
+ 	lck_mtx_lock(&rpmh_lock);
+ 	bool ok = !raphael_camera_power.active && !raphael_rpmh_faulted;
+ 	for (unsigned rail = 0; rail < 4 && ok; rail++) {
+@@ -308,6 +319,18 @@
+ }
+ 
+ #include "sweet_camera_clock-votes.h"
++#include "sweet_camera_table.h"
++#include "sweet_camera_sensor.h"
++#include "sweet_camera_capture.h"
++#include "sweet_camera_smmu.h"
++#include "sweet_camera_pages.h"
++#include "sweet_camera_capture-clocks.h"
++#include "sweet_camera_phy.h"
++#include "sweet_camera_csid.h"
++#include "sweet_camera_dma-probe.h"
++#include "sweet_camera_frame.h"
++#include "sweet_camera_config-probe.h"
++#include "sweet_camera_receive-probe.h"
+ 
+ void
+ sweet_camera_init(void)
+@@ -317,7 +340,7 @@
+ 	if (!PE_parse_boot_argn("cam", &cam, sizeof(cam)) || cam == 0) {
+ 		return;
+ 	}
+-	printf("SWEET CAMERA: init cam=%u (raphael stage A)\n", cam);
++	printf("SWEET CAMERA: init cam=%u (raphael stage A+B)\n", cam);
+ 	if (cam == 1 || cam == 2) {
+ 		raphael_camera_inspect();
+ 		if (cam == 2) raphael_camera_power_inspect();
+@@ -335,8 +358,12 @@
+ 				if (cycle + 1 < cycles) spin_us(20000);
+ 			}
+ 		}
++	} else if (cam == 6) {
++		(void)raphael_camera_config_probe();
++	} else if (cam >= 7 && cam <= 10) {
++		(void)raphael_camera_receive_probe(cam == 8, cam == 9, cam == 10);
+ 	} else {
+-		printf("SWEET CAMERA: cam=%u not implemented in stage A\n", cam);
++		printf("SWEET CAMERA: cam=%u not implemented in stage A+B\n", cam);
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_camera_table.h b/bsd/dev/sweet_camera_table.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_table.h
+@@ -0,0 +1,118 @@
++/* Generated from raphael ofilm IMX586 OEM module blob; SHA-256 51853fd2786133e689fd5f2c2d3da443ae70af915541f938bb7b45182b6dcae8. */
++/* Layout: ctab_head (64 B) + 6 stage descriptors (48 B) + 199 entries x 8 B. */
++static const uint8_t sweet_camera_imx586_table[1704] = {
++	0x52, 0x35, 0x38, 0x36, 0x54, 0x42, 0x30, 0x31, 0xa8, 0x06, 0x00, 0x00, 0xa0, 0x0f, 0x00, 0x00,
++	0xb8, 0x0b, 0x00, 0x00, 0x10, 0x32, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0xb8, 0x63, 0x1b,
++	0x10, 0x23, 0x00, 0x00, 0xf8, 0x0b, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x3a, 0x75, 0x00, 0x00,
++	0x03, 0x00, 0x00, 0x00, 0xc7, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00,
++	0xc3, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xc4, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++	0xc5, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xc6, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++	0x36, 0x01, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x37, 0x01, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x7e, 0x3c, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7f, 0x3c, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x11, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x3c, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x3c, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x02, 0x3c, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x3c, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x04, 0x3c, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x3c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x06, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x08, 0x3c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x3c, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0a, 0x3c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0c, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x3c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0e, 0x3c, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x3c, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x88, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x8e, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x82, 0x52, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x90, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x92, 0xf4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x92, 0xa7, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x02, 0x92, 0xf4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x92, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x04, 0x92, 0xf4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x92, 0xad, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x06, 0x92, 0xf4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x92, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x08, 0x92, 0xf4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x92, 0xb3, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0a, 0x92, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x92, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0c, 0x92, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x92, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0e, 0x92, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x92, 0x37, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x10, 0x92, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x92, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x12, 0x92, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x92, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x14, 0x92, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x92, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x16, 0x92, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x92, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x18, 0x92, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x19, 0x92, 0x3d, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x1a, 0x92, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1b, 0x92, 0x3e, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x1c, 0x92, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1d, 0x92, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x1e, 0x92, 0x77, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f, 0x92, 0x77, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x22, 0x92, 0xc4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x23, 0x92, 0x4b, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x24, 0x92, 0xc4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x25, 0x92, 0x4c, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x26, 0x92, 0xc4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x27, 0x92, 0x4d, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x10, 0x98, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x98, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xb2, 0x99, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb3, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xb4, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb5, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xb6, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe4, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xe5, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe6, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xe7, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe8, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xe9, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xea, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xeb, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xec, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xed, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x69, 0xa5, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x79, 0xa6, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0xc0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x1d, 0xc6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x25, 0xc6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x38, 0xc6, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3b, 0xc6, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x86, 0xe2, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa6, 0xe2, 0x32, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xc6, 0xe2, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x52, 0x98, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x54, 0x99, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xad, 0xa7, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xcb, 0xa7, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0xae, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0a, 0xae, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0xae, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x13, 0xae, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0xae, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x16, 0xae, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0xaf, 0x48, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x7c, 0xb0, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x13, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x42, 0x03, 0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x43, 0x03, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x40, 0x03, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x03, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x44, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x45, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x46, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x47, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x48, 0x03, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x49, 0x03, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x4a, 0x03, 0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4b, 0x03, 0x6f, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x20, 0x02, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x09, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x02, 0x09, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x46, 0x32, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x47, 0x32, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x15, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x04, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0a, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0c, 0x04, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x04, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0e, 0x04, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x04, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x4c, 0x03, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4d, 0x03, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x4e, 0x03, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4f, 0x03, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x01, 0x03, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x05, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x07, 0x03, 0xd7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0d, 0x03, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0f, 0x03, 0xce, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x20, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x11, 0x3c, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x3c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x13, 0x3c, 0x2d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x3f, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x14, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x81, 0x3f, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x8c, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x8d, 0x3f, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xf9, 0x3f, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x3f, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xff, 0x3f, 0x8c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x03, 0x02, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x25, 0x02, 0xf4, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x3f, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xe1, 0x3f, 0xf4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x05, 0x02, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x17, 0x02, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x19, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x0f, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x11, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x13, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x15, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe2, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xe3, 0x3f, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe4, 0x3f, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xe5, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x3e, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x3b, 0x3e, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x44, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x35, 0x44, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++
++static const uint8_t *
++sweet_camera_table(uint64_t *size)
++{
++	if (size) *size = sizeof(sweet_camera_imx586_table);
++	return sweet_camera_imx586_table;
++}
+diff --git a/bsd/dev/sweet_camera_sensor.h b/bsd/dev/sweet_camera_sensor.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_sensor.h
+@@ -0,0 +1,138 @@
++/* Rear-only IMX586 table transport. Caller owns the board supplies/reset/MCLK.
++ * This does not program CSI/DMA, operate a lens, or claim a frame was received.
++ * R586TB01 is made only by tools/raphael-imx586-tables.py from pinned V1 blobs.
++ */
++enum { R586_INIT, R586_MODE, R586_ON, R586_OFF, R586_HOLDON, R586_HOLDOFF, R586_STAGES };
++struct raphael_sensor_header {
++	char magic[8];
++	uint32_t bytes, width, height, lane_assign, lanes, pixel_clock, line_length,
++	    frame_length, settle, fps_milli, cfa, entries, stages, reserved;
++};
++struct raphael_sensor_stage { uint32_t first, count; };
++struct raphael_sensor_entry { uint16_t address; uint8_t value, reserved; uint32_t delay_us; };
++struct raphael_sensor {
++	const struct raphael_sensor_header *head;
++	const struct raphael_sensor_stage *stage;
++	const struct raphael_sensor_entry *entry;
++	bool prepared, stream_dirty;
++};
++_Static_assert(sizeof(struct raphael_sensor_header) == 64, "R586 header ABI");
++_Static_assert(sizeof(struct raphael_sensor_stage) == 8, "R586 stage ABI");
++_Static_assert(sizeof(struct raphael_sensor_entry) == 8, "R586 entry ABI");
++
++static bool
++raphael_sensor_load(struct raphael_sensor *s, const void *data, uint64_t size)
++{
++	/* A live session cannot be replaced even by an invalid table. */
++	if (!s || s->prepared || s->stream_dirty) return false;
++	s->head = NULL; s->stage = NULL; s->entry = NULL;
++	if (!data || ((uintptr_t)data & 3) || size < 64 + R586_STAGES * 8) return false;
++	const struct raphael_sensor_header *h = data;
++	if (memcmp(h->magic, "R586TB01", 8) || h->bytes != size || h->reserved ||
++	    h->width != 4000 || h->height != 3000 || h->lane_assign != 0x3210 ||
++	    h->lanes != 4 || h->pixel_clock != 459520000 || h->line_length != 8976 ||
++	    h->frame_length != 3064 || h->settle != 14 || h->fps_milli != 30010 ||
++	    h->cfa != 3 || h->entries != 199 || h->stages != R586_STAGES ||
++	    size != sizeof(*h) + R586_STAGES * 8 + (uint64_t)h->entries * 8) return false;
++	const struct raphael_sensor_stage *stage = (const void *)(h + 1);
++	const struct raphael_sensor_entry *entry = (const void *)(stage + R586_STAGES);
++	const unsigned counts[R586_STAGES] = { 103, 92, 1, 1, 1, 1 };
++	unsigned next = 0;
++	/* Validate every stage before allowing even its first bus transaction. */
++	for (unsigned i = 0; i < R586_STAGES; i++) {
++		if (stage[i].first != next || stage[i].count != counts[i]) return false;
++		next += counts[i];
++		for (unsigned j = stage[i].first; j < next; j++) {
++			if (entry[j].reserved || entry[j].delay_us > 100000) return false;
++			if (i < R586_ON && (entry[j].address == 0x100 ||
++			    entry[j].address == 0x103 || entry[j].address == 0x104)) return false;
++		}
++		if (i >= R586_ON) {
++			const struct raphael_sensor_entry *e = &entry[stage[i].first];
++			if (e->address != (i < R586_HOLDON ? 0x100 : 0x104) ||
++			    e->value != (i == R586_ON || i == R586_HOLDON) || e->delay_us) return false;
++		}
++	}
++	s->head = h; s->stage = stage; s->entry = entry;
++	return true;
++}
++
++static bool
++raphael_sensor_write(struct raphael_i2c_bus *bus, uint16_t address, uint8_t value)
++{
++	const uint8_t out[3] = { address >> 8, address & 255, value };
++	enum raphael_i2c_result r = raphael_i2c_transfer(bus, 0x1a, out, 3, NULL, 0);
++	if (r) say("raphael-camera: IMX586 write %#x failed (%u)\n", address, r);
++	return r == RAPHAEL_I2C_OK;
++}
++
++static bool
++raphael_sensor_read(struct raphael_i2c_bus *bus, uint16_t address, uint8_t *in, unsigned n)
++{
++	const uint8_t out[2] = { address >> 8, address & 255 };
++	return raphael_i2c_transfer(bus, 0x1a, out, 2, in, n) == RAPHAEL_I2C_OK;
++}
++
++static bool
++raphael_sensor_apply(struct raphael_sensor *s, struct raphael_i2c_bus *bus, unsigned stage)
++{
++	if (!s || !s->head || stage >= R586_STAGES) return false;
++	const struct raphael_sensor_stage *p = &s->stage[stage];
++	for (unsigned i = 0; i < p->count; i++) {
++		const struct raphael_sensor_entry *e = &s->entry[p->first + i];
++		if (!raphael_sensor_write(bus, e->address, e->value)) return false;
++		if (e->delay_us) spin_us(e->delay_us);
++	}
++	return true;
++}
++
++static bool
++raphael_sensor_stop(struct raphael_sensor *s, struct raphael_i2c_bus *bus)
++{
++	if (!s) return false;
++	if (!s->stream_dirty) { s->prepared = false; return true; }
++	uint8_t value = 0xff;
++	if (!raphael_sensor_apply(s, bus, R586_OFF) ||
++	    !raphael_sensor_read(bus, 0x100, &value, 1) || value) return false;
++	s->stream_dirty = false; s->prepared = false;
++	return true;
++}
++
++static bool
++raphael_sensor_prepare(struct raphael_sensor *s, struct raphael_i2c_bus *bus)
++{
++	if (!s || !s->head || s->prepared || s->stream_dirty) return false;
++	uint8_t id[2] = { 0 };
++	if (!raphael_sensor_read(bus, 0x16, id, 2) || id[0] != 5 || id[1] != 0x86) return false;
++	/* A failed write can still have reached the sensor: cleanup stays required. */
++	s->stream_dirty = true;
++	if (!raphael_sensor_stop(s, bus)) return false;
++	if (!raphael_sensor_apply(s, bus, R586_INIT) || !raphael_sensor_apply(s, bus, R586_MODE)) return false;
++	/* Critical final values, compared to the reviewed module. No stream-on here. */
++	const struct { uint16_t address; uint8_t value; } checks[] = {
++		{0x136,0x13}, {0x137,0x33}, {0x112,10}, {0x113,10}, {0x114,3},
++		{0x340,0x0b}, {0x341,0xf8}, {0x342,0x23}, {0x343,0x10},
++		{0x34c,0x0f}, {0x34d,0xa0}, {0x34e,0x0b}, {0x34f,0xb8}, {0x100,0},
++	};
++	for (unsigned i = 0; i < sizeof(checks)/sizeof(checks[0]); i++) {
++		uint8_t value = 0;
++		if (!raphael_sensor_read(bus, checks[i].address, &value, 1) || value != checks[i].value) {
++			say("raphael-camera: IMX586 verify %#x got %#x expected %#x\n",
++			    checks[i].address, value, checks[i].value);
++			return false;
++		}
++	}
++	s->prepared = true;
++	say("raphael-camera: IMX586 configured 4000x3000 RAW10 DPHY4; stream still off\n");
++	return true;
++}
++
++static bool
++raphael_sensor_start(struct raphael_sensor *s, struct raphael_i2c_bus *bus)
++{
++	if (!s || !s->prepared || s->stream_dirty) return false;
++	s->stream_dirty = true;
++	uint8_t value = 0;
++	return raphael_sensor_apply(s, bus, R586_ON) &&
++	       raphael_sensor_read(bus, 0x100, &value, 1) && value == 1;
++}
+diff --git a/bsd/dev/sweet_camera_capture.h b/bsd/dev/sweet_camera_capture.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_capture.h
+@@ -0,0 +1,308 @@
++/*
++ * Minimal CSID/IFE/SMMU capture backend for the raphael stage-B probes.
++ * Extracted from yfl520/hackios-raphael kernel/bsd/dev/hakios.camera.c:
++ * frames_alloc(), blk_put(), wait_reg(), csid_config(), ife_config(),
++ * show_paths(), paths_down() and the cam_header/register definitions those
++ * helpers use.  Only the rear IMX586 RAW10 path is kept.
++ */
++#define FRAME_ADDRESSES         0x40000000ull
++#define CAM_HEADER_BYTES        4096
++#define CAM_FRAMES              2
++
++struct cam_header {
++	char            magic[8];
++	uint32_t        width, height;
++	uint32_t        stride;
++	uint32_t        format;
++	uint32_t        bayer;
++	uint32_t        frames;
++	uint32_t        frame_bytes;
++	uint32_t        source;
++	char            sensor[16];
++	uint32_t        last;
++};
++
++extern uint64_t kvtophys(vm_offset_t va);
++
++static vm_offset_t frames;
++static uint64_t frames_bytes;
++static uint64_t loader_recording[3];
++static vm_offset_t csid, ife;
++static bool csid_running, ife_running, tpg_running;
++
++static LCK_GRP_DECLARE(sweet_cam_smmu_group, "sweet-camera-smmu");
++static LCK_MTX_DECLARE(hakios_smmu_lock, &sweet_cam_smmu_group);
++
++#define RAW10_DT                0x2b
++#define RAW10_STRIDE(width)     (((width) * 10 / 8 + 15) & ~15u)
++
++#define CSID_PHYS               0x0acc8000UL
++#define IFE_PHYS                0x0acc4000UL
++
++#define CSID_HW_VERSION         0x000
++#define CSID_RST_STROBES        0x010
++#define CSID_CSI2_RX_IRQ_STATUS 0x020
++#define CSID_CSI2_RX_IRQ_MASK   0x024
++#define CSID_CSI2_RX_IRQ_CLEAR  0x028
++#define CSID_RDI0_IRQ_STATUS    0x030
++#define CSID_RDI0_IRQ_MASK      0x034
++#define CSID_RDI0_IRQ_CLEAR     0x038
++#define CSID_TOP_IRQ_STATUS     0x070
++#define CSID_TOP_IRQ_MASK       0x074
++#define CSID_TOP_IRQ_CLEAR      0x078
++#define CSID_IRQ_CMD            0x080
++#define CSID_CSI2_RX_CFG0       0x100
++#define CSID_CSI2_RX_CFG1       0x104
++#define CSID_CSI2_RX_PKTS       0x160
++#define CSID_CSI2_RX_ECC        0x164
++#define CSID_CSI2_RX_CRC        0x168
++#define CSID_RDI0_CFG0          0x200
++#define CSID_RDI0_CFG1          0x204
++#define CSID_RDI0_CTRL          0x208
++#define CSID_RDI0_FRM_DROP_PATTERN 0x20c
++#define CSID_RDI0_FRM_DROP_PERIOD  0x210
++#define CSID_RDI0_IRQ_SUB_PATTERN  0x214
++#define CSID_RDI0_IRQ_SUB_PERIOD   0x218
++#define CSID_RDI0_PIX_DROP_PATTERN 0x224
++#define CSID_RDI0_PIX_DROP_PERIOD  0x228
++#define CSID_RDI0_LINE_DROP_PATTERN 0x22c
++#define CSID_RDI0_LINE_DROP_PERIOD  0x230
++#define CSID_RDI0_STATUS        0x250
++#define CSID_RDI0_BYTES_PING    0x2e0
++#define CSID_RDI0_BYTES_PONG    0x2e4
++#define CSID_TPG_CTRL           0x600
++#define CSID_TPG_VC_CFG0        0x604
++#define CSID_TPG_VC_CFG1        0x608
++#define CSID_TPG_LFSR_SEED      0x60c
++#define CSID_TPG_DT0_CFG0       0x610
++#define CSID_TPG_DT0_CFG1       0x614
++#define CSID_TPG_DT0_CFG2       0x618
++#define CSID_TPG_COLOR_BARS_CFG 0x640
++#define CSID_TPG_COMMON_GEN_CFG 0x648
++
++#define IFE_HW_VERSION          0x0000
++#define IFE_GLOBAL_RESET        0x0018
++#define IFE_IRQ_MASK0           0x005c
++#define IFE_IRQ_MASK1           0x0060
++#define IFE_IRQ_CLEAR0          0x0064
++#define IFE_IRQ_CLEAR1          0x0068
++#define IFE_IRQ_STATUS0         0x006c
++#define IFE_IRQ_STATUS1         0x0070
++#define IFE_IRQ_GLOBAL_CLEAR    0x0058
++#define IFE_VIOLATION_STATUS    0x007c
++#define IFE_REG_UPDATE          0x04ac
++#define BUS_HW_VERSION          0x2000
++#define BUS_CGC_OVD             0x200c
++#define BUS_IRQ_MASK1           0x2048
++#define BUS_IRQ_CLEAR0          0x2050
++#define BUS_IRQ_CLEAR1          0x2054
++#define BUS_IRQ_CLEAR2          0x2058
++#define BUS_IRQ_STATUS0         0x205c
++#define BUS_IRQ_STATUS1         0x2060
++#define BUS_IRQ_STATUS2         0x2064
++#define BUS_IRQ_GLOBAL_CLEAR    0x2068
++#define BUS_COMP_ERROR          0x206c
++#define BUS_ADDR_SYNC_FRAME_HDR 0x2080
++#define BUS_ADDR_SYNC_NO_SYNC   0x2084
++#define BUS_TEST_CTRL           0x211c
++#define WM0_STATUS0             0x2200
++#define WM0_STATUS1             0x2204
++#define WM0_CFG                 0x2208
++#define WM0_IMAGE_ADDR          0x2214
++#define WM0_IMAGE_ADDR_OFFSET   0x2218
++#define WM0_WIDTH               0x221c
++#define WM0_HEIGHT              0x2220
++#define WM0_PACKER              0x2224
++#define WM0_STRIDE              0x2228
++#define WM0_IRQ_SUB_PERIOD      0x2248
++#define WM0_IRQ_SUB_PATTERN     0x224c
++#define WM0_FRAMEDROP_PERIOD    0x2250
++#define WM0_FRAMEDROP_PATTERN   0x2254
++#define WM0_FRAME_INC           0x2258
++#define WM0_BURST_LIMIT         0x225c
++
++#define RDI0_SOF                (1u << 27)
++#define WM0_DONE                1u
++
++static void
++give_up(const char *why)
++{
++	say("raphael-camera: capture stopped: %s\n", why);
++}
++
++static bool
++frames_alloc(uint32_t width, uint32_t height, uint32_t stride, uint32_t source)
++{
++	struct cam_header *h;
++	uint32_t frame_bytes = stride * height;
++
++	frames_bytes = round_page(CAM_HEADER_BYTES + (uint64_t)CAM_FRAMES * frame_bytes);
++	if (kmem_alloc_contig(kernel_map, &frames, frames_bytes, PAGE_MASK, 0, 0,
++	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		say("raphael-camera: no contiguous memory for %u frames (%llu KB)\n",
++		    CAM_FRAMES, frames_bytes >> 10);
++		return false;
++	}
++	h = (struct cam_header *)frames;
++	memcpy(h->magic, "RWCAM001", 8);
++	h->width = width;
++	h->height = height;
++	h->stride = stride;
++	h->format = 1;
++	h->bayer = 0;
++	h->frame_bytes = frame_bytes;
++	h->source = source;
++	strlcpy(h->sensor, source ? "IMX586" : "CSID TPG", sizeof(h->sensor));
++	for (vm_offset_t line = frames; line < frames + frames_bytes; line += 64) {
++		__asm__ volatile ("dc civac, %0" : : "r" (line));
++	}
++	__asm__ volatile ("dsb sy");
++	loader_recording[0] = kvtophys(frames);
++	loader_recording[1] = frames_bytes;
++	loader_recording[2] = (uint64_t)frames;
++	say("raphael-camera: %llu KB for %u frames at %#llx\n", frames_bytes >> 10, CAM_FRAMES,
++	    loader_recording[0]);
++	return true;
++}
++
++static bool
++blk_put(vm_offset_t base, const char *what, uint32_t offset, uint32_t value, bool check)
++{
++	wr(base + offset, value);
++	__asm__ volatile ("dsb sy");
++	if (check && rd(base + offset) != value) {
++		say("raphael-camera: %s %#x <- %#x, but it reads %#x\n", what, offset, value, rd(base + offset));
++		give_up("a camera register that did not read back");
++		return false;
++	}
++	return true;
++}
++
++static bool
++wait_reg(vm_offset_t base, uint32_t offset, uint32_t mask, uint32_t want, uint32_t us)
++{
++	for (uint32_t waited = 0; waited <= us; waited += 10) {
++		if ((rd(base + offset) & mask) == want) return true;
++		spin_us(10);
++	}
++	return false;
++}
++
++static bool
++csid_config(int phy, unsigned lanes, uint32_t lane_cfg, uint32_t vc, uint32_t width, uint32_t height, bool cphy)
++{
++	uint32_t cfg0 = vc << 22 | RAW10_DT << 16 | 0u << 27 | 0xfu << 12 | 0u << 10 | 1u << 2 | 3u;
++
++	if (!blk_put(csid, "CSID", CSID_CSI2_RX_CFG0, (lanes - 1) | lane_cfg << 4 | (uint32_t)cphy << 24 |
++	    (uint32_t)(phy < 0 ? 0 : phy & 3) << 20, true) ||
++	    !blk_put(csid, "CSID", CSID_CSI2_RX_CFG1, 1u << 6 | 1u, true)) {
++		return false;
++	}
++	if (phy < 0) {
++		if (!blk_put(csid, "CSID", CSID_TPG_VC_CFG0, 0u << 16 | 1u << 10 | vc, true) ||
++		    !blk_put(csid, "CSID", CSID_TPG_VC_CFG1, 0x3ffu << 12 | 0x740, true) ||
++		    !blk_put(csid, "CSID", CSID_TPG_LFSR_SEED, 0x12345678, true) ||
++		    !blk_put(csid, "CSID", CSID_TPG_DT0_CFG0, width << 16 | height, true) ||
++		    !blk_put(csid, "CSID", CSID_TPG_DT0_CFG1, RAW10_DT, true) ||
++		    !blk_put(csid, "CSID", CSID_TPG_DT0_CFG2, (3u - 1) << 16 | 0x8, true) ||
++		    !blk_put(csid, "CSID", CSID_TPG_COLOR_BARS_CFG, 1u << 5, true) ||
++		    !blk_put(csid, "CSID", CSID_TPG_COMMON_GEN_CFG, 0, true)) {
++			return false;
++		}
++	}
++	if (!blk_put(csid, "CSID", CSID_RDI0_CFG0, cfg0, true) ||
++	    !blk_put(csid, "CSID", CSID_RDI0_CFG1, 2, true) ||
++	    !blk_put(csid, "CSID", CSID_RDI0_FRM_DROP_PERIOD, 1, true) ||
++	    !blk_put(csid, "CSID", CSID_RDI0_FRM_DROP_PATTERN, 0, true) ||
++	    !blk_put(csid, "CSID", CSID_RDI0_IRQ_SUB_PERIOD, 1, true) ||
++	    !blk_put(csid, "CSID", CSID_RDI0_IRQ_SUB_PATTERN, 0, true) ||
++	    !blk_put(csid, "CSID", CSID_RDI0_PIX_DROP_PATTERN, 0, true) ||
++	    !blk_put(csid, "CSID", CSID_RDI0_PIX_DROP_PERIOD, 1, true) ||
++	    !blk_put(csid, "CSID", CSID_RDI0_LINE_DROP_PATTERN, 0, true) ||
++	    !blk_put(csid, "CSID", CSID_RDI0_LINE_DROP_PERIOD, 1, true) ||
++	    !blk_put(csid, "CSID", CSID_RDI0_CTRL, 0, true) ||
++	    !blk_put(csid, "CSID", CSID_RDI0_CFG0, cfg0 | 1u << 31, true)) {
++		return false;
++	}
++	csid_running = true;
++	return blk_put(csid, "CSID", CSID_RDI0_CTRL, 1, true) &&
++	       blk_put(csid, "CSID", CSID_RDI0_IRQ_MASK, 1u << 1 | 1u << 2 | 1u << 3 | 1u << 4 | 1u << 5 | 1u << 6, true);
++}
++
++static bool
++ife_config(uint64_t address, uint32_t frame_bytes, uint32_t frame_inc)
++{
++	(void)frame_bytes;
++	if (!hakios_is_raphael()) {
++		blk_put(ife, "IFE", IFE_IRQ_MASK0, 1u << 31, false);
++		blk_put(ife, "IFE", IFE_GLOBAL_RESET, 0x3f9f, false);
++		if (!wait_reg(ife, IFE_IRQ_STATUS0, 1u << 31, 1u << 31, 100000)) {
++			say("raphael-camera: the IFE does not reset (irq %#x)\n", rd(ife + IFE_IRQ_STATUS0));
++			give_up("an IFE that does not reset");
++			return false;
++		}
++		blk_put(ife, "IFE", IFE_IRQ_CLEAR0, 0xffffffff, false);
++		blk_put(ife, "IFE", IFE_IRQ_CLEAR1, 0xffffffff, false);
++		blk_put(ife, "IFE", IFE_IRQ_GLOBAL_CLEAR, 1, false);
++	}
++	say("raphael-camera: IFE-lite 0 reset (version %#x, bus %#x)\n",
++	    rd(ife + IFE_HW_VERSION), rd(ife + BUS_HW_VERSION));
++	if (!blk_put(ife, "IFE", BUS_ADDR_SYNC_FRAME_HDR, 0, true) ||
++	    !blk_put(ife, "IFE", BUS_CGC_OVD, 0xfffff, false) ||
++	    (!hakios_is_raphael() && !blk_put(ife, "IFE", BUS_TEST_CTRL, 0, false)) ||
++	    !blk_put(ife, "IFE", BUS_ADDR_SYNC_NO_SYNC, 0xffffff, false) ||
++	    !blk_put(ife, "IFE", WM0_BURST_LIMIT, 0xf, true) ||
++	    !blk_put(ife, "IFE", WM0_WIDTH, 0xff01, true) ||
++	    !blk_put(ife, "IFE", WM0_HEIGHT, 0, true) ||
++	    !blk_put(ife, "IFE", WM0_PACKER, 0, true) ||
++	    !blk_put(ife, "IFE", WM0_STRIDE, 0xff01, true) ||
++	    !blk_put(ife, "IFE", WM0_FRAMEDROP_PERIOD, 0, true) ||
++	    !blk_put(ife, "IFE", WM0_FRAMEDROP_PATTERN, 1, true) ||
++	    !blk_put(ife, "IFE", WM0_IRQ_SUB_PERIOD, 0, true) ||
++	    !blk_put(ife, "IFE", WM0_IRQ_SUB_PATTERN, 1, true) ||
++	    !blk_put(ife, "IFE", BUS_IRQ_MASK1, 1, false) ||
++	    !blk_put(ife, "IFE", WM0_IMAGE_ADDR, (uint32_t)address, false) ||
++	    !blk_put(ife, "IFE", WM0_FRAME_INC, frame_inc, true) ||
++	    !blk_put(ife, "IFE", WM0_CFG, 3, true)) {
++		return false;
++	}
++	ife_running = true;
++	return blk_put(ife, "IFE", IFE_REG_UPDATE, 0x2, false);
++}
++
++static void
++show_paths(const char *when)
++{
++	say("raphael-camera: %s: CSID rx irq %#x, packets %u, ecc %#x, crc %u; RDI0 irq %#x status %#x, bytes %u/%u; "
++	    "IFE irq %#x %#x, violation %#x; bus irq %#x %#x %#x, comp error %#x; WM0 status %#x %#x\n", when,
++	    rd(csid + CSID_CSI2_RX_IRQ_STATUS), rd(csid + CSID_CSI2_RX_PKTS),
++	    rd(csid + CSID_CSI2_RX_ECC), rd(csid + CSID_CSI2_RX_CRC),
++	    rd(csid + CSID_RDI0_IRQ_STATUS), rd(csid + CSID_RDI0_STATUS),
++	    rd(csid + CSID_RDI0_BYTES_PING), rd(csid + CSID_RDI0_BYTES_PONG),
++	    rd(ife + IFE_IRQ_STATUS0), rd(ife + IFE_IRQ_STATUS1),
++	    rd(ife + IFE_VIOLATION_STATUS), rd(ife + BUS_IRQ_STATUS0),
++	    rd(ife + BUS_IRQ_STATUS1), rd(ife + BUS_IRQ_STATUS2),
++	    rd(ife + BUS_COMP_ERROR), rd(ife + WM0_STATUS0), rd(ife + WM0_STATUS1));
++}
++
++static void
++paths_down(void)
++{
++	if (tpg_running) {
++		wr(csid + CSID_TPG_CTRL, 0);
++		tpg_running = false;
++	}
++	if (csid_running) {
++		wr(csid + CSID_RDI0_IRQ_MASK, 0);
++		wr(csid + CSID_RDI0_CTRL, (rd(csid + CSID_RDI0_CTRL) & ~3u) | 2);
++		wr(csid + CSID_RDI0_CFG0, rd(csid + CSID_RDI0_CFG0) & ~(1u << 31));
++		wr(csid + CSID_CSI2_RX_CFG0, 0);
++		csid_running = false;
++	}
++	if (ife_running) {
++		wr(ife + WM0_CFG, 0);
++		wr(ife + IFE_REG_UPDATE, 0x2);
++		spin_us(1000);
++		ife_running = false;
++	}
++}
+diff --git a/bsd/dev/sweet_camera_smmu.h b/bsd/dev/sweet_camera_smmu.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_smmu.h
+@@ -0,0 +1,226 @@
++/* Camera IFE stream group from live DT: 0840/0620 (8 aliases, one SMR).
++ * Caller holds hakios_smmu_lock through begin/use/end and publishes its 4K
++ * tables before begin. Stop all camera DMA before end. No global SCR0 writes.
++ * On failure keep tables/buffers allocated until end verifies restoration
++ * or a documented disabled, fault-routed, pointer-free retirement state.
++ */
++static const uint16_t raphael_smmu_cb_regs[] = {
++	0, 0x10, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x38, 0x3c
++};
++struct raphael_smmu {
++	vm_offset_t base, gr1, cb;
++	uint32_t match, context, saved_smr, saved_s2cr, saved_cbar, saved_cba2r, saved_cb[9];
++	uint16_t cb_dirty;
++	bool cbar_dirty, cba2r_dirty, smr_dirty, s2cr_dirty, ready, retired;
++};
++
++static void
++raphael_smmu_store(vm_offset_t at, uint32_t value)
++{
++#if defined(__aarch64__)
++	/* Qualcomm's mediated SMMU access may mishandle WZR stores. Require
++	 * an actual general register even for a compile-time zero. */
++	__asm__ volatile ("" : "+r" (value));
++	__asm__ volatile ("str %w0, [%1]" : : "r" (value), "r" (at) : "memory");
++#else
++	wr(at, value);
++#endif
++}
++
++static bool
++raphael_smmu_put(vm_offset_t at, uint32_t value)
++{
++	raphael_smmu_store(at, value);
++	__sync_synchronize();
++	uint32_t got = rd(at);
++	if (got != value) say("raphael-camera: SMMU readback %#llx got=%#x expected=%#x\n",
++	    (unsigned long long)at, got, value);
++	return got == value;
++}
++
++static bool
++raphael_smmu_flush(struct raphael_smmu *s)
++{
++	/* Forget both our ASID and the saved context's old ASID. */
++	raphael_smmu_store(s->cb + 0x610, s->context);
++	raphael_smmu_store(s->cb + 0x610, s->saved_cb[3] >> 16);
++	__sync_synchronize();
++	raphael_smmu_store(s->cb + 0x7f0, ~0u); /* downstream QCOM_DUMMY_VAL */
++	__sync_synchronize();
++	for (unsigned i = 0; i < 1000; i++) {
++		if (!(rd(s->cb + 0x7f4) & 1)) return true;
++		spin_us(10);
++	}
++	say("raphael-camera: SMMU context TLB sync timed out\n");
++	return false;
++}
++
++static bool
++raphael_smmu_cb_put(struct raphael_smmu *s, unsigned i, uint32_t value)
++{
++	s->cb_dirty |= 1u << i;
++	if (i == 1) {
++		/* Preserve implementation/reserved bits exposed in the active
++		 * context format; only alter PASIZE/AS/SEP fields we use. */
++		value = (rd(s->cb + 0x10) & ~0x38017u) | (value & 0x38017u);
++	}
++	return raphael_smmu_put(s->cb + raphael_smmu_cb_regs[i], value);
++}
++
++static bool
++raphael_smmu_begin(struct raphael_smmu *s, uint64_t root_pa)
++{
++	if (!s || s->ready || s->cb_dirty || s->cbar_dirty || s->cba2r_dirty ||
++	    s->smr_dirty || s->s2cr_dirty || !root_pa || (root_pa & 4095) ||
++	    root_pa >= (1ull << 36)) return false;
++	s->retired = false;
++	s->base = raphael_camera_map(0x15000000, 0x1000);
++	if (!s->base) return false;
++	uint32_t idr0 = rd(s->base + 0x20), idr1 = rd(s->base + 0x24);
++	unsigned page = idr1 >> 31 ? 0x10000 : 0x1000;
++	unsigned pages = 2u << ((idr1 >> 28) & 7);
++	unsigned matches = idr0 & 255, contexts = idr1 & 255;
++	if (!matches || !contexts || contexts > pages ||
++	    2ull * page * pages != 0x100000) return false;
++	bool used[256] = { false };
++	s->match = s->context = ~0u;
++	for (unsigned i = 0; i < matches; i++) {
++		uint32_t smr = rd(s->base + 0x800 + 4 * i);
++		uint32_t s2cr = rd(s->base + 0xc00 + 4 * i);
++		if (smr & 0x80000000u) {
++			used[s2cr & 255] = true;
++			if (!(((smr & 0x7fff) ^ 0x840u) &
++			    ~(((smr >> 16) & 0x7fff) | 0x620u))) {
++				say("raphael-camera: IFE stream group already owned by SMR%u\n", i);
++				return false;
++			}
++		} else if (s->match == ~0u) s->match = i;
++	}
++	if (s->match == ~0u) return false;
++	s->gr1 = raphael_camera_map(0x15000000 + page, 0x1000);
++	if (!s->gr1) return false;
++	for (unsigned i = 0; i < contexts; i++) {
++		if (used[i]) continue;
++		vm_offset_t cb = raphael_camera_map(0x15000000 + (uint64_t)(pages + i) * page, 0x1000);
++		if (!cb) return false;
++		/* Disabled, unreferenced, no old fault or pending sync. */
++		if ((rd(cb) & 1) || (rd(cb + 0x58) & 0xc00001feu) || (rd(cb + 0x7f4) & 1)) continue;
++		s->context = i; s->cb = cb; break;
++	}
++	if (s->context == ~0u) return false;
++	s->saved_smr = rd(s->base + 0x800 + 4 * s->match);
++	s->saved_s2cr = rd(s->base + 0xc00 + 4 * s->match);
++	s->saved_cbar = rd(s->gr1 + 4 * s->context);
++	s->saved_cba2r = rd(s->gr1 + 0x800 + 4 * s->context);
++	for (unsigned i = 0; i < 9; i++) s->saved_cb[i] = rd(s->cb + raphael_smmu_cb_regs[i]);
++	say("raphael-camera: SMMU selected SMR=%u CB=%u saved route=%#x/%#x CBAR=%#x CBA2R=%#x SCTLR=%#x TCR2=%#x IDR=%#x/%#x\n",
++	    s->match, s->context, s->saved_smr, s->saved_s2cr, s->saved_cbar,
++	    s->saved_cba2r, s->saved_cb[0], s->saved_cb[1], idr0, idr1);
++	/* Same 4K S1 table format used by this phone's validated WiFi path,
++	 * with independent context and 36-bit physical-address limit. */
++	s->cba2r_dirty = true;
++	if (!raphael_smmu_put(s->gr1 + 0x800 + 4 * s->context, 1)) return false;
++	s->cbar_dirty = true;
++	if (!raphael_smmu_put(s->gr1 + 4 * s->context, 0x1f300)) return false;
++	uint64_t ttbr = root_pa | (uint64_t)s->context << 48;
++	const uint32_t values[9] = {
++		0, 1u | 1u << 4 | 7u << 15, (uint32_t)ttbr, (uint32_t)(ttbr >> 32),
++		0, 0, 25u | 1u << 8 | 1u << 10 | 3u << 12 | 1u << 23, 0xf404ff44, 0
++	};
++	for (unsigned i = 0; i < 9; i++)
++		if (!raphael_smmu_cb_put(s, i, values[i])) return false;
++	/* ASIDPNE bit12 is not required: this helper explicitly invalidates
++	 * contexts on each transition. Handset reads that optional bit as zero. */
++	if (!raphael_smmu_flush(s) || !raphael_smmu_cb_put(s, 0, 0x127)) return false;
++	s->s2cr_dirty = true;
++	if (!raphael_smmu_put(s->base + 0xc00 + 4 * s->match, s->context)) return false;
++	s->smr_dirty = true;
++	if (!raphael_smmu_put(s->base + 0x800 + 4 * s->match, 0x86200840u)) return false;
++	s->ready = true;
++	return true;
++}
++
++static bool
++raphael_smmu_retire(struct raphael_smmu *s)
++{
++	/* Linux disables unassigned context banks instead of requiring their
++	 * original uninitialised register image. Only use this for an originally
++	 * unreferenced/disabled bank, after restoring the exact inactive route.
++	 * Remove all references to allocated tables, flush, and keep M=0. */
++	if (s->smr_dirty || s->s2cr_dirty || (s->saved_smr & 0x80000000u) ||
++	    (s->saved_cb[0] & 1) ||
++	    (rd(s->base + 0x800 + 4 * s->match) & 0x80000000u) ||
++	    rd(s->base + 0xc00 + 4 * s->match) != s->saved_s2cr ||
++	    (s->saved_s2cr & 0x30000u) != 0x20000u) return false;
++	if (!raphael_smmu_put(s->cb, 0) ||
++	    !raphael_smmu_put(s->gr1 + 0x800 + 4 * s->context, 1) ||
++	    !raphael_smmu_put(s->gr1 + 4 * s->context, 0x1f300)) return false;
++	for (unsigned i = 2; i < 6; i++)
++		if (!raphael_smmu_put(s->cb + raphael_smmu_cb_regs[i], 0)) return false;
++	if (!raphael_smmu_flush(s) || rd(s->cb) ||
++	    (rd(s->cb + 0x58) & 0xc00001feu)) return false;
++	s->cb_dirty = 0; s->cbar_dirty = s->cba2r_dirty = false;
++	s->retired = true;
++	say("raphael-camera: SMMU retired inactive bank: M=0, exact FAULT route, SMR invalid, TTBR0/1=0, TLB synced; configuration not byte-restored\n");
++	return true;
++}
++
++static bool
++raphael_smmu_end(struct raphael_smmu *s)
++{
++	if (!s) return false;
++	s->ready = false;
++	/* Remove routing before touching the translation context. */
++	if (s->smr_dirty) {
++		if (!raphael_smmu_put(s->base + 0x800 + 4 * s->match, s->saved_smr)) return false;
++		s->smr_dirty = false;
++	}
++	if (s->s2cr_dirty) {
++		vm_offset_t reg = s->base + 0xc00 + 4 * s->match;
++		if (!raphael_smmu_put(reg, s->saved_s2cr)) {
++			/* Linux arm-smmu-qcom.c bypass_quirk: some firmware ignores
++			 * FAULT writes and translates BYPASS writes into FAULT.
++			 * Only try after our SMR is invalid; verify the EXACT saved
++			 * fault value, never accept a real bypass as restoration. */
++			if ((s->saved_smr & 0x80000000u) ||
++			    (s->saved_s2cr & 0x30000u) != 0x20000u ||
++			    (rd(s->base + 0x800 + 4 * s->match) & 0x80000000u)) return false;
++			raphael_smmu_store(reg, (s->saved_s2cr & ~0x30000u) | 0x10000u);
++			__sync_synchronize();
++			if (rd(reg) != s->saved_s2cr) return false;
++			say("raphael-camera: Qualcomm S2CR FAULT quirk restore verified\n");
++		}
++		s->s2cr_dirty = false;
++	}
++	if (s->cb_dirty) {
++		if (!raphael_smmu_cb_put(s, 0, 0) || !raphael_smmu_flush(s)) return false;
++	}
++	/* CBAR/CBA2R select the interpretation of context registers. Restore
++	 * that format before writing its saved register values. */
++	if (s->cba2r_dirty) {
++		if (!raphael_smmu_put(s->gr1 + 0x800 + 4 * s->context, s->saved_cba2r)) return false;
++		s->cba2r_dirty = false;
++	}
++	if (s->cbar_dirty) {
++		if (!raphael_smmu_put(s->gr1 + 4 * s->context, s->saved_cbar)) {
++			/* A bare reset CBAR=0 can be rejected by the mediated SMMU.
++			 * Do not call this an exact restoration. A private disabled
++			 * bank can be retired under the stronger pointer-free checks. */
++			if (!s->saved_cbar && !s->saved_cba2r) return raphael_smmu_retire(s);
++			return false;
++		}
++		s->cbar_dirty = false;
++	}
++	if (s->cb_dirty) {
++		/* Keep SCTLR disabled until all other context/group registers match. */
++		for (unsigned i = 1; i < 9; i++) if (s->cb_dirty & (1u << i)) {
++			if (!raphael_smmu_put(s->cb + raphael_smmu_cb_regs[i], s->saved_cb[i])) return false;
++			s->cb_dirty &= ~(1u << i);
++		}
++	}
++	if (s->cb_dirty & 1) {
++		if (!raphael_smmu_put(s->cb, s->saved_cb[0])) return false;
++		s->cb_dirty &= ~1u;
++	}
++	return true;
++}
+diff --git a/bsd/dev/sweet_camera_pages.h b/bsd/dev/sweet_camera_pages.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_pages.h
+@@ -0,0 +1,38 @@
++/* Build bounded 4K, 39-bit stage-1 tables for one contiguous camera buffer.
++ * All physical addresses are supplied by the caller, checked below, and
++ * must stay allocated until SMMU restoration succeeds. No MMIO here.
++ */
++#define RAPHAEL_FRAME_IOVA 0x40000000ull
++#define RAPHAEL_MAX_FRAME_BYTES (64ull << 20)
++#define RAPHAEL_MAX_TABLE_PAGES 34
++static bool
++raphael_camera_pages(uint64_t *tables, uint64_t table_bytes, const uint64_t *table_pa,
++    unsigned table_count, uint64_t frame_pa, uint64_t frame_bytes)
++{
++	if (!tables || ((uintptr_t)tables & 4095) || !table_pa || !frame_bytes ||
++	    frame_bytes > RAPHAEL_MAX_FRAME_BYTES || (frame_bytes & 4095) ||
++	    !frame_pa || (frame_pa & 4095) || frame_pa >= (1ull << 36) ||
++	    frame_bytes > (1ull << 36) - frame_pa) return false;
++	unsigned thirds = (unsigned)((frame_bytes + 0x1fffff) >> 21);
++	unsigned count = 2 + thirds;
++	if (table_count != count || count > RAPHAEL_MAX_TABLE_PAGES || table_bytes != count * 4096ull)
++		return false;
++	for (unsigned i = 0; i < count; i++) {
++		uint64_t p = table_pa[i];
++		if (!p || (p & 4095) || p >= (1ull << 36) ||
++		    (p >= frame_pa && p - frame_pa < frame_bytes)) return false;
++		for (unsigned j = 0; j < i; j++) if (table_pa[j] == p) return false;
++	}
++	bzero(tables, (size_t)table_bytes);
++	tables[(RAPHAEL_FRAME_IOVA >> 30) & 511] = table_pa[1] | 3;
++	uint64_t *second = tables + 512;
++	for (unsigned t = 0; t < thirds; t++) {
++		second[((RAPHAEL_FRAME_IOVA >> 21) & 511) + t] = table_pa[2 + t] | 3;
++		uint64_t *third = tables + (2 + t) * 512;
++		for (unsigned p = 0; p < 512 && (uint64_t)(t * 512 + p) * 4096 < frame_bytes; p++)
++			/* Attr0 normal NC, EL1 RW, inner-shareable, AF/not-global. */
++			third[p] = (frame_pa + (uint64_t)(t * 512 + p) * 4096) |
++			    3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11;
++	}
++	return true;
++}
+diff --git a/bsd/dev/sweet_camera_capture-clocks.h b/bsd/dev/sweet_camera_capture-clocks.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_capture-clocks.h
+@@ -0,0 +1,171 @@
++/* SM8150-v2 capture clocks; caller holds the Titan/MCLK lifecycle above.
++ * No streaming or DMA. All clocks must be unowned. A failed stop/restore
++ * keeps dirty state and its PLL; caller must keep Titan and votes alive.
++ */
++static const uint16_t raphael_capture_pll_regs[] = {
++	4, 8, 0x40, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x0c, 0x10, 0x14
++};
++static const uint32_t raphael_capture_pll_values[] = {
++	0x3e, 0x44, 0x8000, 0x20485699, 0x2267, 0x24, 0, 0, 0x20, 0x3100, 0x805, 0xd0
++};
++static const struct { uint16_t cmd, cfg; } raphael_capture_roots[] = {
++	{ 0x7058, 0x20e }, /* slow AHB 600/7.5=80 */
++	{ 0xc170, 0x302 }, /* CAMNOC 400/1.5 */
++	{ 0xa064, 0x301 }, /* CPHY RX 400 */
++	{ 0x6004, 0x203 }, /* PHY0 timer 600/2 */
++	{ 0xc020, 0x301 }, /* CSID-lite0 400 */
++	{ 0xc004, 0x301 }, /* IFE-lite0 400 */
++};
++static const uint16_t raphael_capture_branches[] = {
++	/* live CPAS/PHY0/lite0 DT clocks; CORE_AHB c1c8 is not a consumer
++	 * dependency of this path and must not be programmed speculatively. */
++	0xc168, 0xc18c, 0x601c, 0x6020, 0xc038, 0xc040, 0xc01c
++};
++#define RAPHAEL_CAPTURE_BRANCHES 7
++struct raphael_capture_clocks {
++	vm_offset_t cc;
++	uint32_t pll[12], mode, opmode, cfg[6], branch[RAPHAEL_CAPTURE_BRANCHES];
++	bool pll_dirty, cfg_dirty[6], branch_dirty[RAPHAEL_CAPTURE_BRANCHES], ready;
++};
++
++static void
++raphael_capture_barrier(void)
++{
++#if defined(__aarch64__)
++	__asm__ volatile ("dsb sy" ::: "memory");
++#else
++	__sync_synchronize(); /* host fault-injection harness */
++#endif
++}
++
++static bool
++raphael_capture_branch(struct raphael_capture_clocks *c, unsigned i, uint32_t value)
++{
++	vm_offset_t reg = c->cc + raphael_capture_branches[i];
++	wr(reg, (rd(reg) & ~1u) | (value & 1));
++	/* clk_branch_toggle barriers before the delay/poll. Do not reject
++	 * an unpropagated write by reading immediately before that delay. */
++	raphael_capture_barrier();
++	if (!raphael_clock_wait(reg, 1, value & 1)) return false;
++	return raphael_clock_wait(reg, 0x80000000u, value & 1 ? 0 : 0x80000000u);
++}
++
++static bool
++raphael_capture_cfg(struct raphael_capture_clocks *c, unsigned i, uint32_t value)
++{
++	vm_offset_t cmd = c->cc + raphael_capture_roots[i].cmd;
++	if (!raphael_clock_wait(cmd, 1, 0) ||
++	    !raphael_clock_bits(cmd + 4, 0x371f, value)) return false;
++	wr(cmd, rd(cmd) | 1);
++	return raphael_clock_wait(cmd, 1, 0);
++}
++
++static bool
++raphael_capture_clocks_begin(struct raphael_capture_clocks *c)
++{
++	if (!c || c->ready || c->pll_dirty || !hakios_raphael_camera_capture_ready()) return false;
++	for (unsigned i = 0; i < 6; i++) if (c->cfg_dirty[i]) return false;
++	for (unsigned i = 0; i < RAPHAEL_CAPTURE_BRANCHES; i++) if (c->branch_dirty[i]) return false;
++	c->cc = raphael_camera_map(0x0ad00000, 0x10000);
++	if (!c->cc) return false;
++	if ((rd(c->cc + 0xc1bc) & 0x80000003u) != 0x80000000u) {
++		say("raphael-camera: capture Titan prerequisite raw=%#x\n", rd(c->cc + 0xc1bc));
++		return false;
++	}
++	c->mode = rd(c->cc); c->opmode = rd(c->cc + 0x38);
++	/* Reject output, FSM control, update/ACK, active/locked or running PLL. */
++	/* USER_CTL output selection may retain reset defaults while global
++	 * output and OPMODE are off; upstream trion_pll_is_enabled() tests
++	 * MODE/OPMODE, not USER_CTL. Preserve that inactive configuration. */
++	if ((c->mode & 0xe0500001u) || c->opmode) {
++		say("raphael-camera: capture PLL0 busy mode=%#x opmode=%#x\n", c->mode, c->opmode);
++		return false;
++	}
++	for (unsigned i = 0; i < 12; i++) c->pll[i] = rd(c->cc + raphael_capture_pll_regs[i]);
++	for (unsigned i = 0; i < 6; i++) {
++		vm_offset_t cmd = c->cc + raphael_capture_roots[i].cmd;
++		if (rd(cmd) & 3) {
++			say("raphael-camera: capture root %#x busy cmd=%#x\n",
++			    raphael_capture_roots[i].cmd, rd(cmd));
++			return false;
++		}
++		c->cfg[i] = rd(cmd + 4);
++	}
++	for (unsigned i = 0; i < RAPHAEL_CAPTURE_BRANCHES; i++) {
++		c->branch[i] = rd(c->cc + raphael_capture_branches[i]);
++		if (c->branch[i] & 1) {
++			say("raphael-camera: capture branch %#x busy value=%#x\n",
++			    raphael_capture_branches[i], c->branch[i]);
++			return false;
++		}
++	}
++	c->pll_dirty = true;
++	for (unsigned i = 0; i < 12; i++) {
++		vm_offset_t reg = c->cc + raphael_capture_pll_regs[i];
++		wr(reg, raphael_capture_pll_values[i]);
++		if (rd(reg) != raphael_capture_pll_values[i]) {
++			say("raphael-camera: PLL0 offset=%#x got=%#x expected=%#x\n",
++			    raphael_capture_pll_regs[i], rd(reg), raphael_capture_pll_values[i]);
++			return false;
++		}
++	}
++	/* TRION v2 configure: bypass HW update, standby, release reset. */
++	if (!raphael_clock_bits(c->cc, 0x800001u, 0x800000u)) return false;
++	wr(c->cc + 0x38, 0);
++	if (rd(c->cc + 0x38) || !raphael_clock_bits(c->cc, 4, 4)) return false;
++	wr(c->cc + 0x38, 1);
++	if (rd(c->cc + 0x38) != 1 ||
++	    !raphael_clock_wait(c->cc, 0x80000000u, 0x80000000u) ||
++	    !raphael_clock_wait(c->cc + 0x30, 0x04000000u, 0x04000000u)) return false;
++	if (!raphael_clock_bits(c->cc + 0x0c, 7, 7) ||
++	    !raphael_clock_bits(c->cc, 1, 1)) return false;
++	for (unsigned i = 0; i < 6; i++) {
++		c->cfg_dirty[i] = true;
++		if (!raphael_capture_cfg(c, i, raphael_capture_roots[i].cfg)) return false;
++	}
++	for (unsigned i = 0; i < RAPHAEL_CAPTURE_BRANCHES; i++) {
++		c->branch_dirty[i] = true;
++		if (!raphael_capture_branch(c, i, 1)) {
++			say("raphael-camera: capture branch %#x failed cfg=%#x slowcmd=%#x slowcfg=%#x PLL=%#x/%#x GDSC=%#x gdscclk=%#x\n",
++			    raphael_capture_branches[i], rd(c->cc + raphael_capture_branches[i]),
++			    rd(c->cc + 0x7058), rd(c->cc + 0x705c), rd(c->cc),
++			    rd(c->cc + 0x0c), rd(c->cc + 0xc1bc), rd(c->cc + 0xc1e4));
++			return false;
++		}
++	}
++	c->ready = true;
++	say("raphael-camera: capture PLL0 locked/calibrated; PHY0/lite0 clocks enabled\n");
++	return true;
++}
++
++static bool
++raphael_capture_clocks_end(struct raphael_capture_clocks *c)
++{
++	if (!c) return false;
++	c->ready = false;
++	for (unsigned i = RAPHAEL_CAPTURE_BRANCHES; i--;) if (c->branch_dirty[i]) {
++		if (!raphael_capture_branch(c, i, c->branch[i])) return false;
++		c->branch_dirty[i] = false;
++	}
++	for (unsigned i = 6; i--;) if (c->cfg_dirty[i]) {
++		if (!raphael_capture_cfg(c, i, c->cfg[i])) return false;
++		c->cfg_dirty[i] = false;
++	}
++	if (c->pll_dirty) {
++		if (!raphael_clock_bits(c->cc, 1, 0) ||
++		    !raphael_clock_bits(c->cc + 0x0c, 7, 0)) return false;
++		wr(c->cc + 0x38, 0);
++		if (rd(c->cc + 0x38) || !raphael_clock_wait(c->cc, 0x80000000u, 0)) return false;
++		/* Stop/reset before restoring configuration, then restore the saved
++		 * control bits. LOCK/ACTIVE/PCAL_DONE are hardware-owned state. */
++		if (!raphael_clock_bits(c->cc, 4, 0)) return false;
++		for (unsigned i = 0; i < 12; i++) {
++			vm_offset_t reg = c->cc + raphael_capture_pll_regs[i];
++			wr(reg, c->pll[i]);
++			if (rd(reg) != c->pll[i]) return false;
++		}
++		if (!raphael_clock_bits(c->cc, 0x800005u, c->mode)) return false;
++		c->pll_dirty = false;
++	}
++	return true;
++}
+diff --git a/bsd/dev/sweet_camera_phy.h b/bsd/dev/sweet_camera_phy.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_phy.h
+@@ -0,0 +1,157 @@
++/* Raphael PHY0 v1.1, rear IMX586 mode1, four-lane D-PHY only.
++ * Register sequence follows pinned SM8150 cam_csiphy_1_1_hwreg.h/core.c.
++ * Caller owns the idle PHY and keeps capture clocks/domain on until end
++ * succeeds; sensor must be stopped before end. No IRQ handler is installed:
++ * mask IRQ delivery and let a future capture session poll status registers.
++ * cam7 currently exercises stopped-sensor configuration only.
++ */
++#define RAPHAEL_PHY_REGS 77
++struct raphael_phy {
++	vm_offset_t base;
++	uint16_t offset[RAPHAEL_PHY_REGS];
++	uint32_t saved[RAPHAEL_PHY_REGS];
++	unsigned count;
++	bool dirty, ready;
++};
++
++static bool
++raphael_phy_write(struct raphael_phy *p, unsigned offset, uint32_t value)
++{
++	wr(p->base + offset, value);
++	uint32_t actual = rd(p->base + offset);
++	if (actual != value)
++		say("raphael-camera: PHY0 offset=%#x got=%#x expected=%#x\n", offset, actual, value);
++	return actual == value;
++}
++
++static bool
++raphael_phy_irq_drain(struct raphael_phy *p)
++{
++	uint32_t pending[11];
++	bool any = false;
++	for (unsigned i = 0; i < 11; i++) {
++		pending[i] = rd(p->base + 0x8b0 + 4 * i);
++		if (pending[i] & ~0xffu) return false;
++		any |= pending[i] != 0;
++	}
++	if (!any) return true;
++	/* Match mainline csiphy_isr(): keep sampled clear bits asserted
++	 * across the global command pulse, then clear strobes. Never enable IRQ delivery,
++	 * write a status register, or put W1C state in a restore snapshot. */
++	for (unsigned i = 0; i < 11; i++) {
++		wr(p->base + 0x858 + 4 * i, pending[i]);
++		__sync_synchronize();
++	}
++	wr(p->base + 0x828, 1); __sync_synchronize();
++	wr(p->base + 0x828, 0); __sync_synchronize();
++	for (unsigned i = 0; i < 11; i++) {
++		wr(p->base + 0x858 + 4 * i, 0);
++		__sync_synchronize();
++	}
++	for (unsigned attempt = 0; attempt < 100; attempt++) {
++		any = false;
++		for (unsigned i = 0; i < 11; i++) any |= rd(p->base + 0x8b0 + 4 * i) != 0;
++		if (!any) {
++			say("raphael-camera: PHY0 masked residual IRQ status cleared\n");
++			return true;
++		}
++		spin_us(10);
++	}
++	say("raphael-camera: PHY0 IRQ clear timed out\n");
++	return false;
++}
++
++static bool
++raphael_phy_begin(struct raphael_phy *p)
++{
++	if (!p || p->dirty || p->ready) return false;
++	p->base = raphael_camera_map(0x0ac65000, 0x1000);
++	if (!p->base) return false;
++	/* Do not commandeer enabled lanes, reset or IRQ delivery. Masked
++	 * residual status on an idle PHY is acknowledged below. */
++	if (rd(p->base + 0x814) || rd(p->base + 0x818) ||
++	    rd(p->base + 0x81c) || rd(p->base + 0x800)) {
++		say("raphael-camera: PHY0 busy common=%#x/%#x/%#x reset=%#x\n",
++		    rd(p->base + 0x814), rd(p->base + 0x818),
++		    rd(p->base + 0x81c), rd(p->base + 0x800));
++		return false;
++	}
++	for (unsigned i = 0; i < 11; i++)
++		if ((rd(p->base + 0x8b0 + 4 * i) & ~0xffu) ||
++		    rd(p->base + 0x82c + 4 * i)) {
++			say("raphael-camera: PHY0 IRQ%u busy status=%#x mask=%#x\n",
++			    i, rd(p->base + 0x8b0 + 4 * i), rd(p->base + 0x82c + 4 * i));
++			return false;
++		}
++	static const uint16_t lanes[] = { 0, 0x700, 0x200, 0x400, 0x600 };
++	static const uint16_t regs[] = { 4, 0x2c, 0x34, 0x1c, 0x14, 0x28, 0x3c,
++	    0, 8, 0x0c, 0x10, 0x38, 0x60, 0x64 };
++	static const uint8_t values[] = { 0x0c, 1, 0x0f, 0x0a, 0x60, 4, 0xb8,
++	    0x90, 14, 0xa5, 0x52, 0xfe, 0, 0x7f };
++	p->count = 0;
++	for (unsigned lane = 0; lane < 5; lane++) {
++		for (unsigned j = 0; j < 14; j++) {
++			if (lane != 1 && (regs[j] == 0x28 || regs[j] == 0x0c)) continue;
++			p->offset[p->count++] = lanes[lane] + regs[j];
++		}
++	}
++	for (unsigned i = 0; i < 11; i++) p->offset[p->count++] = 0x82c + 4 * i;
++	p->offset[p->count++] = 0x814;
++	p->offset[p->count++] = 0x818;
++	p->offset[p->count++] = 0x81c;
++	p->offset[p->count++] = 0x800;
++	if (p->count != RAPHAEL_PHY_REGS) return false;
++	for (unsigned i = 0; i < p->count; i++)
++		p->saved[i] = rd(p->base + p->offset[i]);
++	/* Mark before any mutation, including a write with failed readback. */
++	p->dirty = true;
++	for (unsigned i = 0; i < 11; i++)
++		if (!raphael_phy_write(p, 0x82c + 4 * i, 0)) return false;
++	if (!raphael_phy_write(p, 0x814, 0xd5) ||
++	    !raphael_phy_write(p, 0x818, 1) ||
++	    !raphael_phy_write(p, 0x81c, 2) ||
++	    !raphael_phy_write(p, 0x800, 1)) return false;
++	spin_us(1000);
++	if (!raphael_phy_write(p, 0x800, 0)) return false;
++	for (unsigned lane = 0; lane < 5; lane++) {
++		for (unsigned j = 0; j < 14; j++) {
++			if (lane != 1 && (regs[j] == 0x28 || regs[j] == 0x0c)) continue;
++			uint32_t value = values[j];
++			if (lane == 1 && regs[j] == 0) value = 0x80;
++			if (lane == 1 && regs[j] == 0x38) value = 0x1f;
++			if (!raphael_phy_write(p, lanes[lane] + regs[j], value)) return false;
++		}
++	}
++	/* Status is sampled only after COMMON_PWRDN_B=1 and lane setup.
++	 * Requiring it to clear while the analog common block is powered down
++	 * is not a valid ownership/quiescence check. IRQ masks stay zero. */
++	if (!raphael_phy_irq_drain(p)) return false;
++	p->ready = true;
++	return true;
++}
++
++static bool
++raphael_phy_end(struct raphael_phy *p)
++{
++	if (!p) return false;
++	if (!p->dirty) return true;
++	p->ready = false;
++	/* Stop lane reception before touching saved configuration. If any stop
++	 * write fails, retain dirty and require the caller to keep clocks on. */
++	if (!raphael_phy_write(p, 0x814, 0)) return false;
++	spin_us(5000);
++	if (!raphael_phy_write(p, 0x818, 0) ||
++	    !raphael_phy_write(p, 0x81c, 0) ||
++	    !raphael_phy_write(p, 0x800, 1)) return false;
++	spin_us(1000);
++	if (!raphael_phy_write(p, 0x800, 0)) return false;
++	/* Common power is now down; status need not be meaningful. Quiescence
++	 * is established by masked IRQs and verified lane/reset/common controls,
++	 * matching the upstream shutdown reset sequence, not raw IRQ=0. */
++	/* Restore only readable configuration, never W1C/IRQ status or command.
++	 * Common controls were required to be zero at begin. */
++	for (unsigned i = 0; i < p->count; i++)
++		if (!raphael_phy_write(p, p->offset[i], p->saved[i])) return false;
++	p->dirty = false;
++	return true;
++}
+diff --git a/bsd/dev/sweet_camera_csid.h b/bsd/dev/sweet_camera_csid.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_csid.h
+@@ -0,0 +1,125 @@
++/* CSID-lite0 receive-only probe: no RDI path, VFE, DMA or SMMU programming.
++ * RX/capture offsets and VC/DT/WC decode follow pinned lite17x/core.c.
++ * Caller keeps PHY clocks alive and stops the sensor before end.
++ */
++struct raphael_csid_rx {
++	vm_offset_t base;
++	uint32_t cfg[3];
++	bool dirty, ready;
++};
++
++static bool
++raphael_csid_put(struct raphael_csid_rx *c, unsigned offset, uint32_t value)
++{
++	wr(c->base + offset, value);
++	__sync_synchronize();
++	uint32_t got = rd(c->base + offset);
++	if (got != value)
++		say("raphael-camera: CSID RX offset=%#x got=%#x expected=%#x\n", offset, got, value);
++	return got == value;
++}
++
++static bool
++raphael_csid_begin(struct raphael_csid_rx *c)
++{
++	if (!c || c->dirty || c->ready) return false;
++	c->base = raphael_camera_map(0x0acc8000, 0x1000);
++	if (!c->base) return false;
++	uint32_t version = rd(c->base);
++	if (!version || version == 0xffffffffu) {
++		say("raphael-camera: CSID-lite0 invalid version=%#x\n", version);
++		return false;
++	}
++	/* Caller owns the board/domain that was off before this probe. Stale
++	 * lane selection and ECC correction are not enables; preserve them.
++	 * Reject MISR capture, TPG start bit0, RDI enables and IRQ delivery.
++	 * Never reset an unknown owner's receiver or enable physical IRQs. */
++	if ((rd(c->base + 0x104) & 0x40) ||
++	    rd(c->base + 0x108) || rd(c->base + 0x024) ||
++	    rd(c->base + 0x074) || (rd(c->base + 0x600) & 1)) {
++		say("raphael-camera: CSID-lite0 busy cfg=%#x/%#x capture=%#x masks=%#x/%#x TPG=%#x\n",
++		    rd(c->base + 0x100), rd(c->base + 0x104), rd(c->base + 0x108),
++		    rd(c->base + 0x024), rd(c->base + 0x074), rd(c->base + 0x600));
++		return false;
++	}
++	for (unsigned i = 0; i < 4; i++)
++		if ((rd(c->base + 0x200 + i * 0x100) & 0x80000000u) ||
++		    rd(c->base + 0x034 + i * 0x10)) {
++			say("raphael-camera: CSID-lite0 RDI%u busy\n", i);
++			return false;
++		}
++	for (unsigned i = 0; i < 3; i++) c->cfg[i] = rd(c->base + 0x100 + i * 4);
++	c->dirty = true;
++	/* lane_num-1=3, lane assignment3210, PHY0, DPHY; ECC+MISR. */
++	if (!raphael_csid_put(c, 0x100, 0x32103) ||
++	    !raphael_csid_put(c, 0x104, 0x41) ||
++	    !raphael_csid_put(c, 0x108, 1 | (0x2bu << 4))) return false;
++	c->ready = true;
++	say("raphael-camera: CSID-lite0 receive-only configured version=%#x VC0 RAW10\n", version);
++	return true;
++}
++
++static bool
++raphael_csid_end(struct raphael_csid_rx *c)
++{
++	if (!c) return false;
++	c->ready = false;
++	if (!c->dirty) return true;
++	/* Disable capture and RX before restoring their idle snapshot. */
++	if (!raphael_csid_put(c, 0x108, 0) ||
++	    !raphael_csid_put(c, 0x100, 0) ||
++	    !raphael_csid_put(c, 0x104, 0)) return false;
++	for (unsigned i = 0; i < 3; i++)
++		if (!raphael_csid_put(c, 0x100 + i * 4, c->cfg[i])) return false;
++	c->dirty = false;
++	return true;
++}
++
++struct raphael_csid_sample {
++	uint32_t packets, ecc, crc, header, footer, irq;
++};
++
++static struct raphael_csid_sample
++raphael_csid_sample(struct raphael_csid_rx *c)
++{
++	struct raphael_csid_sample s = {
++		rd(c->base + 0x160), rd(c->base + 0x164), rd(c->base + 0x168),
++		rd(c->base + 0x130), rd(c->base + 0x138), rd(c->base + 0x020)
++	};
++	return s;
++}
++
++static bool
++raphael_csid_stream_probe(struct raphael_csid_rx *c, struct raphael_sensor *s,
++    struct raphael_i2c_bus *bus)
++{
++	struct raphael_csid_sample before = raphael_csid_sample(c);
++	spin_us(20000);
++	if (raphael_csid_sample(c).packets != before.packets) {
++		say("raphael-camera: CSID count moves with sensor stopped; reject evidence\n");
++		return false;
++	}
++	bool started = raphael_sensor_start(s, bus);
++	struct raphael_csid_sample a = before, b = before;
++	if (started) {
++		spin_us(100000); a = raphael_csid_sample(c);
++		spin_us(100000); b = raphael_csid_sample(c);
++	}
++	bool stopped = raphael_sensor_stop(s, bus);
++	/* A rolling frame can take 33ms; allow it to drain before off baseline. */
++	spin_us(40000);
++	uint32_t off = raphael_csid_sample(c).packets;
++	spin_us(20000);
++	bool still = raphael_csid_sample(c).packets == off;
++	unsigned vc = b.header >> 22, dt = (b.header >> 16) & 63, wc = b.header & 65535;
++	uint32_t da = a.packets - before.packets, db = b.packets - a.packets;
++	bool ok = started && stopped && still && da && db && da < 1000000 && db < 1000000 &&
++	    vc == 0 && dt == 0x2b && wc == 5000 &&
++	    b.crc == before.crc && b.ecc == before.ecc &&
++	    (b.footer >> 16) == (b.footer & 65535);
++	say("raphael-camera: CSID real-stream evidence %s packets=%u/%u/%u delta=%u/%u VC=%u DT=%#x WC=%u ECC=%u->%u CRC=%u->%u footer=%#x IRQ=%#x stop=%u stable-off=%u\n",
++	    ok ? "MATCH" : "FAILED", before.packets, a.packets, b.packets, da, db,
++	    vc, dt, wc, before.ecc, b.ecc, before.crc, b.crc, b.footer, b.irq, stopped, still);
++	/* A packet match is not a DMA frame or an image. */
++	return ok;
++}
+diff --git a/bsd/dev/sweet_camera_dma-probe.h b/bsd/dev/sweet_camera_dma-probe.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_dma-probe.h
+@@ -0,0 +1,45 @@
++/* cam9: establish/restore a private IFE SMMU context with an empty page
++ * table. No WM/RDI/DMA starts. Also inspect BCM metadata, never vote here.
++ */
++extern void hakios_raphael_camera_data_inspect(void);
++
++static bool
++raphael_camera_smmu_probe(bool *retain)
++{
++	vm_offset_t vfe = raphael_camera_map(0x0acc4000, 0x4000);
++	vm_offset_t cid = raphael_camera_map(0x0acc8000, 0x1000);
++	if (!vfe || !cid) return false;
++	for (unsigned i = 0; i < 4; i++)
++		if ((rd(vfe + 0x2208 + 0x100 * i) & 1) ||
++		    (rd(cid + 0x200 + 0x100 * i) & 0x80000000u)) {
++			say("raphael-camera: SMMU probe refused active WM/RDI%u\n", i);
++			return false;
++		}
++	hakios_raphael_camera_data_inspect();
++	vm_offset_t table = 0;
++	if (kmem_alloc(kernel_map, &table, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) return false;
++	bzero((void *)table, PAGE_SIZE);
++	for (vm_offset_t line = table; line < table + PAGE_SIZE; line += 64)
++		__asm__ volatile ("dc cvac, %0" : : "r" (line));
++	__asm__ volatile ("dsb sy" ::: "memory");
++	struct raphael_smmu mmu = { 0 };
++	lck_mtx_lock(&hakios_smmu_lock);
++	bool ok = raphael_smmu_begin(&mmu, kvtophys(table));
++	uint32_t raw_fault = mmu.cb ? rd(mmu.cb + 0x58) : 0;
++	uint32_t fault = raw_fault & 0xc00001feu;
++	bool clean = raphael_smmu_end(&mmu);
++	say("raphael-camera: IFE SMMU empty-table probe %s SMR=%u CB=%u fault=%#x safe-release=%u; NO DMA\n",
++	    ok && !fault && clean ? "verified" : "FAILED", mmu.match, mmu.context, fault, clean);
++	if (mmu.retired) say("raphael-camera: SMMU release used disabled-bank retirement, not original configuration restore\n");
++	if (!clean) {
++		/* Quarantine under the shared lock until the bounded reboot:
++		 * no mapper may reuse a partly restored context or freed tables. */
++		*retain = true;
++		say("raphael-camera: SMMU rollback FAILED; retain lock/tables until reboot\n");
++		return false;
++	}
++	lck_mtx_unlock(&hakios_smmu_lock);
++	kmem_free(kernel_map, table, PAGE_SIZE);
++	return ok && !fault;
++}
+diff --git a/bsd/dev/sweet_camera_frame.h b/bsd/dev/sweet_camera_frame.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_frame.h
+@@ -0,0 +1,216 @@
++/* One bounded real RAW capture. Reuse HackiOS frames_alloc(), csid_config(),
++ * ife_config(), show_paths(), paths_down() and RWCAM001 export unchanged.
++ * Only the board/DMA backend and transaction restoration are Raphael-specific.
++ */
++extern bool hakios_raphael_camera_data_ready(void);
++static bool raphael_frame_content_rejected;
++static unsigned raphael_frame_warmup = 8;
++
++static void
++raphael_frame_cache(vm_offset_t start, uint64_t bytes, unsigned operation)
++{
++#if defined(__aarch64__)
++	for (vm_offset_t at = start; at < start + bytes; at += 64) {
++		if (operation == 0) __asm__ volatile ("dc civac, %0" : : "r" (at));
++		else if (operation == 1) __asm__ volatile ("dc cvac, %0" : : "r" (at));
++		else __asm__ volatile ("dc ivac, %0" : : "r" (at));
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++#else
++	(void)start; (void)bytes; (void)operation;
++	__sync_synchronize(); /* host control-flow harness */
++#endif
++}
++
++struct raphael_frame_reg { bool vfe; uint16_t offset; uint32_t saved; };
++static const struct { bool vfe; uint16_t offset; } raphael_frame_registers[] = {
++	{false,0x100},{false,0x104},{false,0x108},{false,0x034},
++	{false,0x200},{false,0x204},{false,0x208},{false,0x20c},{false,0x210},
++	{false,0x214},{false,0x218},{false,0x224},{false,0x228},{false,0x22c},{false,0x230},
++	{true,0x5c},{true,0x2044},{true,0x200c},{true,0x2080},{true,0x2084},{true,0x2048},
++	{true,0x2208},{true,0x2214},{true,0x225c},{true,0x221c},{true,0x2220},
++	{true,0x2224},{true,0x2228},{true,0x2250},{true,0x2254},{true,0x2248},{true,0x224c},{true,0x2258}
++};
++
++static bool
++raphael_frame_capture(struct raphael_sensor *sensor, struct raphael_i2c_bus *bus, bool *retain)
++{
++	raphael_frame_content_rejected = false;
++	vm_offset_t gc = raphael_camera_map(0x00100000, 0x10000);
++	csid = raphael_camera_map(CSID_PHYS, 0x1000);
++	ife = raphael_camera_map(IFE_PHYS, 0x4000);
++	if (!gc || !csid || !ife || !hakios_raphael_camera_data_ready()) return false;
++	/* Reset-done masks alone (top31, bus0 bit0) are idle reset defaults.
++	 * Save/mask/restore these; all DMA/other IRQ ownership stays refused. */
++	if ((rd(csid + 0x600) & 1) || (rd(ife + IFE_IRQ_MASK0) & ~0x80000000u) || rd(ife + IFE_IRQ_MASK1) ||
++	    (rd(ife + 0x2044) & ~1u) || rd(ife + 0x2048) || rd(ife + 0x204c) ||
++	    rd(csid + 0x24) || rd(csid + 0x74) || (rd(ife + 0x2210) & 1)) {
++		say("raphael-camera: frame preflight busy TPG=%#x IFE-mask=%#x/%#x BUS-mask=%#x/%#x/%#x CSID-mask=%#x/%#x WMheader=%#x\n",
++		    rd(csid + 0x600), rd(ife + IFE_IRQ_MASK0), rd(ife + IFE_IRQ_MASK1),
++		    rd(ife + 0x2044), rd(ife + 0x2048), rd(ife + 0x204c),
++		    rd(csid + 0x24), rd(csid + 0x74), rd(ife + 0x2210));
++		return false;
++	}
++	for (unsigned i = 0; i < 4; i++)
++		if ((rd(ife + 0x2208 + 0x100 * i) & 1) ||
++		    (rd(csid + 0x200 + 0x100 * i) & 0x80000000u) ||
++		    rd(csid + 0x34 + 0x10 * i)) {
++			say("raphael-camera: frame preflight WM/RDI%u busy cfg=%#x/%#x mask=%#x\n",
++			    i, rd(ife + 0x2208 + 0x100*i), rd(csid + 0x200 + 0x100*i),
++			    rd(csid + 0x34 + 0x10*i));
++			return false;
++		}
++	enum { COUNT = sizeof(raphael_frame_registers) / sizeof(raphael_frame_registers[0]) };
++	struct raphael_frame_reg saved[COUNT];
++	for (unsigned i = 0; i < COUNT; i++) {
++		saved[i].vfe = raphael_frame_registers[i].vfe;
++		saved[i].offset = raphael_frame_registers[i].offset;
++		saved[i].saved = rd((saved[i].vfe ? ife : csid) + saved[i].offset);
++	}
++	uint32_t bridge_saved[2] = {rd(gc + 0xb030),rd(gc + 0xb034)};
++	bool bridge_dirty[2] = {false,false}, path_dirty = false, locked = false;
++	bool ok = true, stopped = true, paths_clean = true, mmu_clean = true, bridge_clean = true;
++	vm_offset_t tables = 0;
++	vm_size_t table_alloc = 0;
++	struct raphael_smmu mmu = {0};
++	struct cam_header *head = NULL;
++	/* Existing 2-slot contiguous capture format, reused for host tools. */
++	if (!frames_alloc(4000, 3000, RAW10_STRIDE(4000), 1)) return false;
++	head = (struct cam_header *)frames;
++	strlcpy(head->sensor, "IMX586", sizeof(head->sensor)); head->bayer = 0;
++	memset((void *)(frames + CAM_HEADER_BYTES), 0xa5, frames_bytes - CAM_HEADER_BYTES);
++	raphael_frame_cache(frames, frames_bytes, 0);
++	unsigned count = 2 + (unsigned)((frames_bytes + 0x1fffff) >> 21);
++	table_alloc = round_page(count * 4096);
++	uint64_t physical[RAPHAEL_MAX_TABLE_PAGES] = {0};
++	if (count > RAPHAEL_MAX_TABLE_PAGES ||
++	    kmem_alloc(kernel_map, &tables, table_alloc, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) ok = false;
++	if (ok) {
++		for (unsigned i = 0; i < count; i++) physical[i] = kvtophys(tables + 4096 * i);
++		ok = raphael_camera_pages((uint64_t *)tables, count * 4096, physical, count,
++		    kvtophys(frames), frames_bytes);
++	}
++	if (ok) {
++		raphael_frame_cache(tables, table_alloc, 1);
++		lck_mtx_lock(&hakios_smmu_lock); locked = true;
++		ok = raphael_smmu_begin(&mmu, physical[0]);
++	}
++	for (unsigned i = 0; i < 2 && ok; i++) {
++		vm_offset_t at = gc + 0xb030 + 4 * i;
++		/* Preserve an already enabled bridge; only undo our own enables. */
++		if (!(bridge_saved[i] & 1)) {
++			bridge_dirty[i] = true;
++			wr(at, rd(at) | 1); __sync_synchronize();
++		}
++		ok = raphael_clock_wait(at, 0x80000001u, 1);
++	}
++	if (ok) {
++		/* Mark before invoking existing helpers, including partial setup. */
++		path_dirty = true; csid_running = ife_running = true;
++		ok = blk_put(ife, "IFE reset-mask", IFE_IRQ_MASK0, 0, true) &&
++		    blk_put(ife, "IFE bus reset-mask", 0x2044, 0, true) &&
++		    csid_config(0, 4, 0x3210, 0, 4000, 3000, false) &&
++		    ife_config(FRAME_ADDRESSES + CAM_HEADER_BYTES, head->frame_bytes, 0);
++	}
++	uint32_t done = 0, top = 0, completed = 0, crc_before = rd(csid + CSID_CSI2_RX_CRC);
++	if (ok) {
++		/* Clear stale completion before starting the real sensor. */
++		wr(ife + BUS_IRQ_CLEAR1, 1); wr(ife + BUS_IRQ_GLOBAL_CLEAR, 1);
++		__sync_synchronize();
++		ok = !(rd(ife + BUS_IRQ_STATUS1) & 1) && raphael_sensor_start(sensor, bus);
++	}
++	if (ok) {
++		for (unsigned i = 0; i < 1000; i++) {
++			spin_us(1000);
++			done = rd(ife + BUS_IRQ_STATUS1); top = rd(ife + IFE_IRQ_STATUS0);
++			if (done & 1) {
++				completed++;
++				wr(ife + BUS_IRQ_CLEAR1, 1); wr(ife + BUS_IRQ_GLOBAL_CLEAR, 1);
++				__sync_synchronize();
++				if (completed == raphael_frame_warmup) break;
++				/* Reuse upstream capture_sensor's warm-up policy:
++				 * initial frames can precede the programmed exposure.
++				 * Keep the same bounded slot and latch its address again. */
++				wr(ife + WM0_IMAGE_ADDR, (uint32_t)(FRAME_ADDRESSES + CAM_HEADER_BYTES));
++				wr(ife + IFE_REG_UPDATE, 2);
++				__sync_synchronize();
++			}
++			if ((rd(mmu.cb + 0x58) & 0xc00001feu) || rd(ife + IFE_VIOLATION_STATUS)) break;
++		}
++		ok = completed == raphael_frame_warmup && !(rd(mmu.cb + 0x58) & 0xc00001feu) &&
++		    !rd(ife + IFE_VIOLATION_STATUS) &&
++		    rd(csid + CSID_CSI2_RX_CRC) == crc_before &&
++		    rd(csid + CSID_RDI0_BYTES_PING) == 15000000 &&
++		    rd(csid + CSID_RDI0_BYTES_PONG) == 15000000;
++		uint8_t shutter[2]={0}, gain[2]={0}, length[2]={0};
++		bool readback = raphael_sensor_read(bus, 0x202, shutter, 2) &&
++		    raphael_sensor_read(bus, 0x204, gain, 2) &&
++		    raphael_sensor_read(bus, 0x340, length, 2);
++		say("raphael-camera: capture warmup frames=%u exposure-readback=%u shutter=%u gain=%#x frame-lines=%u\n",
++		    completed, readback, shutter[0]<<8|shutter[1], gain[0]<<8|gain[1], length[0]<<8|length[1]);
++	}
++	/* Stop the sensor, wait for its final rolling frame, then the masters. */
++	stopped = raphael_sensor_stop(sensor, bus);
++	if (path_dirty) {
++		spin_us(40000);
++		show_paths("Raphael DMA end");
++		paths_down();
++		paths_clean = stopped && !rd(ife + WM0_CFG) &&
++		    !(rd(csid + CSID_RDI0_CFG0) & 0x80000000u) &&
++		    wait_reg(csid, CSID_RDI0_STATUS, 1, 1, 100000);
++		if (paths_clean) for (unsigned i = COUNT; i--;) {
++			vm_offset_t base = saved[i].vfe ? ife : csid;
++			/* All saved enables were preflighted inactive. */
++			if (!blk_put(base, saved[i].vfe ? "IFE restore" : "CSID restore",
++			    saved[i].offset, saved[i].saved, true)) paths_clean = false;
++		}
++		wr(ife + IFE_REG_UPDATE, 2); __sync_synchronize();
++	}
++	if (locked) {
++		mmu_clean = paths_clean && stopped && raphael_smmu_end(&mmu);
++		if (mmu_clean) lck_mtx_unlock(&hakios_smmu_lock);
++	}
++	if (mmu_clean && paths_clean && stopped) {
++		for (unsigned i = 2; i--;) if (bridge_dirty[i]) {
++			vm_offset_t at = gc + 0xb030 + 4 * i;
++			wr(at, (rd(at) & ~1u) | (bridge_saved[i] & 1)); __sync_synchronize();
++			if (!raphael_clock_wait(at, 0x80000001u, 0x80000000u)) bridge_clean = false;
++		}
++	}
++	bool clean = stopped && paths_clean && mmu_clean && bridge_clean;
++	if (clean && tables) kmem_free(kernel_map, tables, table_alloc);
++	*retain |= !clean;
++	/* CPU reads only after the writer stopped. Preserve the existing export
++	 * format but publish frames=1 only if real completion and content agree. */
++	unsigned changed = 0, zero = 0, varied_rows = 0, written_rows = 0;
++	if (clean) {
++		raphael_frame_cache(frames, frames_bytes, 2);
++		const uint8_t *raw = (const uint8_t *)frames + CAM_HEADER_BYTES;
++		for (unsigned y = 0; y < 3000; y++) {
++			unsigned row_changes = 0, row_written = 0;
++			for (unsigned x = 0; x < 5000; x++) {
++				uint8_t v = raw[y * head->stride + x];
++				changed += v != 0xa5; zero += v == 0;
++				row_written += v != 0xa5;
++				row_changes += v != raw[y * head->stride];
++			}
++			varied_rows += row_changes > 100;
++			written_rows += row_written > 4000;
++		}
++	}
++	/* Texture is scene content, not proof of DMA integrity. The rejected v9
++	 * frame was mostly saturated 0xff, with every row overwritten. Require
++	 * completion, packet sizes, no bus faults and complete cleanup above;
++	 * retain stale/zero rejection and require every row to replace its sentinel.
++	 * Do not publish a rejected buffer, but distinguish it from a hardware fault. */
++	bool content = changed > 10000000 && zero < 14000000 && written_rows == 3000;
++	raphael_frame_content_rejected = ok && clean && !content;
++	ok = ok && clean && content;
++	head->frames = ok ? 1 : 0; head->last = 0;
++	raphael_frame_cache(frames, CAM_HEADER_BYTES, 1);
++	say("raphael-camera: real RAW DMA %s WMdone=%#x top=%#x completed=%u changed=%u zeros=%u varied-rows=%u written-rows=%u content-retry=%u sensor-off=%u paths=%u SMMU=%u bridges=%u; export frames=%u\n",
++	    ok ? "CANDIDATE" : "FAILED", done, top, completed, changed, zero, varied_rows,
++	    written_rows, raphael_frame_content_rejected, stopped, paths_clean, mmu_clean, bridge_clean, head->frames);
++	return ok;
++}
+diff --git a/bsd/dev/sweet_camera_config-probe.h b/bsd/dev/sweet_camera_config-probe.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_config-probe.h
+@@ -0,0 +1,28 @@
++/* cam=6: bounded sensor configuration, never stream-on or capture.
++ * Validate the RAM firmware table before any board mutation. The existing
++ * rear lifecycle asserts reset and restores supplies even on I2C failure.
++ */
++static bool
++raphael_camera_configure_stopped(struct raphael_i2c_bus *bus, void *context)
++{
++	struct raphael_sensor *s = context;
++	bool ok = raphael_sensor_prepare(s, bus);
++	bool stopped = raphael_sensor_stop(s, bus);
++	say("raphael-camera: mode-table prepare %s; stream-off %s\n",
++	    ok ? "verified" : "FAILED", stopped ? "verified" : "FAILED");
++	return ok && stopped;
++}
++
++static bool
++raphael_camera_config_probe(void)
++{
++	struct raphael_sensor s = { 0 };
++	uint64_t size = 0;
++	const uint8_t *data = sweet_camera_table(&size);
++	if (!raphael_sensor_load(&s, data, size)) {
++		say("raphael-camera: missing/invalid R586TB01; no board changes\n");
++		return false;
++	}
++	say("raphael-camera: bounded mode-table probe; stream-on and DMA disabled\n");
++	return raphael_camera_rear_probe(raphael_camera_configure_stopped, &s, NULL);
++}
+diff --git a/bsd/dev/sweet_camera_receive-probe.h b/bsd/dev/sweet_camera_receive-probe.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_camera_receive-probe.h
+@@ -0,0 +1,52 @@
++/* cam7: stopped-sensor capture-clock/PHY configuration and full restoration.
++ * No stream-on or DMA. Retain the entire board session if a child cannot be
++ * quiesced, rather than collapsing its parent domain underneath it.
++ */
++struct raphael_receive_probe {
++	struct raphael_sensor sensor;
++	bool retain_power, stream, mapping, frame;
++};
++
++static bool
++raphael_receive_stopped(struct raphael_i2c_bus *bus, void *context)
++{
++	struct raphael_receive_probe *p = context;
++	struct raphael_capture_clocks clocks = { 0 };
++	struct raphael_phy phy = { 0 };
++	struct raphael_csid_rx rx = { 0 };
++	bool ok = raphael_sensor_prepare(&p->sensor, bus);
++	if (ok) ok = raphael_capture_clocks_begin(&clocks);
++	if (ok) {
++		ok = raphael_phy_begin(&phy);
++		say("raphael-camera: PHY0 v1.1 four-lane configure %s; sensor stopped\n",
++		    ok ? "verified" : "FAILED");
++	}
++	if (ok && p->stream) {
++		ok = raphael_csid_begin(&rx);
++		if (ok) ok = raphael_csid_stream_probe(&rx, &p->sensor, bus);
++	}
++	if (ok && p->mapping) ok = raphael_camera_smmu_probe(&p->retain_power);
++	if (ok && p->frame) ok = raphael_frame_capture(&p->sensor, bus, &p->retain_power);
++	bool stopped = raphael_sensor_stop(&p->sensor, bus);
++	bool rx_clean = !p->retain_power && stopped && raphael_csid_end(&rx);
++	bool phy_clean = rx_clean && raphael_phy_end(&phy);
++	bool clock_clean = phy_clean && raphael_capture_clocks_end(&clocks);
++	p->retain_power = !phy_clean || !clock_clean;
++	say("raphael-camera: receive probe %s; sensor-off=%u RX-restore=%u PHY-restore=%u clock-restore=%u\n",
++	    ok && stopped && !p->retain_power ? "verified" : "FAILED",
++	    stopped, rx_clean, phy_clean, clock_clean);
++	return ok && stopped && !p->retain_power;
++}
++
++static bool
++raphael_camera_receive_probe(bool stream, bool mapping, bool frame)
++{
++	struct raphael_receive_probe p = { .stream = stream, .mapping = mapping, .frame = frame };
++	uint64_t size = 0;
++	const uint8_t *data = sweet_camera_table(&size);
++	if (!raphael_sensor_load(&p.sensor, data, size)) {
++		say("raphael-camera: invalid R586TB01; receive probe refused before power\n");
++		return false;
++	}
++	return raphael_camera_rear_probe(raphael_receive_stopped, &p, &p.retain_power);
++}
