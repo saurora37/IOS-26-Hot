@@ -1240,6 +1240,55 @@ time_photo_encoder(id output, CMSampleBufferRef sample_buffer)
  * and mediaserverd died of the NSInvalidArgumentException, every half a minute with Live Photo on, the
  * preview black for a second each time. A NULL is not passed on.
  */
+/*
+ * fix_373: where does the photograph's picture get lost?
+ * A miniature luma map of the big pixel buffer at every graph node: '0' is black, 'f' is white.
+ * It shows at one glance whether a node's output holds the whole scene or only an empty band.
+ */
+static void
+fix373_sb_map(CVPixelBufferRef image, char *out, size_t cap)
+{
+	uint32_t pf = CVPixelBufferGetPixelFormatType(image);
+	size_t w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image), planes = CVPixelBufferGetPlaneCount(image);
+	size_t rb0 = 0, rb1 = 0;
+	char map[13 * 9 + 1];
+	double sum = 0;
+	int k = 0, nz = 0;
+
+	out[0] = 0;
+	if ((pf != 0x34323066u && pf != 0x34323076u) || planes < 1 || w == 0 || h == 0 ||
+	    CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		snprintf(out, cap, "fmt=%c%c%c%c %zux%zu p=%zu (not 8-bit planar)", pf >> 24, pf >> 16 & 255, pf >> 8 & 255, pf & 255,
+		    w, h, planes);
+		return;
+	}
+	rb0 = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
+	rb1 = planes > 1 ? CVPixelBufferGetBytesPerRowOfPlane(image, 1) : 0;
+	const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(image, 0);
+	for (int r = 0; r < 9; r++) {
+		for (int c = 0; c < 12; c++) {
+			size_t x = (size_t)((c * 2 + 1) * w / 24), y = (size_t)((r * 2 + 1) * h / 18);
+
+			y = y >= h ? h - 1 : y;
+			x = x >= w ? w - 1 : x;
+			if (base != NULL) {
+				unsigned v = base[y * rb0 + x];
+
+				sum += v;
+				if (v > 4) {
+					nz++;
+				}
+				map[k++] = "0123456789abcdef"[v >> 4];
+			} else {
+				map[k++] = '?';
+			}
+		}
+	}
+	map[k] = 0;
+	CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+	snprintf(out, cap, "p=%zu rb=%zu/%zu mean=%.0f nz=%d/108 map=%s", planes, rb0, rb1, sum / 108.0, nz, map);
+}
+
 static IMP original_emit_sample_buffer;
 
 static void
@@ -1263,10 +1312,14 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 			id conn = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("connection"));
 			id inp = conn != NULL ? ((id (*)(id, SEL))objc_msgSend)(conn, sel_registerName("input")) : nil;
 			id dst = inp != NULL ? ((id (*)(id, SEL))objc_msgSend)(inp, sel_registerName("node")) : nil;
+			char stats[144];
+
 			big_said++;
 			say("hakios: mediaserverd: fix_359: big picture out of %s (%zux%zu) out=%p dst=%s #%u\n",
 			    node != NULL ? object_getClassName(node) : "(nil)", CVPixelBufferGetWidth(image),
 			    CVPixelBufferGetHeight(image), self, dst != NULL ? object_getClassName(dst) : "(none)", big_said);
+			fix373_sb_map(image, stats, sizeof stats);
+			say("hakios: mediaserverd: fix_373: %s out %s\n", node != NULL ? object_getClassName(node) : "(nil)", stats);
 		}
 	}
 	time_photo_encoder(self, sample_buffer);
