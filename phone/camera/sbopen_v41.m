@@ -114,7 +114,6 @@ static int sb_try_activate_camera(void) {
     int did = 0;
     @try {
         id uiapp = [UIApplication sharedApplication];
-        id uiapp = [UIApplication sharedApplication];
         sblog("ACT uiapp=%p", uiapp);
         SEL sLaunch = sel_registerName("launchApplicationWithIdentifier:suspended:");
         BOOL r1 = uiapp && [uiapp respondsToSelector:sLaunch];
