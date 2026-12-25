@@ -201,9 +201,10 @@ grep -q 'fix_369: inputForStill' src/inject_media.c || { echo 'fix_369 inputForS
 grep -q 'fix_370: manual input' src/inject_media.c || { echo 'fix_370 manual encoder input missing'; exit 1; }
 grep -q 'fix_371: state=' src/inject_media.c || { echo 'fix_371 enqueue diagnostics missing'; exit 1; }
 grep -q 'fix_372: bypass' src/inject_media.c || { echo 'fix_372 enqueue bypass missing'; exit 1; }
-grep -q 'ensure_camera_foreground' sbopen_v46.m || { echo 'sbopen v45 foreground retry missing'; exit 1; }
-grep -q 'sb_launch_camera_app' sbopen_v46.m || { echo 'sbopen v46 sblaunch missing'; exit 1; }
-grep -q 'sbopen v46 sblaunch primary' sbopen_v46.m || { echo 'sbopen v46 marker missing'; exit 1; }
+grep -q 'ensure_camera_foreground' sbopen_v47.m || { echo 'sbopen v45 foreground retry missing'; exit 1; }
+grep -q 'sb_launch_camera_app' sbopen_v47.m || { echo 'sbopen v47 sblaunch missing'; exit 1; }
+grep -q 'wake_screen' sbopen_v47.m || { echo 'sbopen v47 wake missing'; exit 1; }
+grep -q 'sbopen v47 wake-backlight' sbopen_v47.m || { echo 'sbopen v47 marker missing'; exit 1; }
 grep -q 'skipping PrimaryScaler' src/camera_device.c || { echo 'fix_354 fps skip missing'; exit 1; }
 grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
 grep -q 'probe connect out=' src/inject_media.c || { echo 'shim-348 connect probe missing'; exit 1; }
@@ -230,7 +231,7 @@ codesign -f -s - out/camera_session
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -o out/open_camera open_camera.m
 strip -x out/open_camera
 codesign -f -s - out/open_camera
-"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen_v46.m
+"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen_v47.m
 strip -x out/libsbopen.dylib
 codesign -f -s - out/libsbopen.dylib
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework ImageIO -framework CoreGraphics -o out/heic_probe src/camera_heictest.m
@@ -243,4 +244,5 @@ strip -x out/libhakios.media.dylib
 codesign -f -s - out/libhakios.media.dylib
 ls -la out
 # retry queue
+
 
