@@ -25,24 +25,35 @@ diff --git a/iokit/Kernel/arm/SweetM2Scaler.cpp b/iokit/Kernel/arm/SweetM2Scaler
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/SweetM2Scaler.cpp
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,384 @@
 +/*
 + * CPU stand-in for Apple's AppleM2ScalerCSCDriver / IOSurfaceAccelerator.
 + *
 + * IOSurfaceAccelerator.framework opens the service with type 0 and sends
-+ * selector 1 via IOConnectCallStructMethod. The ordinary request contains
-+ * destination/source IOSurface IDs at byte offsets 0 and 4; the request is
-+ * 0x170 bytes.
++ * selector 1 via IOConnectCallStructMethod. The request layout was verified
++ * against iOS 26.5.2's IOSurfaceAccelerator.framework
++ * (IOSurfaceAcceleratorTransformSurface 0x25cb83ae8 -> request builder
++ * 0x25cb83bd0):
 + *
-+ * 0357 v2 (2026-12-24): follow guacamole's later scaler fixes:
-+ *  - IOUserClient setProperties() succeeds and clientClose() terminates the
-+ *    user client (stops "Failed to set client property for:
-+ *    AppleM2ScalerCSCDriver" and connection leaks).
-+ *  - Sub-rectangle requests are decoded (dst rect 16.16 at +0x28, dst surface
-+ *    size +0x48, src rect pixels at +0x60, src surface size +0x70).
-+ *  - 420f/420v/444f/444v destinations are supported in addition to BGRA/RGBA,
-+ *    including YUV->YUV and RGB->YUV. cameracaptured's 420f->420f scale/crop
-+ *    request (previously rejected as unsupported) now goes through.
++ *   +0x00 u32 source IOSurface ID
++ *   +0x04 u32 destination IOSurface ID
++ *   +0x20 u64 flags
++ *   +0x28 4 x u64 source rect x/y/w/h (16.16 fixed point)
++ *   +0x48 u32 source surface width/height
++ *   +0x60 4 x u32 destination rect x/y/w/h (pixels)
++ *   +0x70 u32 destination surface width/height
++ *
++ * 0357 v3 (2026-12-25): fix the source/destination field order. v2 assumed
++ * destination at +0x00 and source at +0x04 (from guacamole's 2026-11-22 note).
++ * That made the stand-in copy the freshly allocated, zeroed destination
++ * surface over the real source, leaving the real destination empty: Back
++ * still images came out all green and CMPhoto/HEVC only encoded the first few
++ * zero tiles of front images. Also accept the harmless set-property /
++ * prepare / abort selectors instead of returning BadArgument, so
++ * IOSurfaceAcceleratorCreate stops logging "Failed to set client property".
++ *
++ * The converter supports BGRA/RGBA and 8-bit 420f/420v/444f/444v surfaces,
++ * including scale/crop rects, YUV->YUV, RGB->YUV and YUV->RGB.
 + */
 +#include <pexpert/arm64/board_config.h>
 +
@@ -70,7 +81,7 @@ new file mode 100644
 +    setProperty(kIOUserClientClassKey, "AppleM2ScalerCSCDriverUserClient");
 +    setProperty("IONameMatched", "AppleM2ScalerCSCDriver");
 +    registerService();
-+    IOLog("SWEET SCALER: AppleM2ScalerCSCDriver registered (CPU fallback v2 rect+yuv)\n");
++    IOLog("SWEET SCALER: AppleM2ScalerCSCDriver registered (CPU fallback v3 rect+yuv)\n");
 +    return true;
 +}
 +
@@ -80,9 +91,6 @@ new file mode 100644
 +    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
 +        IOExternalMethodDispatch *dispatch, OSObject *target,
 +        void *reference) APPLE_KEXT_OVERRIDE;
-+    /* guacamole 2026-11-22: without these every IOSurfaceAccelerator user leaked its
-+     * connection and IOSurfaceAcceleratorCreate logged "Failed to set client property"
-+     * (IOConnectSetCFProperties) for each one. */
 +    IOReturn clientClose(void) APPLE_KEXT_OVERRIDE { terminate(); return kIOReturnSuccess; }
 +    IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE { (void)properties; return kIOReturnSuccess; }
 +};
@@ -199,22 +207,49 @@ new file mode 100644
 +
 +    bool same32 = (srcBGRA && dstBGRA) || (srcRGBA && dstRGBA);
 +    bool yuvDirect = srcYUV && dstYUV && ssub == dsub && svid == dvid;
-+    for (uint32_t y = 0; y < dr.h; y++) {
-+        uint32_t syy = sr.y + (uint32_t)((uint64_t)y * sr.h / dr.h);
-+        uint32_t py = dr.y + y;
-+        if (same32 && sr.w == dr.w) {
-+            bcopy(s + (uint64_t)syy * sp + (uint64_t)sr.x * 4,
-+                d + (uint64_t)py * dp + (uint64_t)dr.x * 4, (size_t)dr.w * 4);
-+            continue;
++
++    /* Fast full-copy path for identical dimensions and subsampling. */
++    if (yuvDirect && sr.x == dr.x && sr.y == dr.y && sr.w == dr.w && sr.h == dr.h &&
++        (sr.x % ssub) == 0 && (sr.y % ssub) == 0 && (dr.x % ssub) == 0 && (dr.y % ssub) == 0 &&
++        (sr.w % ssub) == 0 && (dr.w % ssub) == 0) {
++        for (uint32_t y = 0; y < dr.h; y++) {
++            bcopy(sy4.y + (uint64_t)(sr.y + y) * sy4.yp + sr.x,
++                dy4.y + (uint64_t)(dr.y + y) * dy4.yp + dr.x, dr.w);
 +        }
-+        for (uint32_t x = 0; x < dr.w; x++) {
-+            uint32_t sx = sr.x + (uint32_t)((uint64_t)x * sr.w / dr.w);
++        uint32_t cw = dr.w / dsub, ch = dr.h / dsub;
++        for (uint32_t y = 0; y < ch; y++) {
++            bcopy(sy4.uv + (uint64_t)(sr.y / ssub + y) * sy4.uvp + (sr.x / ssub) * 2,
++                dy4.uv + (uint64_t)(dr.y / dsub + y) * dy4.uvp + (dr.x / dsub) * 2,
++                (size_t)cw * 2);
++        }
++        return true;
++    }
++    if (same32 && sr.x == dr.x && sr.y == dr.y && sr.w == dr.w && sr.h == dr.h) {
++        for (uint32_t y = 0; y < dr.h; y++) {
++            bcopy(s + (uint64_t)(sr.y + y) * sp + (uint64_t)sr.x * 4,
++                d + (uint64_t)(dr.y + y) * dp + (uint64_t)dr.x * 4, (size_t)dr.w * 4);
++        }
++        return true;
++    }
++
++    /* Incremental fixed-point coordinate walk avoids a division per pixel. */
++    uint64_t xstep = ((uint64_t)sr.w << 32) / dr.w;
++    uint64_t ystep = ((uint64_t)sr.h << 32) / dr.h;
++    uint64_t yacc = 0;
++    for (uint32_t y = 0; y < dr.h; y++, yacc += ystep) {
++        uint32_t syy = sr.y + (uint32_t)(yacc >> 32);
++        if (syy >= sr.y + sr.h) syy = sr.y + sr.h - 1;
++        uint32_t py = dr.y + y;
++        uint64_t xacc = 0;
++        for (uint32_t x = 0; x < dr.w; x++, xacc += xstep) {
++            uint32_t sx = sr.x + (uint32_t)(xacc >> 32);
++            if (sx >= sr.x + sr.w) sx = sr.x + sr.w - 1;
 +            uint32_t px = dr.x + x;
 +            if (yuvDirect) {
 +                dy4.y[(uint64_t)py * dy4.yp + px] = sy4.y[(uint64_t)syy * sy4.yp + sx];
-+                if ((px % dy4.sub) == 0 && (py % dy4.sub) == 0) {
-+                    const uint8_t *suv = sy4.uv + (uint64_t)(syy / sy4.sub) * sy4.uvp + (uint64_t)(sx / sy4.sub) * 2;
-+                    uint8_t *duv = dy4.uv + (uint64_t)(py / dy4.sub) * dy4.uvp + (uint64_t)(px / dy4.sub) * 2;
++                if (((px - dr.x) % dsub) == 0 && ((py - dr.y) % dsub) == 0) {
++                    const uint8_t *suv = sy4.uv + (uint64_t)(syy / ssub) * sy4.uvp + (uint64_t)(sx / ssub) * 2;
++                    uint8_t *duv = dy4.uv + (uint64_t)(py / dsub) * dy4.uvp + (uint64_t)(px / dsub) * 2;
 +                    duv[0] = suv[0];
 +                    duv[1] = suv[1];
 +                }
@@ -227,7 +262,7 @@ new file mode 100644
 +                else { r = q[0]; g = q[1]; b = q[2]; a = q[3]; }
 +            } else {
 +                int yy = sy4.y[(uint64_t)syy * sy4.yp + sx];
-+                const uint8_t *uv = sy4.uv + (uint64_t)(syy / sy4.sub) * sy4.uvp + (uint64_t)(sx / sy4.sub) * 2;
++                const uint8_t *uv = sy4.uv + (uint64_t)(syy / ssub) * sy4.uvp + (uint64_t)(sx / ssub) * 2;
 +                int d1 = uv[0] - 128, e1 = uv[1] - 128;
 +                if (sy4.video) {
 +                    int c = yy - 16;
@@ -241,15 +276,15 @@ new file mode 100644
 +                }
 +            }
 +            if (dstYUV) {
-+                /* BT.601 full range: Y = .299R + .587G + .114B, Cb/Cr centred on 128; video squeezed to 16-235/240 */
++                /* BT.601 full range; video range squeezed to 16-235 / 16-240 */
 +                int Y = (77 * r + 150 * g + 29 * b + 128) >> 8;
 +                if (dy4.video) Y = 16 + ((Y * 219 + 127) / 255);
 +                dy4.y[(uint64_t)py * dy4.yp + px] = sweet_scaler_clamp(Y);
-+                if ((px % dy4.sub) == 0 && (py % dy4.sub) == 0) {
++                if (((px - dr.x) % dsub) == 0 && ((py - dr.y) % dsub) == 0) {
 +                    int cb = (-43 * r - 85 * g + 128 * b + 128) >> 8;
 +                    int cr = (128 * r - 107 * g - 21 * b + 128) >> 8;
 +                    if (dy4.video) { cb = cb * 224 / 255; cr = cr * 224 / 255; }
-+                    uint8_t *duv = dy4.uv + (uint64_t)(py / dy4.sub) * dy4.uvp + (uint64_t)(px / dy4.sub) * 2;
++                    uint8_t *duv = dy4.uv + (uint64_t)(py / dsub) * dy4.uvp + (uint64_t)(px / dsub) * 2;
 +                    duv[0] = sweet_scaler_clamp(cb + 128);
 +                    duv[1] = sweet_scaler_clamp(cr + 128);
 +                }
@@ -263,35 +298,27 @@ new file mode 100644
 +    return true;
 +}
 +
++/* Request rectangles in iOS 26.5.2 order (see header comment). A zero rect
++ * means the whole surface. */
 +static bool
-+sweet_scaler_convert_full(SweetSurface *src, SweetSurface *dst)
-+{
-+    if (src == NULL || dst == NULL) return false;
-+    sweet_scaler_rect sr, dr;
-+    sr.x = 0; sr.y = 0; sr.w = src->width; sr.h = src->height;
-+    dr.x = 0; dr.y = 0; dr.w = dst->width; dr.h = dst->height;
-+    return sweet_scaler_convert_rect(src, dst, sr, dr);
-+}
-+
-+/* Rectangle layout, from guacamole 2026-11-22 (ImageIO tiles):
-+ *   +000 u32 destination surface ID      +004 u32 source surface ID
-+ *   +028 u64 destination x/y/w/h (16.16 fixed)   +048 u32 destination surface w/h
-+ *   +060 u32 source x/y/w/h (pixels)             +070 u32 source surface w/h
-+ * A zero rectangle means the whole surface. Sizes must agree with both surfaces. */
-+static bool
-+sweet_scaler_parse_rects(const uint8_t *in, SweetSurface *dst, SweetSurface *src,
++sweet_scaler_parse_rects(const uint8_t *in, SweetSurface *src, SweetSurface *dst,
 +    sweet_scaler_rect *sr, sweet_scaler_rect *dr)
 +{
-+    uint32_t dW = sweet_scaler_u32(in + 0x48), dH = sweet_scaler_u32(in + 0x4c);
-+    uint32_t sW = sweet_scaler_u32(in + 0x70), sH = sweet_scaler_u32(in + 0x74);
-+    if (!dst || !src || !dW || !dH || !sW || !sH ||
-+        dst->width != dW || dst->height != dH || src->width != sW || src->height != sH) return false;
-+    uint64_t dx = sweet_scaler_u64(in + 0x28) >> 16, dy = sweet_scaler_u64(in + 0x30) >> 16;
-+    uint64_t dw = sweet_scaler_u64(in + 0x38) >> 16, dh = sweet_scaler_u64(in + 0x40) >> 16;
-+    uint64_t sx = sweet_scaler_u32(in + 0x60), sy = sweet_scaler_u32(in + 0x64);
-+    uint64_t sw = sweet_scaler_u32(in + 0x68), sh = sweet_scaler_u32(in + 0x6c);
-+    if (!dw && !dh && !dx && !dy) { dw = dW; dh = dH; }
++    uint32_t sW = sweet_scaler_u32(in + 0x48), sH = sweet_scaler_u32(in + 0x4c);
++    uint32_t dW = sweet_scaler_u32(in + 0x70), dH = sweet_scaler_u32(in + 0x74);
++    if (!src || !dst || !sW || !sH || !dW || !dH ||
++        src->width != sW || src->height != sH ||
++        dst->width != dW || dst->height != dH) return false;
++    uint64_t sx = sweet_scaler_u64(in + 0x28) >> 16;
++    uint64_t sy = sweet_scaler_u64(in + 0x30) >> 16;
++    uint64_t sw = sweet_scaler_u64(in + 0x38) >> 16;
++    uint64_t sh = sweet_scaler_u64(in + 0x40) >> 16;
++    uint64_t dx = sweet_scaler_u32(in + 0x60);
++    uint64_t dy = sweet_scaler_u32(in + 0x64);
++    uint64_t dw = sweet_scaler_u32(in + 0x68);
++    uint64_t dh = sweet_scaler_u32(in + 0x6c);
 +    if (!sw && !sh && !sx && !sy) { sw = sW; sh = sH; }
++    if (!dw && !dh && !dx && !dy) { dw = dW; dh = dH; }
 +    if (!sw || !sh || !dw || !dh || sx + sw > sW || sy + sh > sH ||
 +        dx + dw > dW || dy + dh > dH) return false;
 +    sr->x = (uint32_t)sx; sr->y = (uint32_t)sy; sr->w = (uint32_t)sw; sr->h = (uint32_t)sh;
@@ -314,16 +341,27 @@ new file mode 100644
 +    IOExternalMethodArguments *args, __unused IOExternalMethodDispatch *dispatch,
 +    __unused OSObject *target, __unused void *reference)
 +{
-+    if (selector != 1 || args == NULL || args->structureInput == NULL ||
-+        args->structureInputSize < 0x170) return kIOReturnBadArgument;
++    if (args == NULL) return kIOReturnBadArgument;
++
++    /* IOSurfaceAccelerator framework sends these no-op control selectors:
++     * 0 capture surface, 2 abort transfers, 3 abort captures, 4 set custom
++     * filter, 6 kernel tests, 9 transform estimation, 10 set client property.
++     * Selector 10 is sent right after IOServiceOpen; returning success stops
++     * the "Failed to set client property" log and is harmless here. */
++    switch (selector) {
++    case 0: case 2: case 3: case 4: case 6: case 9: case 10:
++        return kIOReturnSuccess;
++    case 1:
++        break;
++    default:
++        return kIOReturnUnsupported;
++    }
++
++    if (args->structureInput == NULL || args->structureInputSize < 0x78)
++        return kIOReturnBadArgument;
 +    const uint8_t *in = (const uint8_t *)args->structureInput;
-+    uint32_t dstID = sweet_scaler_u32(in + 0);
-+    uint32_t srcID = sweet_scaler_u32(in + 4);
-+    bool fullSurface = true;
-+    for (uint32_t i = 0x28; i < 0x48; i++)
-+        if (in[i] != 0) fullSurface = false;
-+    for (uint32_t i = 0x58; i < 0x78; i++)
-+        if (in[i] != 0) fullSurface = false;
++    uint32_t srcID = sweet_scaler_u32(in + 0);
++    uint32_t dstID = sweet_scaler_u32(in + 4);
 +    SweetSurface *src = sweet_surface_copy(srcID);
 +    SweetSurface *dst = sweet_surface_copy(dstID);
 +
@@ -331,16 +369,16 @@ new file mode 100644
 +    proc_selfname(name, sizeof(name));
 +    bool ok = false, rect = false, fallback = false;
 +    sweet_scaler_rect sr, dr;
-+    if (fullSurface) {
-+        ok = sweet_scaler_convert_full(src, dst);
-+    } else if (sweet_scaler_parse_rects(in, dst, src, &sr, &dr)) {
++    if (sweet_scaler_parse_rects(in, src, dst, &sr, &dr)) {
 +        rect = true;
 +        ok = sweet_scaler_convert_rect(src, dst, sr, dr);
 +    }
-+    /* Unknown rectangle encoding: for camera preview scaling do not wedge the request on
-+     * kIOReturnUnsupported; fall back to a full-surface transfer after dumping the request. */
-+    if (!ok && !fullSurface && !rect && src && dst) {
-+        ok = sweet_scaler_convert_full(src, dst);
++    /* If the rect encoding is unexpected, still copy a full surface from the
++     * true source to the true destination rather than wedging the request. */
++    if (!ok && !rect && src && dst) {
++        sweet_scaler_rect fsr = { 0, 0, src->width, src->height };
++        sweet_scaler_rect fdr = { 0, 0, dst->width, dst->height };
++        ok = sweet_scaler_convert_rect(src, dst, fsr, fdr);
 +        fallback = ok;
 +    }
 +
