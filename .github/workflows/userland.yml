@@ -10,10 +10,13 @@ on:
       - "tools/build-m2v-bridge.sh"
       - ".github/workflows/userland.yml"
 
+concurrency:
+  group: userland-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
