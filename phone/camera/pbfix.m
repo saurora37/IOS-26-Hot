@@ -178,6 +178,16 @@ static BOOL hook_validate(id self, SEL _cmd, NSError **errp)
 // ---------------------------------------------------------------------------
 // PBFPosterExtensionDataStoreSQLiteDatabase hook
 // ---------------------------------------------------------------------------
+static BOOL (*orig_dbvalidate)(id, SEL, NSError **);
+static BOOL hook_dbvalidate(id self, SEL _cmd, NSError **errp)
+{
+    NSError *e = nil;
+    NSError **p = errp ? errp : &e;
+    BOOL r = orig_dbvalidate(self, _cmd, p);
+    pblog("SQLiteDatabase validateDatabaseWithError -> %d err=%s", r, errstr(*p));
+    return r;
+}
+
 static id (*orig_sqlinit)(id, SEL, NSURL *, NSUInteger, NSError **);
 static id hook_sqlinit(id self, SEL _cmd, NSURL *url, NSUInteger opts, NSError **errp)
 {
@@ -208,6 +218,7 @@ static void pbfix_init(void)
         swizzle(mig, "validateDataStoreIntegrity:", (IMP)hook_validate, (IMP *)&orig_validate);
         Class db = objc_getClass("PBFPosterExtensionDataStoreSQLiteDatabase");
         swizzle(db, "initWithURL:options:error:", (IMP)hook_sqlinit, (IMP *)&orig_sqlinit);
+        swizzle(db, "validateDatabaseWithError:", (IMP)hook_dbvalidate, (IMP *)&orig_dbvalidate);
         pblog("ctor done");
     }
 }

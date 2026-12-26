@@ -239,7 +239,7 @@ codesign -f -s - out/open_camera
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen_v49.m
 strip -x out/libsbopen.dylib
 codesign -f -s - out/libsbopen.dylib
-"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -dynamiclib -install_name /usr/local/lib/libpbfix.dylib -o out/libpbfix.dylib pbfix.m
+"$CC" -O2 -Wall -Isrc -framework Foundation -dynamiclib -install_name /usr/local/lib/libpbfix.dylib -o out/libpbfix.dylib pbfix.m
 strip -x out/libpbfix.dylib
 codesign -f -s - out/libpbfix.dylib
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework ImageIO -framework CoreGraphics -o out/heic_probe src/camera_heictest.m
