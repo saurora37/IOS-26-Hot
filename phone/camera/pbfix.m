@@ -10,9 +10,18 @@
 #import <stdio.h>
 #import <stdarg.h>
 #import <string.h>
+#import <sys/stat.h>
+
+static int pb_debug_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) { struct stat st; cached = (stat("/private/var/local/hakios.debug", &st) == 0); }
+    return cached;
+}
 
 static void pblog(const char *fmt, ...)
 {
+    if (!pb_debug_enabled()) return;
     char buf[4096];
     int n = snprintf(buf, sizeof(buf), "[pbfix] ");
     va_list ap;

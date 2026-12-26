@@ -51,7 +51,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+/* Debug logs and frame dumps are opt-in only; the production overlay never creates this marker. */
+static int
+hakios_debug_enabled(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		struct stat st;
+		cached = stat("/private/var/local/hakios.debug", &st) == 0;
+	}
+	return cached;
+}
 
 static void
 say(const char *format, ...)
@@ -60,6 +74,8 @@ say(const char *format, ...)
 	va_list ap;
 	int n;
 
+	if (!hakios_debug_enabled())
+		return;
 	va_start(ap, format);
 	n = vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
@@ -78,6 +94,8 @@ redirect_stderr_to_log(void)
 		"/private/var/local/hakios_media.log",
 		"/tmp/hakios_media.log",
 	};
+	if (!hakios_debug_enabled())
+		return;
 	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
 		int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
 		if (fd >= 0) {
@@ -1357,6 +1375,8 @@ fix374_dump_y(CVPixelBufferRef image)
 	int fd;
 	unsigned i;
 
+	if (!hakios_debug_enabled())
+		return;
 	if (CVPixelBufferGetPlaneCount(image) < 1 || (pf != 0x34323066u && pf != 0x34323076u)) {
 		return;
 	}
@@ -1510,6 +1530,8 @@ fix375_dump_raw(CVPixelBufferRef image, int rot, int fh, int fv)
 	int fd;
 	unsigned i;
 
+	if (!hakios_debug_enabled())
+		return;
 	for (i = 0; i < ndone; i++) {
 		if (done[i].rot == rot && done[i].fh == fh && done[i].fv == fv) {
 			return;
@@ -1651,6 +1673,8 @@ fix375_dump_fixed(CVPixelBufferRef image, int mode, const uint8_t *ybase, size_t
 	int fd;
 	size_t y;
 
+	if (!hakios_debug_enabled())
+		return;
 	if (done[mode]) {
 		return;
 	}
@@ -1866,7 +1890,8 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 		}
 		return;
 	}
-	fix374_emit_probe(self, sample_buffer);
+	if (hakios_debug_enabled())
+		fix374_emit_probe(self, sample_buffer);
 	fix375_stitcher_fixup(self, sample_buffer);
 	{
 		static unsigned big_said;

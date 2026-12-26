@@ -14,11 +14,18 @@
 #import <arpa/inet.h>
 #import <errno.h>
 #import <unistd.h>
+#import <sys/stat.h>
 #import <sys/sysctl.h>
 #import <signal.h>
 #import <errno.h>
 
+static int sb_debug_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) { struct stat st; cached = (stat("/private/var/local/hakios.debug", &st) == 0); }
+    return cached;
+}
 static void sblog(const char *fmt, ...) {
+    if (!sb_debug_enabled()) return;
     va_list ap; char buf[1024];
     va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
     int fd = open("/private/var/local/sbopen_sb.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
