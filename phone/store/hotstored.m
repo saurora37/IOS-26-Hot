@@ -21,6 +21,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -29,6 +30,9 @@
 #include <mach-o/loader.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <notify.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -757,6 +761,21 @@ static NSData *merged_app_entitlements(NSData *existingXml, NSString *bundleId, 
 	                ? dict[@"com.apple.security.application-groups"] : @[];
 	if (outGroups) *outGroups = groups;
 
+	/* Containerization: keep real MCM containers instead of the old /Applications fake-system layout.
+	 * Set container-required=<bundleId> unless the app explicitly opts out with no-container or
+	 * container-required=false; an existing custom container string (if any) is preserved. */
+	BOOL noContainer = [dict[@"com.apple.private.security.no-container"] respondsToSelector:@selector(boolValue)] &&
+	                   [dict[@"com.apple.private.security.no-container"] boolValue];
+	id existingCR = dict[@"com.apple.private.security.container-required"];
+	BOOL containerAllowed = !noContainer;
+	BOOL hasCustomCR = [existingCR isKindOfClass:[NSString class]] && [(NSString *)existingCR length] > 0;
+	if ([existingCR isKindOfClass:[NSNumber class]] && ![(NSNumber *)existingCR boolValue]) {
+		containerAllowed = NO;
+	}
+	if (containerAllowed && !hasCustomCR) {
+		dict[@"com.apple.private.security.container-required"] = bid;
+	}
+
 	dict[@"application-identifier"] = [NSString stringWithFormat:@"0000000000.%@", bid];
 	dict[@"com.apple.developer.team-identifier"] = @"0000000000";
 	dict[@"get-task-allow"] = @YES;
@@ -1042,7 +1061,27 @@ static BOOL prepare_macho_file(NSString *filePath, BOOL isMainExec, NSString *bu
 		return YES;
 	}
 
-	NSData *xmlEnts = isMainExec ? merged_app_entitlements(existingXmlEnts, bundleId, outGroups) : existingXmlEnts;
+	NSData *xmlEnts = nil;
+	if (isMainExec) {
+		xmlEnts = merged_app_entitlements(existingXmlEnts, bundleId, outGroups);
+	} else {
+		/* Nested binaries keep their original entitlements; always add get-task-allow like annibale sign.m. */
+		NSMutableDictionary *subEnts = [NSMutableDictionary dictionary];
+		if (existingXmlEnts.length > 0) {
+			id parsed = [NSPropertyListSerialization propertyListWithData:existingXmlEnts
+			                                                      options:NSPropertyListMutableContainersAndLeaves
+			                                                       format:NULL
+			                                                        error:nil];
+			if ([parsed isKindOfClass:[NSDictionary class]]) {
+				[subEnts addEntriesFromDictionary:(NSDictionary *)parsed];
+			}
+		}
+		if (!subEnts[@"get-task-allow"]) subEnts[@"get-task-allow"] = @YES;
+		xmlEnts = [NSPropertyListSerialization dataWithPropertyList:subEnts
+		                                                     format:NSPropertyListXMLFormat_v1_0
+		                                                    options:0
+		                                                      error:nil];
+	}
 	NSString *ident = isMainExec ? bundleId : [filePath.lastPathComponent stringByDeletingPathExtension];
 
 	uint32_t nCodeSlots = (uint32_t)((codeLimit + 4095ULL) / 4096ULL);
@@ -1082,6 +1121,849 @@ static BOOL prepare_macho_file(NSString *filePath, BOOL isMainExec, NSString *bu
 	close(rwFd);
 	free(cmds);
 	return YES;
+}
+
+/* ---- Modern MCM container install & native LaunchServices registration ----
+ * Ported from iola1999/hackios-redmi-k90-annibale (TrollStore RootHelper uicache.m/sign.m):
+ * third-party apps live in real MCMAppContainer bundle containers with MCMAppDataContainer /
+ * group / plugin data containers and are registered through registerApplicationDictionary:.
+ */
+
+static void ensure_hot_private_frameworks_loaded(void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		const char *paths[] = {
+			"/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager",
+			"/System/Library/PrivateFrameworks/MobileCoreServices.framework/MobileCoreServices",
+			"/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices",
+			"/System/Library/PrivateFrameworks/CoreServices.framework/CoreServices",
+			"/System/Library/Frameworks/CoreServices.framework/CoreServices",
+		};
+		for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+			dlopen(paths[i], RTLD_LAZY | RTLD_GLOBAL);
+		}
+	});
+}
+
+static id hot_mcm_container(NSString *className, NSString *identifier, BOOL createIfNecessary, NSString **errOut)
+{
+	ensure_hot_private_frameworks_loaded();
+	Class cls = NSClassFromString(className);
+	if (!cls) {
+		if (errOut) *errOut = [NSString stringWithFormat:@"%@ class unavailable", className];
+		return nil;
+	}
+	SEL sel = sel_registerName("containerWithIdentifier:createIfNecessary:existed:error:");
+	if (![cls respondsToSelector:sel]) {
+		if (errOut) *errOut = [NSString stringWithFormat:@"%@ does not respond to containerWithIdentifier:createIfNecessary:existed:error:", className];
+		return nil;
+	}
+	NSError *__autoreleasing mcmErr = nil;
+	id container = nil;
+	@try {
+		id (*fn)(id, SEL, NSString *, BOOL, BOOL *, NSError *__autoreleasing *) =
+		    (id (*)(id, SEL, NSString *, BOOL, BOOL *, NSError *__autoreleasing *))(void *)objc_msgSend;
+		container = fn((id)cls, sel, identifier, createIfNecessary, NULL, &mcmErr);
+	} @catch (NSException *e) {
+		if (errOut) *errOut = [NSString stringWithFormat:@"%@(%@) exception: %@", className, identifier, e.reason ?: e.name];
+		return nil;
+	}
+	if (!container && errOut) {
+		*errOut = [NSString stringWithFormat:@"%@(%@) failed: %@", className, identifier,
+		           mcmErr.localizedDescription ?: @"nil container"];
+	}
+	return container;
+}
+
+static NSString *hot_mcm_path(id container)
+{
+	if (!container) return nil;
+	SEL sel = sel_registerName("url");
+	if (![container respondsToSelector:sel]) return nil;
+	id url = nil;
+	@try {
+		id (*fn)(id, SEL) = (id (*)(id, SEL))(void *)objc_msgSend;
+		url = fn(container, sel);
+	} @catch (NSException *e) {
+		return nil;
+	}
+	if ([url isKindOfClass:[NSURL class]]) return [(NSURL *)url path];
+	if ([url isKindOfClass:[NSString class]]) return (NSString *)url;
+	return nil;
+}
+
+static id hot_ls_workspace(void)
+{
+	ensure_hot_private_frameworks_loaded();
+	Class cls = NSClassFromString(@"LSApplicationWorkspace");
+	if (!cls) return nil;
+	SEL sel = sel_registerName("defaultWorkspace");
+	if (![cls respondsToSelector:sel]) return nil;
+	id ws = nil;
+	@try {
+		id (*fn)(id, SEL) = (id (*)(id, SEL))(void *)objc_msgSend;
+		ws = fn((id)cls, sel);
+	} @catch (NSException *e) {
+		return nil;
+	}
+	return ws;
+}
+
+static BOOL hot_ls_register_dictionary(NSDictionary *dict)
+{
+	id ws = hot_ls_workspace();
+	SEL sel = sel_registerName("registerApplicationDictionary:");
+	if (!ws || ![ws respondsToSelector:sel]) return NO;
+	@try {
+		BOOL (*fn)(id, SEL, NSDictionary *) = (BOOL (*)(id, SEL, NSDictionary *))(void *)objc_msgSend;
+		return fn(ws, sel, dict);
+	} @catch (NSException *e) {
+		fprintf(stderr, "hotstored: registerApplicationDictionary exception: %s\n",
+		        (e.reason ?: e.name ?: @"?").UTF8String);
+		return NO;
+	}
+}
+
+static BOOL hot_ls_unregister_app_path(NSString *appPath)
+{
+	if (appPath.length == 0) return NO;
+	id ws = hot_ls_workspace();
+	SEL sel = sel_registerName("unregisterApplication:");
+	if (!ws || ![ws respondsToSelector:sel]) return NO;
+	@try {
+		BOOL (*fn)(id, SEL, NSURL *) = (BOOL (*)(id, SEL, NSURL *))(void *)objc_msgSend;
+		return fn(ws, sel, [NSURL fileURLWithPath:appPath]);
+	} @catch (NSException *e) {
+		return NO;
+	}
+}
+
+static BOOL hot_ls_uninstall_bundle_id(NSString *bundleId)
+{
+	if (bundleId.length == 0) return NO;
+	id ws = hot_ls_workspace();
+	SEL sel = sel_registerName("uninstallApplication:withOptions:");
+	if (!ws || ![ws respondsToSelector:sel]) return NO;
+	@try {
+		BOOL (*fn)(id, SEL, NSString *, id) = (BOOL (*)(id, SEL, NSString *, id))(void *)objc_msgSend;
+		return fn(ws, sel, bundleId, nil);
+	} @catch (NSException *e) {
+		fprintf(stderr, "hotstored: uninstallApplication exception: %s\n",
+		        (e.reason ?: e.name ?: @"?").UTF8String);
+		return NO;
+	}
+}
+
+static BOOL hot_modern_install_available(NSString **whyOut)
+{
+	ensure_hot_private_frameworks_loaded();
+	Class appC = NSClassFromString(@"MCMAppContainer");
+	if (!appC) {
+		if (whyOut) *whyOut = @"MCMAppContainer class unavailable";
+		return NO;
+	}
+	SEL createSel = sel_registerName("containerWithIdentifier:createIfNecessary:existed:error:");
+	if (![appC respondsToSelector:createSel]) {
+		if (whyOut) *whyOut = @"MCMAppContainer SPI unavailable";
+		return NO;
+	}
+	if (!NSClassFromString(@"MCMAppDataContainer")) {
+		if (whyOut) *whyOut = @"MCMAppDataContainer class unavailable";
+		return NO;
+	}
+	id ws = hot_ls_workspace();
+	if (!ws) {
+		if (whyOut) *whyOut = @"LSApplicationWorkspace unavailable";
+		return NO;
+	}
+	if (![ws respondsToSelector:sel_registerName("registerApplicationDictionary:")]) {
+		if (whyOut) *whyOut = @"registerApplicationDictionary: unavailable";
+		return NO;
+	}
+	return YES;
+}
+
+static NSDictionary *hot_format_env_vars(NSString *containerPath, BOOL isContainerized)
+{
+	NSString *homeDir = isContainerized ? containerPath : @"/var/mobile";
+	NSString *tmpDir = isContainerized ? [containerPath stringByAppendingPathComponent:@"tmp"] : @"/var/tmp";
+	return @{
+		@"CFFIXED_USER_HOME": homeDir ?: @"/var/mobile",
+		@"HOME": homeDir ?: @"/var/mobile",
+		@"TMPDIR": tmpDir ?: @"/var/tmp",
+	};
+}
+
+static void hot_ensure_data_container_layout(NSString *base)
+{
+	if (base.length == 0) return;
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSArray<NSString *> *subs = @[
+		@"Documents",
+		@"Library",
+		@"Library/Preferences",
+		@"Library/Caches",
+		@"Library/Application Support",
+		@"Library/SplashBoard",
+		@"SystemData",
+		@"tmp",
+	];
+	for (NSString *s in subs) {
+		NSString *p = [base stringByAppendingPathComponent:s];
+		if (![fm fileExistsAtPath:p]) {
+			[fm createDirectoryAtPath:p withIntermediateDirectories:YES attributes:nil error:nil];
+			chown(p.fileSystemRepresentation, 501, 501);
+			chmod(p.fileSystemRepresentation, 0755);
+		}
+	}
+}
+
+static uint32_t hot_rd32be(const uint8_t *p)
+{
+	uint32_t v = 0;
+	memcpy(&v, p, 4);
+	return OSSwapBigToHostInt32(v);
+}
+
+static uint64_t hot_rd64be(const uint8_t *p)
+{
+	uint64_t v = 0;
+	memcpy(&v, p, 8);
+	return OSSwapBigToHostInt64(v);
+}
+
+/* Parse the XML entitlements dict out of a signed Mach-O (FAT or thin) via mmap. */
+static NSDictionary *hot_read_entitlements_dict(NSString *binaryPath)
+{
+	NSData *data = [NSData dataWithContentsOfFile:binaryPath options:NSDataReadingMappedIfSafe error:nil];
+	if (data.length < sizeof(struct mach_header_64)) return nil;
+	const uint8_t *b = (const uint8_t *)data.bytes;
+	uint64_t len = (uint64_t)data.length;
+	uint64_t mhOff = 0;
+	uint64_t mhSize = len;
+	uint32_t magic = rd32le(b);
+	if (magic == FAT_MAGIC || magic == FAT_CIGAM || magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64) {
+		BOOL is64 = (magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64);
+		uint32_t n = hot_rd32be(b + 4);
+		if (n == 0 || n > 32) return nil;
+		BOOL found = NO;
+		for (uint32_t i = 0; i < n; i++) {
+			uint64_t eoff = 8 + (uint64_t)i * (is64 ? 32 : 20);
+			if (eoff + (is64 ? 32 : 20) > len) break;
+			uint32_t ct = hot_rd32be(b + eoff);
+			if (ct != CPU_TYPE_ARM64) continue;
+			uint64_t off = is64 ? hot_rd64be(b + eoff + 8) : hot_rd32be(b + eoff + 8);
+			uint64_t sz = is64 ? hot_rd64be(b + eoff + 16) : hot_rd32be(b + eoff + 12);
+			if (off + sz <= len && sz >= sizeof(struct mach_header_64)) {
+				mhOff = off;
+				mhSize = sz;
+				found = YES;
+				break;
+			}
+		}
+		if (!found) return nil;
+	} else if (magic != MH_MAGIC_64) {
+		return nil;
+	}
+	if (mhOff + mhSize > len || mhSize < sizeof(struct mach_header_64)) return nil;
+	const uint8_t *m = b + mhOff;
+	if (rd32le(m) != MH_MAGIC_64) return nil;
+	uint32_t ncmds = rd32le(m + 16);
+	uint32_t sizeofcmds = rd32le(m + 20);
+	if ((uint64_t)sizeof(struct mach_header_64) + sizeofcmds > mhSize) return nil;
+	uint32_t csOff = 0, csSize = 0;
+	uint32_t p = sizeof(struct mach_header_64);
+	for (uint32_t i = 0; i < ncmds; i++) {
+		if (p + 8 > sizeof(struct mach_header_64) + sizeofcmds) break;
+		const uint8_t *lc = m + p;
+		uint32_t cmd = rd32le(lc);
+		uint32_t cmdsize = rd32le(lc + 4);
+		if (cmdsize < 8 || (uint64_t)p + cmdsize > (uint64_t)sizeof(struct mach_header_64) + sizeofcmds) break;
+		if (cmd == LC_CODE_SIGNATURE && cmdsize >= sizeof(struct linkedit_data_command)) {
+			csOff = rd32le(lc + 8);
+			csSize = rd32le(lc + 12);
+			break;
+		}
+		p += cmdsize;
+	}
+	if (csSize < 20 || (uint64_t)csOff + csSize > mhSize) return nil;
+	const uint8_t *sb = m + csOff;
+	if (hot_rd32be(sb) != 0xfade0cc0u) return nil;
+	uint32_t count = hot_rd32be(sb + 8);
+	if (count > 32 || 12 + (uint64_t)count * 8 > csSize) return nil;
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t type = hot_rd32be(sb + 12 + i * 8);
+		uint32_t off = hot_rd32be(sb + 16 + i * 8);
+		if (type != 5 || (uint64_t)off + 8 > csSize) continue;
+		const uint8_t *blob = sb + off;
+		if (hot_rd32be(blob) != 0xfade7171u) continue;
+		uint32_t blen = hot_rd32be(blob + 4);
+		if (blen <= 8 || (uint64_t)off + blen > csSize) continue;
+		NSData *xml = [NSData dataWithBytes:blob + 8 length:blen - 8];
+		id plist = [NSPropertyListSerialization propertyListWithData:xml options:0 format:NULL error:nil];
+		if ([plist isKindOfClass:[NSDictionary class]]) return plist;
+	}
+	return nil;
+}
+
+static BOOL hot_path_is_macho(NSString *path)
+{
+	int fd = open(path.fileSystemRepresentation, O_RDONLY);
+	if (fd < 0) return NO;
+	uint32_t m = 0;
+	ssize_t n = read(fd, &m, sizeof(m));
+	close(fd);
+	if (n != (ssize_t)sizeof(m)) return NO;
+	return (m == MH_MAGIC_64 || m == MH_CIGAM_64 || m == MH_MAGIC || m == MH_CIGAM ||
+	        m == FAT_MAGIC || m == FAT_CIGAM || m == FAT_MAGIC_64 || m == FAT_CIGAM_64);
+}
+
+static void hot_fix_app_permissions(NSString *appPath)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	const char *cpath = appPath.fileSystemRepresentation;
+	lchown(cpath, 33, 33);
+	chmod(cpath, 0755);
+	NSDirectoryEnumerator *en = [fm enumeratorAtPath:appPath];
+	NSString *rel;
+	while ((rel = [en nextObject]) != nil) {
+		NSString *full = [appPath stringByAppendingPathComponent:rel];
+		struct stat st;
+		if (lstat(full.fileSystemRepresentation, &st) != 0) continue;
+		if (S_ISLNK(st.st_mode)) continue;
+		lchown(full.fileSystemRepresentation, 33, 33);
+		if (S_ISDIR(st.st_mode) || hot_path_is_macho(full)) {
+			chmod(full.fileSystemRepresentation, 0755);
+		} else {
+			chmod(full.fileSystemRepresentation, 0644);
+		}
+	}
+}
+
+static NSDictionary *hot_group_containers_for_entitlements(NSDictionary *ents, BOOL systemGroups)
+{
+	if (![ents isKindOfClass:[NSDictionary class]]) return nil;
+	NSString *key = systemGroups ? @"com.apple.security.system-groups" : @"com.apple.security.application-groups";
+	NSString *clsName = systemGroups ? @"MCMSystemDataContainer" : @"MCMSharedDataContainer";
+	NSArray *gids = [ents[key] isKindOfClass:[NSArray class]] ? ents[key] : nil;
+	if (gids.count == 0) return nil;
+	NSMutableDictionary *out = [NSMutableDictionary dictionary];
+	for (id g in gids) {
+		if (![g isKindOfClass:[NSString class]] || [(NSString *)g length] == 0) continue;
+		NSString *gid = (NSString *)g;
+		NSString *gErr = nil;
+		id c = hot_mcm_container(clsName, gid, YES, &gErr);
+		NSString *p = hot_mcm_path(c);
+		if (p.length > 0) {
+			out[gid] = p;
+		} else {
+			fprintf(stderr, "hotstored: group container %s (%s) failed: %s\n",
+			        gid.UTF8String, clsName.UTF8String, gErr ? gErr.UTF8String : "no url");
+		}
+	}
+	return out.count > 0 ? out.copy : nil;
+}
+
+static void hot_add_group_containers_to_dict(NSDictionary *ents, NSMutableDictionary *target)
+{
+	if (!ents || !target) return;
+	NSDictionary *appGroups = hot_group_containers_for_entitlements(ents, NO);
+	NSDictionary *sysGroups = hot_group_containers_for_entitlements(ents, YES);
+	if (appGroups.count > 0) {
+		NSMutableDictionary *all = target[@"GroupContainers"] ? [target[@"GroupContainers"] mutableCopy] : [NSMutableDictionary dictionary];
+		[all addEntriesFromDictionary:appGroups];
+		target[@"GroupContainers"] = all.copy;
+		target[@"HasAppGroupContainers"] = @YES;
+	}
+	if (sysGroups.count > 0) {
+		NSMutableDictionary *all = target[@"GroupContainers"] ? [target[@"GroupContainers"] mutableCopy] : [NSMutableDictionary dictionary];
+		[all addEntriesFromDictionary:sysGroups];
+		target[@"GroupContainers"] = all.copy;
+		target[@"HasSystemGroupContainers"] = @YES;
+	}
+}
+
+static BOOL hot_register_modern_app_at_path(NSString *appPathIn, NSString *bundleIdIn, NSDictionary **outInfo, NSString **errOut)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *appPath = [appPathIn stringByResolvingSymlinksInPath];
+	appPath = [appPath stringByStandardizingPath];
+	NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
+	if (![info isKindOfClass:[NSDictionary class]]) {
+		if (errOut) *errOut = @"Info.plist missing";
+		return NO;
+	}
+	NSString *bundleId = [bundleIdIn isKindOfClass:[NSString class]] && bundleIdIn.length ? bundleIdIn : info[@"CFBundleIdentifier"];
+	NSString *execName = info[@"CFBundleExecutable"];
+	if (![bundleId isKindOfClass:[NSString class]] || bundleId.length == 0 ||
+	    ![execName isKindOfClass:[NSString class]] || execName.length == 0) {
+		if (errOut) *errOut = @"Invalid CFBundleIdentifier/CFBundleExecutable";
+		return NO;
+	}
+
+	NSDictionary *ents = hot_read_entitlements_dict([appPath stringByAppendingPathComponent:execName]) ?: @{};
+	NSString *appDataContainerID = bundleId;
+	BOOL appContainerized = YES;
+	if ([ents[@"com.apple.private.security.no-container"] respondsToSelector:@selector(boolValue)] &&
+	    [ents[@"com.apple.private.security.no-container"] boolValue]) {
+		appContainerized = NO;
+	}
+	id cr = ents[@"com.apple.private.security.container-required"];
+	if ([cr isKindOfClass:[NSNumber class]]) {
+		if (![(NSNumber *)cr boolValue]) appContainerized = NO;
+	} else if ([cr isKindOfClass:[NSString class]] && [(NSString *)cr length] > 0) {
+		appDataContainerID = (NSString *)cr;
+	}
+
+	NSString *dataErr = nil;
+	id dataC = hot_mcm_container(@"MCMAppDataContainer", appDataContainerID, YES, &dataErr);
+	NSString *dataPath = hot_mcm_path(dataC);
+	if (appContainerized && dataPath.length == 0) {
+		if (errOut) *errOut = [NSString stringWithFormat:@"MCMAppDataContainer %@ failed: %@",
+		                       appDataContainerID, dataErr ?: @"no url"];
+		return NO;
+	}
+	if (dataPath.length > 0 && appContainerized) hot_ensure_data_container_layout(dataPath);
+
+	NSMutableDictionary *reg = [NSMutableDictionary dictionary];
+	if (ents.count > 0) reg[@"Entitlements"] = ents;
+	reg[@"ApplicationType"] = @"System";
+	reg[@"CFBundleIdentifier"] = bundleId;
+	reg[@"CodeInfoIdentifier"] = bundleId;
+	reg[@"CompatibilityState"] = @0;
+	reg[@"IsContainerized"] = @(appContainerized);
+	if (dataPath.length > 0) {
+		reg[@"Container"] = dataPath;
+		reg[@"EnvironmentVariables"] = hot_format_env_vars(dataPath, appContainerized);
+	}
+	reg[@"IsDeletable"] = @YES;
+	reg[@"Path"] = appPath;
+	for (NSString *key in @[@"CFBundleName", @"CFBundleDisplayName", @"CFBundlePackageType",
+	                        @"CFBundleShortVersionString", @"CFBundleVersion",
+	                        @"CFBundleIcons", @"CFBundleIcons~ipad", @"CFBundleIconFiles", @"CFBundleIconFile"]) {
+		if (info[key]) reg[key] = info[key];
+	}
+	reg[@"SignerOrganization"] = @"Apple Inc.";
+	reg[@"SignatureVersion"] = @132352;
+	reg[@"SignerIdentity"] = @"Apple iPhone OS Application Signing";
+	reg[@"IsAdHocSigned"] = @YES;
+	reg[@"LSInstallType"] = @1;
+	reg[@"HasMIDBasedSINF"] = @0;
+	reg[@"MissingSINF"] = @0;
+	reg[@"FamilyID"] = @0;
+	reg[@"IsOnDemandInstallCapable"] = @0;
+
+	NSString *team = ents[@"com.apple.developer.team-identifier"];
+	if ([team isKindOfClass:[NSString class]] && team.length > 0) reg[@"TeamIdentifier"] = team;
+	hot_add_group_containers_to_dict(ents, reg);
+
+	/* PlugIns/*.appex: register plugin dictionaries + plugin data containers. */
+	NSMutableDictionary *bundlePlugins = [NSMutableDictionary dictionary];
+	NSMutableArray *pluginDataPaths = [NSMutableArray array];
+	NSString *pluginsDir = [appPath stringByAppendingPathComponent:@"PlugIns"];
+	NSArray *pluginNames = [fm contentsOfDirectoryAtPath:pluginsDir error:nil] ?: @[];
+	for (NSString *pn in pluginNames) {
+		NSString *pluginPath = [pluginsDir stringByAppendingPathComponent:pn];
+		BOOL isDir = NO;
+		if (![fm fileExistsAtPath:pluginPath isDirectory:&isDir] || !isDir) continue;
+		NSDictionary *pinfo = [NSDictionary dictionaryWithContentsOfFile:[pluginPath stringByAppendingPathComponent:@"Info.plist"]];
+		if (![pinfo isKindOfClass:[NSDictionary class]]) continue;
+		NSString *pbid = pinfo[@"CFBundleIdentifier"];
+		NSString *pexec = pinfo[@"CFBundleExecutable"];
+		if (![pbid isKindOfClass:[NSString class]] || pbid.length == 0) continue;
+		NSDictionary *pents = ([pexec isKindOfClass:[NSString class]] && pexec.length > 0)
+		    ? (hot_read_entitlements_dict([pluginPath stringByAppendingPathComponent:pexec]) ?: @{}) : @{};
+
+		NSString *pContainerID = pbid;
+		BOOL pContainerized = YES;
+		if ([pents[@"com.apple.private.security.no-container"] respondsToSelector:@selector(boolValue)] &&
+		    [pents[@"com.apple.private.security.no-container"] boolValue]) {
+			pContainerized = NO;
+		}
+		id pcr = pents[@"com.apple.private.security.container-required"];
+		if ([pcr isKindOfClass:[NSNumber class]]) {
+			if (![(NSNumber *)pcr boolValue]) pContainerized = NO;
+		} else if ([pcr isKindOfClass:[NSString class]] && [(NSString *)pcr length] > 0) {
+			pContainerID = (NSString *)pcr;
+		}
+
+		NSString *pDataPath = nil;
+		if (pContainerized) {
+			NSString *pErr = nil;
+			id pc = hot_mcm_container(@"MCMPluginKitPluginDataContainer", pContainerID, YES, &pErr);
+			pDataPath = hot_mcm_path(pc);
+			if (pDataPath.length > 0) {
+				[pluginDataPaths addObject:pDataPath];
+				hot_ensure_data_container_layout(pDataPath);
+			} else {
+				fprintf(stderr, "hotstored: plugin container %s failed: %s\n",
+				        pContainerID.UTF8String, pErr ? pErr.UTF8String : "no url");
+			}
+		}
+
+		NSMutableDictionary *pd = [NSMutableDictionary dictionary];
+		if (pents.count > 0) pd[@"Entitlements"] = pents;
+		pd[@"ApplicationType"] = @"PluginKitPlugin";
+		pd[@"CFBundleIdentifier"] = pbid;
+		pd[@"CodeInfoIdentifier"] = pbid;
+		pd[@"CompatibilityState"] = @0;
+		pd[@"IsContainerized"] = @(pContainerized);
+		if (pDataPath.length > 0) {
+			pd[@"Container"] = pDataPath;
+			pd[@"EnvironmentVariables"] = hot_format_env_vars(pDataPath, pContainerized);
+		}
+		pd[@"Path"] = pluginPath;
+		pd[@"PluginOwnerBundleID"] = bundleId;
+		pd[@"SignerOrganization"] = @"Apple Inc.";
+		pd[@"SignatureVersion"] = @132352;
+		pd[@"SignerIdentity"] = @"Apple iPhone OS Application Signing";
+		NSString *pteam = pents[@"com.apple.developer.team-identifier"];
+		if ([pteam isKindOfClass:[NSString class]] && pteam.length > 0) pd[@"TeamIdentifier"] = pteam;
+		hot_add_group_containers_to_dict(pents, pd);
+		bundlePlugins[pbid] = pd;
+	}
+	reg[@"_LSBundlePlugins"] = bundlePlugins;
+
+	if (!hot_ls_register_dictionary(reg)) {
+		if (errOut) *errOut = @"registerApplicationDictionary: returned NO";
+		fprintf(stderr, "hotstored: LS register failed for %s (%s)\n",
+		        bundleId.UTF8String, appPath.UTF8String);
+		return NO;
+	}
+	if (outInfo) {
+		*outInfo = @{
+			@"dataContainerPath": dataPath ?: @"",
+			@"pluginDataPaths": pluginDataPaths,
+			@"containerized": @(appContainerized),
+			@"teamIdentifier": ([team isKindOfClass:[NSString class]] ? team : @""),
+		};
+	}
+	return YES;
+}
+
+static BOOL hot_is_system_bundle_id(NSString *bundleId)
+{
+	if (bundleId.length == 0) return YES;
+	if ([bundleId hasPrefix:@"com.apple."]) return YES;
+	if ([bundleId isEqualToString:@"com.ios26hot.hotstore"] ||
+	    [bundleId isEqualToString:@"com.ios26hot.hotauth"]) return YES;
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSArray *dirs = [fm contentsOfDirectoryAtPath:@"/Applications" error:nil] ?: @[];
+	for (NSString *d in dirs) {
+		if (![d.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+		NSString *dir = [@"/Applications" stringByAppendingPathComponent:d];
+		if ([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@MARKER_FILE]]) continue;
+		NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@"Info.plist"]];
+		NSString *bid = info[@"CFBundleIdentifier"];
+		if ([bid isKindOfClass:[NSString class]] && [bid isEqualToString:bundleId]) return YES;
+	}
+	return NO;
+}
+
+static void hot_remove_legacy_installed_copy(NSString *bundleId)
+{
+	if (bundleId.length == 0) return;
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSArray *dirs = [fm contentsOfDirectoryAtPath:@"/Applications" error:nil] ?: @[];
+	for (NSString *d in dirs) {
+		if (![d.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+		NSString *dir = [@"/Applications" stringByAppendingPathComponent:d];
+		NSString *marker = [dir stringByAppendingPathComponent:@MARKER_FILE];
+		if (![fm fileExistsAtPath:marker]) continue;
+		NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:marker];
+		NSString *bid = [meta[@"bundleId"] isKindOfClass:[NSString class]] ? meta[@"bundleId"] : @"";
+		if (bid.length == 0) {
+			NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@"Info.plist"]];
+			bid = [info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? info[@"CFBundleIdentifier"] : @"";
+		}
+		if ([bid isEqualToString:bundleId]) {
+			if ([fm removeItemAtPath:dir error:nil]) {
+				fprintf(stderr, "hotstored: removed old legacy copy %s for %s (data kept)\n",
+				        dir.UTF8String, bundleId.UTF8String);
+			}
+		}
+	}
+}
+
+static BOOL hot_install_staged_bundle_modern(NSString *stagedApp, NSString *appFolder, NSString *bundleId,
+                                             NSDictionary *baseMeta, NSDictionary **outMeta, NSString **errOut)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	if (appFolder.length == 0 || [appFolder containsString:@"/"] || [appFolder containsString:@".."]) {
+		if (errOut) *errOut = @"Invalid app bundle folder name";
+		return NO;
+	}
+	if (hot_is_system_bundle_id(bundleId)) {
+		if (errOut) *errOut = [NSString stringWithFormat:@"Bundle ID %@ conflicts with an immutable system app", bundleId];
+		return NO;
+	}
+	NSString *mcmErr = nil;
+	id appC = hot_mcm_container(@"MCMAppContainer", bundleId, YES, &mcmErr);
+	NSString *containerPath = hot_mcm_path(appC);
+	if (containerPath.length == 0) {
+		if (errOut) *errOut = [NSString stringWithFormat:@"MCMAppContainer creation failed: %@", mcmErr ?: @"no url"];
+		return NO;
+	}
+	containerPath = [[containerPath stringByResolvingSymlinksInPath] stringByStandardizingPath];
+	NSString *destApp = [[containerPath stringByAppendingPathComponent:appFolder] stringByStandardizingPath];
+
+	/* Move any previous .app in this bundle container aside for rollback. */
+	long long stamp = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+	NSArray *existing = [fm contentsOfDirectoryAtPath:containerPath error:nil] ?: @[];
+	NSMutableArray<NSDictionary *> *backups = [NSMutableArray array];
+	for (NSUInteger i = 0; i < existing.count; i++) {
+		NSString *it = existing[i];
+		if (![it.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+		NSString *oldPath = [containerPath stringByAppendingPathComponent:it];
+		NSString *bakPath = [containerPath stringByAppendingPathComponent:
+		                     [NSString stringWithFormat:@".hotstore-old-%lld-%lu", stamp, (unsigned long)i]];
+		if ([fm moveItemAtPath:oldPath toPath:bakPath error:nil]) {
+			[backups addObject:@{ @"old": oldPath, @"bak": bakPath }];
+		}
+	}
+
+	NSError *copyErr = nil;
+	BOOL copied = [fm copyItemAtPath:stagedApp toPath:destApp error:&copyErr];
+	if (!copied) {
+		for (NSDictionary *b in backups.reverseObjectEnumerator) {
+			[fm moveItemAtPath:b[@"bak"] toPath:b[@"old"] error:nil];
+		}
+		if (errOut) *errOut = [NSString stringWithFormat:@"Copy into MCMAppContainer failed: %@", copyErr.localizedDescription ?: @"copy error"];
+		return NO;
+	}
+	hot_fix_app_permissions(destApp);
+
+	NSDictionary *regInfo = nil;
+	NSString *regErr = nil;
+	if (!hot_register_modern_app_at_path(destApp, bundleId, &regInfo, &regErr)) {
+		[fm removeItemAtPath:destApp error:nil];
+		for (NSDictionary *b in backups.reverseObjectEnumerator) {
+			[fm moveItemAtPath:b[@"bak"] toPath:b[@"old"] error:nil];
+		}
+		if (backups.count == 0) {
+			[fm removeItemAtPath:[containerPath stringByAppendingPathComponent:@MARKER_FILE] error:nil];
+		}
+		if (errOut) *errOut = regErr ?: @"registerApplicationDictionary failed";
+		return NO;
+	}
+
+	NSMutableDictionary *meta = baseMeta ? [baseMeta mutableCopy] : [NSMutableDictionary dictionary];
+	NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[destApp stringByAppendingPathComponent:@"Info.plist"]] ?: @{};
+	if (![meta[@"execName"] isKindOfClass:[NSString class]] || [meta[@"execName"] length] == 0) {
+		meta[@"execName"] = info[@"CFBundleExecutable"] ?: @"";
+	}
+	if (![meta[@"name"] isKindOfClass:[NSString class]] || [meta[@"name"] length] == 0) {
+		meta[@"name"] = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: [appFolder stringByDeletingPathExtension];
+	}
+	if (![meta[@"version"] isKindOfClass:[NSString class]] || [meta[@"version"] length] == 0) {
+		meta[@"version"] = info[@"CFBundleShortVersionString"] ?: @"1.0";
+	}
+	if (!meta[@"kind"]) meta[@"kind"] = @"native";
+	meta[@"bundleId"] = bundleId;
+	meta[@"appFolder"] = appFolder;
+	meta[@"appPath"] = destApp;
+	meta[@"installMethod"] = @"container";
+	meta[@"dirName"] = [@"m:" stringByAppendingString:bundleId];
+	meta[@"containerPath"] = containerPath;
+	meta[@"dataContainerPath"] = regInfo[@"dataContainerPath"] ?: @"";
+	meta[@"containerized"] = regInfo[@"containerized"] ?: @YES;
+	meta[@"pluginDataPaths"] = regInfo[@"pluginDataPaths"] ?: @[];
+	if (!meta[@"installedAt"]) meta[@"installedAt"] = @((long long)[[NSDate date] timeIntervalSince1970]);
+
+	NSString *appMarker = [destApp stringByAppendingPathComponent:@MARKER_FILE];
+	[meta writeToFile:appMarker atomically:YES];
+	lchown(appMarker.fileSystemRepresentation, 33, 33);
+	chmod(appMarker.fileSystemRepresentation, 0644);
+	NSString *rootMarker = [containerPath stringByAppendingPathComponent:@MARKER_FILE];
+	[meta writeToFile:rootMarker atomically:YES];
+	lchown(rootMarker.fileSystemRepresentation, 0, 0);
+	chmod(rootMarker.fileSystemRepresentation, 0644);
+
+	for (NSDictionary *b in backups) {
+		[fm removeItemAtPath:b[@"bak"] error:nil];
+	}
+	hot_remove_legacy_installed_copy(bundleId);
+
+	notify_post("com.apple.LaunchServices.ApplicationsChanged");
+	notify_post("com.apple.LaunchServices.applicationRegistered");
+	notify_post("com.ios26hot.var_save");
+	sync();
+
+	if (outMeta) *outMeta = meta.copy;
+	return YES;
+}
+
+static NSArray<NSDictionary *> *scan_modern_container_apps_raw(void)
+{
+	NSMutableArray *out = [NSMutableArray array];
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSString *root = @"/private/var/containers/Bundle/Application";
+	NSArray *uuids = [fm contentsOfDirectoryAtPath:root error:nil] ?: @[];
+	for (NSString *uuid in uuids) {
+		NSString *containerPath = [root stringByAppendingPathComponent:uuid];
+		BOOL isDir = NO;
+		if (![fm fileExistsAtPath:containerPath isDirectory:&isDir] || !isDir) continue;
+		NSDictionary *rootMeta = [NSDictionary dictionaryWithContentsOfFile:[containerPath stringByAppendingPathComponent:@MARKER_FILE]];
+		NSArray *items = [fm contentsOfDirectoryAtPath:containerPath error:nil] ?: @[];
+		BOOL includedUnmarked = NO;
+		for (NSString *item in items) {
+			if (![item.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+			NSString *appPath = [containerPath stringByAppendingPathComponent:item];
+			NSString *appMarkerPath = [appPath stringByAppendingPathComponent:@MARKER_FILE];
+			BOOL hasAppMarker = [fm fileExistsAtPath:appMarkerPath];
+			if (!hasAppMarker) {
+				if (!rootMeta || includedUnmarked) continue;
+				includedUnmarked = YES;
+			}
+			NSDictionary *meta = (hasAppMarker ? [NSDictionary dictionaryWithContentsOfFile:appMarkerPath] : nil)
+			                     ?: rootMeta ?: @{};
+			NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]] ?: @{};
+			NSString *bid = [meta[@"bundleId"] isKindOfClass:[NSString class]] && [meta[@"bundleId"] length] > 0
+			              ? meta[@"bundleId"]
+			              : ([info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? info[@"CFBundleIdentifier"] : @"");
+			if (bid.length == 0) continue;
+			NSString *execName = [meta[@"execName"] isKindOfClass:[NSString class]] && [meta[@"execName"] length] > 0
+			                   ? meta[@"execName"]
+			                   : ([info[@"CFBundleExecutable"] isKindOfClass:[NSString class]] ? info[@"CFBundleExecutable"] : @"");
+			NSString *name = [meta[@"name"] isKindOfClass:[NSString class]] && [meta[@"name"] length] > 0
+			               ? meta[@"name"]
+			               : ([info[@"CFBundleDisplayName"] isKindOfClass:[NSString class]] ? info[@"CFBundleDisplayName"]
+			                  : ([info[@"CFBundleName"] isKindOfClass:[NSString class]] ? info[@"CFBundleName"] : [item stringByDeletingPathExtension]));
+			NSString *version = [meta[@"version"] isKindOfClass:[NSString class]] && [meta[@"version"] length] > 0
+			                  ? meta[@"version"]
+			                  : ([info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]] ? info[@"CFBundleShortVersionString"] : @"1.0");
+			[out addObject:@{
+				@"meta": meta,
+				@"appPath": appPath,
+				@"containerPath": containerPath,
+				@"appFolder": item,
+				@"bundleId": bid,
+				@"execName": execName,
+				@"name": name,
+				@"version": version,
+				@"kind": ([meta[@"kind"] isKindOfClass:[NSString class]] ? meta[@"kind"] : @"native"),
+				@"origBundleId": ([meta[@"origBundleId"] isKindOfClass:[NSString class]] ? meta[@"origBundleId"] : @""),
+				@"startURL": ([meta[@"startURL"] isKindOfClass:[NSString class]] ? meta[@"startURL"] : @""),
+				@"dirName": [@"m:" stringByAppendingString:bid],
+				@"installMethod": ([meta[@"installMethod"] isKindOfClass:[NSString class]] ? meta[@"installMethod"] : @"container"),
+			}];
+		}
+	}
+	return out;
+}
+
+static int reregister_modern_apps(void)
+{
+	NSArray<NSDictionary *> *apps = scan_modern_container_apps_raw();
+	if (apps.count == 0) return 0;
+	int failures = 0;
+	for (NSDictionary *e in apps) {
+		NSDictionary *info = nil;
+		NSString *err = nil;
+		if (hot_register_modern_app_at_path(e[@"appPath"], e[@"bundleId"], &info, &err)) {
+			continue;
+		}
+		failures++;
+		fprintf(stderr, "hotstored: re-register %s failed: %s\n",
+		        [e[@"bundleId"] UTF8String], (err ?: @"unknown").UTF8String);
+	}
+	notify_post("com.apple.LaunchServices.ApplicationsChanged");
+	notify_post("com.apple.LaunchServices.applicationRegistered");
+	notify_post("com.ios26hot.var_save");
+	sync();
+	return failures == 0 ? 0 : -1;
+}
+
+static BOOL uninstall_modern_app(NSString *bundleId, BOOL deleteData, NSString **errOut)
+{
+	if (bundleId.length == 0 || [bundleId containsString:@"/"] || [bundleId containsString:@".."]) {
+		if (errOut) *errOut = @"Invalid bundle identifier";
+		return NO;
+	}
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSDictionary *entry = nil;
+	for (NSDictionary *e in scan_modern_container_apps_raw()) {
+		if ([e[@"bundleId"] isEqualToString:bundleId]) {
+			entry = e;
+			break;
+		}
+	}
+	NSString *containerPath = entry[@"containerPath"];
+	NSString *appPath = entry[@"appPath"];
+	NSDictionary *meta = entry[@"meta"] ?: @{};
+	if (containerPath.length == 0) {
+		NSString *mErr = nil;
+		id c = hot_mcm_container(@"MCMAppContainer", bundleId, NO, &mErr);
+		NSString *p = hot_mcm_path(c);
+		if (p.length > 0) {
+			containerPath = [[p stringByResolvingSymlinksInPath] stringByStandardizingPath];
+			NSArray *items = [fm contentsOfDirectoryAtPath:containerPath error:nil] ?: @[];
+			for (NSString *it in items) {
+				if ([it.pathExtension.lowercaseString isEqualToString:@"app"]) {
+					appPath = [containerPath stringByAppendingPathComponent:it];
+					break;
+				}
+			}
+			if (meta.count == 0) {
+				meta = [NSDictionary dictionaryWithContentsOfFile:[containerPath stringByAppendingPathComponent:@MARKER_FILE]] ?: @{};
+			}
+		}
+	}
+	if (containerPath.length == 0) {
+		if (errOut) *errOut = @"Containerized app not found";
+		return NO;
+	}
+
+	if (appPath.length > 0) {
+		if (!hot_ls_uninstall_bundle_id(bundleId)) {
+			(void)hot_ls_unregister_app_path(appPath);
+		}
+	}
+	NSError *rmErr = nil;
+	if ([fm fileExistsAtPath:containerPath]) {
+		if (![fm removeItemAtPath:containerPath error:&rmErr]) {
+			if (errOut) *errOut = [NSString stringWithFormat:@"Failed to remove bundle container: %@",
+			                       rmErr.localizedDescription ?: @"remove error"];
+			return NO;
+		}
+	}
+	if (deleteData) {
+		NSMutableArray<NSString *> *paths = [NSMutableArray array];
+		NSString *dataPath = [meta[@"dataContainerPath"] isKindOfClass:[NSString class]] ? meta[@"dataContainerPath"] : @"";
+		if (dataPath.length == 0) {
+			NSString *dErr = nil;
+			id dc = hot_mcm_container(@"MCMAppDataContainer", bundleId, NO, &dErr);
+			dataPath = hot_mcm_path(dc) ?: @"";
+		}
+		if (dataPath.length > 0 && [dataPath hasPrefix:@"/private/var/mobile/Containers/"]) {
+			[paths addObject:dataPath];
+		}
+		NSArray *pp = [meta[@"pluginDataPaths"] isKindOfClass:[NSArray class]] ? meta[@"pluginDataPaths"] : @[];
+		for (id p in pp) {
+			if ([p isKindOfClass:[NSString class]] && [(NSString *)p hasPrefix:@"/private/var/mobile/Containers/"]) {
+				[paths addObject:p];
+			}
+		}
+		for (NSString *p in paths) {
+			[fm removeItemAtPath:p error:nil];
+		}
+	}
+	notify_post("com.apple.LaunchServices.ApplicationsChanged");
+	notify_post("com.ios26hot.var_save");
+	sync();
+	return YES;
+}
+
+static NSString *modern_apps_fingerprint(void)
+{
+	NSMutableArray<NSString *> *parts = [NSMutableArray array];
+	for (NSDictionary *e in scan_modern_container_apps_raw()) {
+		[parts addObject:[NSString stringWithFormat:@"%@|%@|%@",
+		                  e[@"bundleId"] ?: @"", e[@"appFolder"] ?: @"", e[@"installMethod"] ?: @""]];
+	}
+	[parts sortUsingSelector:@selector(compare:)];
+	return [parts componentsJoinedByString:@","];
 }
 
 /* ---- Icon PNG Generation & Conversion (ImageIO + CoreGraphics) ---- */
@@ -1240,8 +2122,10 @@ static void install_ipa_worker(NSString *ipaPath, BOOL deleteAfter, NSString *hi
 			NSMutableArray *fam = [info[@"UIDeviceFamily"] mutableCopy];
 			[fam insertObject:@1 atIndex:0];
 			info[@"UIDeviceFamily"] = fam;
-			[info writeToFile:infoPath atomically:YES];
 		}
+		/* Same Info.plist tweak as TrollStore applyPatchesToInfoDictionary */
+		info[@"SBAppUsesLocalNotifications"] = @YES;
+		[info writeToFile:infoPath atomically:YES];
 
 		set_job(@"signing", 0.62, [NSString stringWithFormat:@"De-PAC & signing %@...", dispName], dispName, bundleId, @"");
 		chown_chmod_recursive(stagedApp);
@@ -1279,6 +2163,40 @@ static void install_ipa_worker(NSString *ipaPath, BOOL deleteAfter, NSString *hi
 			}
 		}
 
+		NSMutableDictionary *baseMeta = [@{
+			@"name": dispName,
+			@"bundleId": bundleId,
+			@"execName": execName,
+			@"version": version,
+			@"kind": @"native",
+			@"installedAt": @((long long)[[NSDate date] timeIntervalSince1970]),
+		} mutableCopy];
+
+		/* Preferred: real MCMAppContainer + MCMAppDataContainer + registerApplicationDictionary: */
+		NSString *modernWhy = nil;
+		if (hot_modern_install_available(&modernWhy)) {
+			set_job(@"installing", 0.80, [NSString stringWithFormat:@"Installing %@ into app container...", dispName],
+			        dispName, bundleId, @"");
+			NSDictionary *modernMeta = nil;
+			NSString *modernErr = nil;
+			if (hot_install_staged_bundle_modern(stagedApp, appFolder, bundleId, baseMeta, &modernMeta, &modernErr)) {
+				[fm removeItemAtPath:stageDir error:nil];
+				if (deleteAfter) [fm removeItemAtPath:ipaPath error:nil];
+				set_job(@"done", 1.0, [NSString stringWithFormat:@"Installed %@ (%@)", dispName, version], dispName, bundleId, @"");
+				fprintf(stderr, "hotstored: installed native %s (%s) -> container %s\n",
+				    dispName.UTF8String, bundleId.UTF8String,
+				    ([modernMeta[@"appPath"] isKindOfClass:[NSString class]] ? modernMeta[@"appPath"] : @"?").UTF8String);
+				pthread_mutex_lock(&g_job_lock); g_busy = NO; pthread_mutex_unlock(&g_job_lock);
+				return;
+			}
+			fprintf(stderr, "hotstored: modern install failed for %s (%s): %s; falling back to legacy /Applications\n",
+			    dispName.UTF8String, bundleId.UTF8String, (modernErr ?: @"unknown").UTF8String);
+			set_job(@"installing", 0.82, @"Container install unavailable; using legacy install...", dispName, bundleId, @"");
+		} else {
+			fprintf(stderr, "hotstored: modern install unavailable for %s: %s; using legacy /Applications\n",
+			    bundleId.UTF8String, (modernWhy ?: @"unknown").UTF8String);
+		}
+
 		provision_app_containers(bundleId, appGroups);
 
 		NSString *destDirName = appFolder;
@@ -1291,15 +2209,10 @@ static void install_ipa_worker(NSString *ipaPath, BOOL deleteAfter, NSString *hi
 			destApp = [@"/Applications" stringByAppendingPathComponent:destDirName];
 		}
 
-		NSDictionary *meta = @{
-			@"name": dispName,
-			@"bundleId": bundleId,
-			@"execName": execName,
-			@"version": version,
-			@"kind": @"native",
-			@"dirName": destDirName,
-			@"installedAt": @((long long)[[NSDate date] timeIntervalSince1970]),
-		};
+		NSMutableDictionary *legacyMeta = [baseMeta mutableCopy];
+		legacyMeta[@"installMethod"] = @"legacy";
+		legacyMeta[@"dirName"] = destDirName;
+		NSDictionary *meta = legacyMeta.copy;
 		NSString *markerPath = [stagedApp stringByAppendingPathComponent:@MARKER_FILE];
 		[meta writeToFile:markerPath atomically:YES];
 		chown(markerPath.fileSystemRepresentation, 0, 0);
@@ -1398,6 +2311,7 @@ static void create_webapp_worker(NSString *dispName, NSString *startURL, NSStrin
 					@"UIPrerenderedIcon": @NO,
 				},
 			},
+			@"SBAppUsesLocalNotifications": @YES,
 			@"NSAppTransportSecurity": @{ @"NSAllowsArbitraryLoads": @YES },
 			@"SWStartURL": startURL,
 			@"SWUserAgentMode": ([uaMode.lowercaseString isEqualToString:@"desktop"] ? @"desktop" : @"mobile"),
@@ -1414,9 +2328,7 @@ static void create_webapp_worker(NSString *dispName, NSString *startURL, NSStrin
 			return;
 		}
 
-		provision_app_containers(bundleId, @[]);
-
-		NSDictionary *meta = @{
+		NSMutableDictionary *baseMeta = [@{
 			@"name": dispName,
 			@"bundleId": bundleId,
 			@"origBundleId": origBid ?: @"",
@@ -1424,9 +2336,36 @@ static void create_webapp_worker(NSString *dispName, NSString *startURL, NSStrin
 			@"version": @"WebApp",
 			@"kind": @"webapp",
 			@"startURL": startURL,
-			@"dirName": destDirName,
 			@"installedAt": @((long long)[[NSDate date] timeIntervalSince1970]),
-		};
+		} mutableCopy];
+
+		NSString *modernWhy = nil;
+		if (hot_modern_install_available(&modernWhy)) {
+			set_job(@"installing", 0.82, @"Installing WebApp into app container...", dispName, bundleId, @"");
+			NSDictionary *modernMeta = nil;
+			NSString *modernErr = nil;
+			if (hot_install_staged_bundle_modern(stagedApp, destDirName, bundleId, baseMeta, &modernMeta, &modernErr)) {
+				[fm removeItemAtPath:stageDir error:nil];
+				set_job(@"done", 1.0, [NSString stringWithFormat:@"Installed %@ Web App", dispName], dispName, bundleId, @"");
+				fprintf(stderr, "hotstored: installed webapp %s (%s -> %s) in container %s\n",
+				    dispName.UTF8String, bundleId.UTF8String, startURL.UTF8String,
+				    ([modernMeta[@"appPath"] isKindOfClass:[NSString class]] ? modernMeta[@"appPath"] : @"?").UTF8String);
+				pthread_mutex_lock(&g_job_lock); g_busy = NO; pthread_mutex_unlock(&g_job_lock);
+				return;
+			}
+			fprintf(stderr, "hotstored: modern webapp install failed for %s: %s; falling back to legacy\n",
+			    bundleId.UTF8String, (modernErr ?: @"unknown").UTF8String);
+		} else {
+			fprintf(stderr, "hotstored: modern webapp install unavailable for %s: %s; using legacy\n",
+			    bundleId.UTF8String, (modernWhy ?: @"unknown").UTF8String);
+		}
+
+		provision_app_containers(bundleId, @[]);
+
+		NSMutableDictionary *legacyMeta = [baseMeta mutableCopy];
+		legacyMeta[@"installMethod"] = @"legacy";
+		legacyMeta[@"dirName"] = destDirName;
+		NSDictionary *meta = legacyMeta.copy;
 		NSString *markerPath = [stagedApp stringByAppendingPathComponent:@MARKER_FILE];
 		[meta writeToFile:markerPath atomically:YES];
 		chown(markerPath.fileSystemRepresentation, 0, 0);
@@ -1737,6 +2676,26 @@ static NSArray *scan_installed_apps(void)
 			@"gpuEnabled": @(gpuOn),
 			@"dirName": dir,
 			@"path": full,
+			@"installMethod": ([meta[@"installMethod"] isKindOfClass:[NSString class]] ? meta[@"installMethod"] : @"legacy"),
+			@"containerized": @NO,
+		}];
+	}
+	for (NSDictionary *e in scan_modern_container_apps_raw()) {
+		NSString *execName = [e[@"execName"] isKindOfClass:[NSString class]] ? e[@"execName"] : @"";
+		BOOL gpuOn = (execName.length == 0) ? YES : ![gpuDisabled containsObject:execName];
+		[list addObject:@{
+			@"name": e[@"name"] ?: @"App",
+			@"bundleId": e[@"bundleId"] ?: @"",
+			@"origBundleId": e[@"origBundleId"] ?: @"",
+			@"execName": execName,
+			@"version": e[@"version"] ?: @"1.0",
+			@"kind": e[@"kind"] ?: @"native",
+			@"startURL": e[@"startURL"] ?: @"",
+			@"gpuEnabled": @(gpuOn),
+			@"dirName": e[@"dirName"] ?: @"",
+			@"path": e[@"appPath"] ?: @"",
+			@"installMethod": @"container",
+			@"containerized": @YES,
 		}];
 	}
 	[list sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
@@ -1986,6 +2945,18 @@ static void handle_client(int cfd)
 				close(cfd);
 				return;
 			}
+			if ([dirName hasPrefix:@"m:"]) {
+				NSString *bid = [dirName substringFromIndex:2];
+				NSString *uerr = nil;
+				BOOL ok = uninstall_modern_app(bid, delData, &uerr);
+				if (ok) {
+					send_json(cfd, 200, @{ @"ok": @YES, @"installed": scan_installed_apps() });
+				} else {
+					send_json(cfd, 400, @{ @"ok": @NO, @"error": uerr ?: @"Uninstall failed" });
+				}
+				close(cfd);
+				return;
+			}
 			NSString *appPath = [@"/Applications" stringByAppendingPathComponent:dirName];
 			NSString *marker = [appPath stringByAppendingPathComponent:@MARKER_FILE];
 			NSFileManager *fm = [NSFileManager defaultManager];
@@ -2009,7 +2980,9 @@ static void handle_client(int cfd)
 
 		if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/rebuild-icons"]) {
 			int rc = run_lsreg_rebuild();
-			send_json(cfd, 200, @{ @"ok": @(rc == 0), @"rc": @(rc) });
+			int mrc = reregister_modern_apps();
+			BOOL ok = (rc == 0 && mrc == 0);
+			send_json(cfd, 200, @{ @"ok": @(ok), @"rc": @(rc), @"modernRc": @(mrc) });
 			close(cfd);
 			return;
 		}
@@ -2079,8 +3052,9 @@ static void ensure_first_boot_registration(int moved)
 		if (stat("/Applications/HotStore.app/HotStore", &st) == 0) sw_sz = (long long)st.st_size;
 		if (stat("/Applications/HotAuth.app/HotAuth", &st) == 0) sa_sz = (long long)st.st_size;
 
-		NSString *want = [NSString stringWithFormat:@"v4:%lld:%lld:%lu\n",
-		    sw_sz, sa_sz, (unsigned long)promoted.count];
+		NSString *fp = modern_apps_fingerprint();
+		NSString *want = [NSString stringWithFormat:@"v5:%lld:%lld:%lu:%@\n",
+		    sw_sz, sa_sz, (unsigned long)promoted.count, fp];
 		NSString *have = [NSString stringWithContentsOfFile:@REG_STAMP_PATH encoding:NSUTF8StringEncoding error:nil];
 		if (moved == 0 && [have isEqualToString:want]) return;
 
@@ -2099,9 +3073,10 @@ static void ensure_first_boot_registration(int moved)
 			sleep(attempt == 0 ? 15 : 6);
 			int rc_reb = run_lsreg_rebuild();
 			int rc_reg = toReg.count > 0 ? run_lsreg_mobile_args(toReg) : 0;
-			fprintf(stderr, "hotstored: auto-register (%lu apps, moved=%d) attempt %d -> reg=%d rebuild=%d\n",
-			    (unsigned long)toReg.count, moved, attempt + 1, rc_reg, rc_reb);
-			if (rc_reg == 0 && rc_reb == 0) {
+			int rc_modern = reregister_modern_apps();
+			fprintf(stderr, "hotstored: auto-register (%lu apps, moved=%d) attempt %d -> reg=%d rebuild=%d modern=%d\n",
+			    (unsigned long)toReg.count, moved, attempt + 1, rc_reg, rc_reb, rc_modern);
+			if (rc_reg == 0 && rc_reb == 0 && rc_modern == 0) {
 				[want writeToFile:@REG_STAMP_PATH atomically:YES encoding:NSUTF8StringEncoding error:nil];
 				break;
 			}

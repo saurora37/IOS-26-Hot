@@ -11,7 +11,7 @@ mkdir -p out/HotStore.app
 
 # 1. Root installer & WebApp packager daemon (127.0.0.1:29170 + optional LAN :29172)
 "$CC" -O2 -Wall -Wno-deprecated-declarations -fobjc-arc \
-	-framework Foundation -framework CoreGraphics -framework ImageIO -lz \
+	-framework Foundation -framework CoreGraphics -framework ImageIO -framework MobileCoreServices -lz \
 	-o out/hotstored hotstored.m
 strip -x out/hotstored
 codesign -f -s - --entitlements hotstored-ents.plist out/hotstored
