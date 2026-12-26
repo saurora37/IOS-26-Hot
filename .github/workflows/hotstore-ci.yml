@@ -1,0 +1,62 @@
+name: hotstore-ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ci/*']
+    paths:
+      - ".github/workflows/hotstore-ci.yml"
+      - "phone/store/**"
+      - "phone/media/inject_sysfix.c"
+      - "phone/media/build.sh"
+      - "phone/auth/**"
+      - "work/userland/bin/ios-cc"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hotstore-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26
+        run: |
+          ls -d /Applications/Xcode*.app
+          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+          fi
+          [ -n "$XC" ] || XC=/Applications/Xcode.app
+          sudo xcode-select -s "$XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          chmod +x work/userland/bin/ios-cc phone/*/*.sh
+
+      - name: Build HotStore + HotAuth + sysfix
+        run: |
+          sh phone/media/build.sh
+          sh phone/store/build.sh
+          sh phone/auth/build.sh
+
+      - name: Package hotstore bundle
+        run: |
+          mkdir -p dist/Applications dist/bin dist/lib
+          cp -R phone/store/out/HotStore.app phone/auth/out/HotAuth.app dist/Applications/
+          cp phone/store/out/hotstored phone/auth/out/hotauthd dist/bin/
+          cp phone/store/out/libhot_appfix.dylib phone/media/out/libhot_sysfix.dylib dist/lib/
+          tar czf hotstore-bundle.tar.gz -C dist .
+          ls -lh dist/bin dist/lib dist/Applications
+          ls -lh hotstore-bundle.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hotstore-bundle
+          path: hotstore-bundle.tar.gz
