@@ -1473,6 +1473,300 @@ fix374_emit_probe(id self, CMSampleBufferRef sample_buffer)
 	fix374_dump_y(image);
 }
 
+/*
+ * fix_375: the preview leaves BWPreviewStitcherNode turned sideways: its 1126x2500 canvas has the
+ * unrotated 1504x1128 sensor frame stretched over 1126x1504 at row 336, the rest black. The
+ * stitcher was given rotation 90 and a matching _outputTransform, so the renderer itself is what
+ * drops the rotation here (it applies the transformed bounding box but stretches the raw frame
+ * into it). Rebuild the frame upright ourselves in place, before the preview scaler passes it on.
+ * The source is the exact band the stitcher produced: stretch back, rotate 90 degrees clockwise,
+ * fill the 1126x2500 portrait canvas (uniform scale 2500/1504, center crop of the 1875 wide
+ * scaled frame, i.e. 1875 -> 1126).  Only the back camera path (rotation 90, no flip) is handled;
+ * the front camera (rotation 270, vertical flip) is logged and dumped for the next round.
+ */
+#define FIX375_OW 1126
+#define FIX375_OH 2500
+#define FIX375_BW 1126
+#define FIX375_BH 1504
+#define FIX375_BY0 336
+#define FIX375_UW 563
+#define FIX375_UH 1250
+#define FIX375_BUVH 752
+#define FIX375_BUVY0 168
+#define FIX375_Q32 (1LL << 32)
+
+static uint8_t *fix375_band_y;
+static uint8_t *fix375_band_uv;
+
+static void
+fix375_dump_raw(CVPixelBufferRef image, int rot, int fh, int fv)
+{
+	static struct { int rot, fh, fv; } done[8];
+	static unsigned ndone;
+	size_t w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image), rb, y;
+	uint32_t pf = CVPixelBufferGetPixelFormatType(image);
+	const uint8_t *base;
+	char path[128];
+	int fd;
+	unsigned i;
+
+	for (i = 0; i < ndone; i++) {
+		if (done[i].rot == rot && done[i].fh == fh && done[i].fv == fv) {
+			return;
+		}
+	}
+	if (ndone >= sizeof(done) / sizeof(done[0]) || (pf != 0x34323066u && pf != 0x34323076u) ||
+	    CVPixelBufferGetPlaneCount(image) < 2) {
+		return;
+	}
+	if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return;
+	}
+	rb = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
+	base = CVPixelBufferGetBaseAddressOfPlane(image, 0);
+	if (base != NULL) {
+		snprintf(path, sizeof(path), "/private/var/tmp/hakios_preview_stitch_r%d_h%d_v%d_y.raw", rot, fh, fv);
+		fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			bool ok = true;
+
+			for (y = 0; y < h && ok; y++) {
+				size_t off = 0;
+
+				while (off < w) {
+					ssize_t n = write(fd, base + y * rb + off, w - off);
+
+					if (n <= 0) {
+						ok = false;
+						break;
+					}
+					off += (size_t)n;
+				}
+			}
+			close(fd);
+			if (ok) {
+				done[ndone].rot = rot;
+				done[ndone].fh = fh;
+				done[ndone].fv = fv;
+				ndone++;
+				say("hakios: mediaserverd: fix_375: dumpRaw %s w=%zu h=%zu rb=%zu\n", path, w, h, rb);
+			}
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+}
+
+static inline int64_t
+fix375_clampq(int64_t q, int maxindex)
+{
+	int64_t hi = ((int64_t)maxindex << 32) - 1;
+
+	if (q < 0) {
+		return 0;
+	}
+	return q > hi ? hi : q;
+}
+
+static inline int
+fix375_bilin(const uint8_t *plane, size_t rb, int w, int h, int64_t xq, int64_t yq)
+{
+	int ix, iy, t0, t1;
+	uint32_t fx, fy;
+	const uint8_t *p0, *p1;
+
+	xq = fix375_clampq(xq, w - 1);
+	yq = fix375_clampq(yq, h - 1);
+	ix = (int)(xq >> 32);
+	iy = (int)(yq >> 32);
+	fx = (uint32_t)((xq >> 16) & 0xffff);
+	fy = (uint32_t)((yq >> 16) & 0xffff);
+	p0 = plane + (size_t)iy * rb + ix;
+	p1 = p0 + rb;
+	t0 = p0[0] + (((int)p0[1] - (int)p0[0]) * (int)fx >> 16);
+	t1 = p1[0] + (((int)p1[1] - (int)p1[0]) * (int)fx >> 16);
+	return t0 + (((t1 - t0) * (int)fy) >> 16);
+}
+
+static inline void
+fix375_bilin_uv(const uint8_t *plane, size_t rb, int w, int h, int64_t xq, int64_t yq, int *outu, int *outv)
+{
+	int ix, iy, u0, u1, v0, v1;
+	uint32_t fx, fy;
+	const uint8_t *p0, *p1;
+
+	xq = fix375_clampq(xq, w - 1);
+	yq = fix375_clampq(yq, h - 1);
+	ix = (int)(xq >> 32);
+	iy = (int)(yq >> 32);
+	fx = (uint32_t)((xq >> 16) & 0xffff);
+	fy = (uint32_t)((yq >> 16) & 0xffff);
+	p0 = plane + (size_t)iy * rb + (size_t)ix * 2;
+	p1 = p0 + rb;
+	u0 = p0[0] + (((int)p0[2] - (int)p0[0]) * (int)fx >> 16);
+	u1 = p1[0] + (((int)p1[2] - (int)p1[0]) * (int)fx >> 16);
+	v0 = p0[1] + (((int)p0[3] - (int)p0[1]) * (int)fx >> 16);
+	v1 = p1[1] + (((int)p1[3] - (int)p1[1]) * (int)fx >> 16);
+	*outu = u0 + (((u1 - u0) * (int)fy) >> 16);
+	*outv = v0 + (((v1 - v0) * (int)fy) >> 16);
+}
+
+/* Returns 1 if the frame was rewritten. */
+static int
+fix375_render_upright(CVPixelBufferRef image)
+{
+	size_t rb0, rb1, y;
+	uint8_t *ybase, *uvbase;
+	const int64_t col_step = 1934453270LL;   /* (1126/2500)<<32 */
+	const int64_t row_step = -3445136434LL;  /* -(1504/2500)*(1504/1128)<<32 */
+	int64_t bx, by0, yacc;
+	int xo, cy, cx;
+
+	if (CVPixelBufferLockBaseAddress(image, 0) != kCVReturnSuccess) {
+		say("hakios: mediaserverd: fix_375: cannot lock the stitcher frame for writing\n");
+		return 0;
+	}
+	rb0 = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
+	rb1 = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
+	ybase = CVPixelBufferGetBaseAddressOfPlane(image, 0);
+	uvbase = CVPixelBufferGetBaseAddressOfPlane(image, 1);
+	if (ybase == NULL || uvbase == NULL || rb0 < FIX375_BW || rb1 < FIX375_UW * 2) {
+		CVPixelBufferUnlockBaseAddress(image, 0);
+		return 0;
+	}
+	if (fix375_band_y == NULL) {
+		fix375_band_y = (uint8_t *)malloc((size_t)FIX375_BW * FIX375_BH);
+		fix375_band_uv = (uint8_t *)malloc((size_t)FIX375_UW * 2 * FIX375_BUVH);
+	}
+	if (fix375_band_y == NULL || fix375_band_uv == NULL) {
+		CVPixelBufferUnlockBaseAddress(image, 0);
+		return 0;
+	}
+	for (y = 0; y < FIX375_BH; y++) {
+		memcpy(fix375_band_y + y * FIX375_BW, ybase + (FIX375_BY0 + y) * rb0, FIX375_BW);
+	}
+	for (y = 0; y < FIX375_BUVH; y++) {
+		memcpy(fix375_band_uv + y * FIX375_UW * 2, uvbase + (FIX375_BUVY0 + y) * rb1, FIX375_UW * 2);
+	}
+
+	/* Luma.  Output row yo reads band column (yo+0.5)*1126/2500 - 0.5; output column xo reads the
+	 * band row (scratch origin already at row 336) 1202.7 - xo*0.8021333. */
+	by0 = 866.7 * (double)FIX375_Q32; /* scratch coordinates, row 336 removed */
+	for (y = 0; y < FIX375_OH; y++) {
+		uint8_t *out = ybase + y * rb0;
+
+		bx = (int64_t)(((y + 0.5) * 0.4504 - 0.5) * (double)FIX375_Q32);
+		yacc = by0;
+		for (xo = 0; xo < FIX375_OW; xo++) {
+			out[xo] = (uint8_t)fix375_bilin(fix375_band_y, FIX375_BW, FIX375_BW, FIX375_BH, bx, yacc);
+			yacc += row_step;
+		}
+		bx += col_step;
+	}
+
+	/* Interleaved UV, half size. */
+	for (cy = 0; cy < FIX375_UH; cy++) {
+		uint8_t *out = uvbase + (size_t)cy * rb1;
+
+		bx = (int64_t)(((2 * cy + 1) * 0.2252 - 0.5) * (double)FIX375_Q32);
+		yacc = (int64_t)(600.8994666666666 * (double)FIX375_Q32);
+		for (cx = 0; cx < FIX375_UW; cx++) {
+			int u, v;
+
+			fix375_bilin_uv(fix375_band_uv, FIX375_UW * 2, FIX375_UW, FIX375_BUVH, bx, yacc, &u, &v);
+			out[cx * 2] = (uint8_t)u;
+			out[cx * 2 + 1] = (uint8_t)v;
+			yacc += row_step;
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(image, 0);
+	return 1;
+}
+
+static void
+fix375_stitcher_fixup(id output, CMSampleBufferRef sample_buffer)
+{
+	static struct { int rot, fh, fv; unsigned n; } seen[8];
+	static unsigned nseen, nfixed;
+	static uint64_t t_first;
+	CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
+	id node;
+	const char *cname;
+	size_t w, h, planes, i;
+	uint32_t pf;
+	unsigned char *p;
+	int rot, fh, fv;
+	double *tr;
+
+	if (image == NULL) {
+		return;
+	}
+	node = ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("node"));
+	if (node == NULL) {
+		return;
+	}
+	cname = object_getClassName(node);
+	if (cname == NULL || strcmp(cname, "BWPreviewStitcherNode") != 0) {
+		return;
+	}
+	w = CVPixelBufferGetWidth(image);
+	h = CVPixelBufferGetHeight(image);
+	planes = CVPixelBufferGetPlaneCount(image);
+	pf = CVPixelBufferGetPixelFormatType(image);
+	if (w != FIX375_OW || h != FIX375_OH || planes < 2 || (pf != 0x34323066u && pf != 0x34323076u)) {
+		return;
+	}
+	p = (unsigned char *)node;
+	rot = *(int *)(p + 0x88);
+	fh = p[0x8c];
+	fv = p[0x8d];
+	tr = (double *)(p + 0x1a0);
+	for (i = 0; i < nseen; i++) {
+		if (seen[i].rot == rot && seen[i].fh == fh && seen[i].fv == fv) {
+			break;
+		}
+	}
+	if (i == nseen && nseen < sizeof(seen) / sizeof(seen[0])) {
+		seen[nseen].rot = rot;
+		seen[nseen].fh = fh;
+		seen[nseen].fv = fv;
+		seen[nseen].n = 0;
+		nseen++;
+		say("hakios: mediaserverd: fix_375: stitcher@%p rot=%d flip=%d/%d outDim=%dx%d transform=[%.4f %.4f %.4f %.4f %.3f %.3f] aspect=%.4f blackFill=%d rotS=%p/%p\n",
+		    node, rot, fh, fv, *(int *)(p + 0x80), *(int *)(p + 0x84),
+		    tr[0], tr[1], tr[2], tr[3], tr[4], tr[5],
+		    *(float *)(p + 0x370), p[0x508], *(void **)(p + 0x188), *(void **)(p + 0x190));
+		fix375_dump_raw(image, rot, fh, fv);
+	}
+	if (i < nseen && seen[i].n < 2) {
+		seen[i].n++;
+	}
+	if (rot == 90 && fh == 0 && fv == 0) {
+		uint64_t now = mach_absolute_time();
+
+		if (fix375_render_upright(image)) {
+			nfixed++;
+			if (nfixed == 1) {
+				char stats[144];
+
+				fix373_sb_map(image, stats, sizeof(stats));
+				say("hakios: mediaserverd: fix_375: first upright frame out, map=%s\n", stats);
+				t_first = now;
+			}
+			if (nfixed % 30 == 0) {
+				mach_timebase_info_data_t tb;
+
+				mach_timebase_info(&tb);
+				if (t_first != 0) {
+					double ms = (double)(now - t_first) * (double)tb.numer / (double)tb.denom / 1e6;
+
+					say("hakios: mediaserverd: fix_375: %u frames upright, avg %.1f ms/frame (%.1f fps)\n",
+					    nfixed, ms / (double)nfixed, ms > 0 ? 1000.0 * (double)nfixed / ms : 0.0);
+				}
+			}
+		}
+	}
+}
+
 static IMP original_emit_sample_buffer;
 
 static void
@@ -1488,6 +1782,7 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 		return;
 	}
 	fix374_emit_probe(self, sample_buffer);
+	fix375_stitcher_fixup(self, sample_buffer);
 	{
 		static unsigned big_said;
 		CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
