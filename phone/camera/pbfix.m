@@ -38,11 +38,33 @@ static void pblog(const char *fmt, ...)
     }
 }
 
+static const char *objstr(id o)
+{
+    if (o == nil) return "(nil)";
+    NSString *s = [o description];
+    const char *p = s ? [s UTF8String] : NULL;
+    return p ? p : "(null)";
+}
+
 static const char *errstr(NSError *e)
 {
     if (e == nil) return "(nil)";
     NSString *s = [NSString stringWithFormat:@"%@ code=%ld desc=%@", [e domain], (long)[e code], [e localizedDescription]];
     return [s UTF8String];
+}
+
+static void swizzle_class(Class cls, const char *selname, IMP repl, IMP *out_orig)
+{
+    SEL sel = sel_registerName(selname);
+    Method m = cls ? class_getClassMethod(cls, sel) : NULL;
+    if (m == NULL) {
+        pblog("swizzle_class MISSING class=%s sel=%s", cls ? class_getName(cls) : "(null)", selname);
+        if (out_orig) *out_orig = NULL;
+        return;
+    }
+    if (out_orig) *out_orig = method_getImplementation(m);
+    method_setImplementation(m, repl);
+    pblog("swizzled_class class=%s sel=%s enc=%s", class_getName(cls), selname, method_getTypeEncoding(m) ?: "?");
 }
 
 static void swizzle(Class cls, const char *selname, IMP repl, IMP *out_orig)
@@ -132,8 +154,8 @@ static id hook_lockds(id self, SEL _cmd, NSError **errp)
     NSError **p = errp ? errp : &e;
     id r = orig_lockds(self, _cmd, p);
     static int shown = 0;
-    if (shown < 12) {
-        shown++;
+    if (shown < 12 || r == nil || *p != nil) {
+        if (shown < 40) shown++;
         pblog("lock_dataStoreWithError -> obj=%p cls=%s err=%s", r,
               r ? object_getClassName(r) : "(nil)", errstr(*p));
     }
@@ -209,11 +231,81 @@ static id hook_sqlinit(id self, SEL _cmd, NSURL *url, NSUInteger opts, NSError *
     return r;
 }
 
+// ---------------------------------------------------------------------------
+// Native wallpaper: PBFWallpaperKitBridge + PaperBoardUI legacy config
+// ---------------------------------------------------------------------------
+static NSString *(*orig_defaultWallpaperId)(id, SEL);
+static NSString *hook_defaultWallpaperId(id self, SEL _cmd)
+{
+    NSString *r = orig_defaultWallpaperId ? orig_defaultWallpaperId(self, _cmd) : nil;
+    pblog("wallpaperKitBridge defaultWallpaperIdentifier -> %s", objstr(r));
+    if (r.length == 0) {
+        pblog("wallpaperKitBridge defaultWallpaperIdentifier empty; fallback to 7565");
+        return @"7565";
+    }
+    return r;
+}
+
+static BOOL (*orig_shouldInstallHero)(id, SEL);
+static BOOL hook_shouldInstallHero(id self, SEL _cmd)
+{
+    BOOL r = orig_shouldInstallHero ? orig_shouldInstallHero(self, _cmd) : NO;
+    pblog("wallpaperKitBridge shouldInstallHeroPosterAsDefaultLockScreenWallpaper orig=%d -> force YES", r);
+    return YES;
+}
+
+static id (*orig_lockcfg)(id, SEL, NSUInteger);
+static id hook_lockcfg(id self, SEL _cmd, NSUInteger types)
+{
+    id r = orig_lockcfg ? orig_lockcfg(self, _cmd, types) : nil;
+    NSInteger wt = -1;
+    if (r != nil) {
+        wt = ((NSInteger (*)(id, SEL))objc_msgSend)(r, sel_registerName("wallpaperType"));
+    }
+    pblog("PBUIWallpaperConfigurationManager lockScreenConfig types=%lu -> obj=%p cls=%s wallpaperType=%ld desc=%s",
+          (unsigned long)types, r, r ? object_getClassName(r) : "(nil)", (long)wt, objstr(r));
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Native wallpaper: PBFInitialPosterHelper + PBFPosterRoleCoordinator
+// ---------------------------------------------------------------------------
+static id (*orig_initposters)(id, SEL, id, id);
+static id hook_initposters(id self, SEL _cmd, id provider, id role)
+{
+    pblog("PBFInitialPosterHelper initialPosters role=%s provider=%p", objstr(role), provider);
+    id r = orig_initposters ? orig_initposters(self, _cmd, provider, role) : nil;
+    unsigned long n = 0;
+    if (r != nil && [r respondsToSelector:@selector(count)]) {
+        n = (unsigned long)[(NSArray *)r count];
+    }
+    pblog("PBFInitialPosterHelper initialPosters -> obj=%p cls=%s count=%lu",
+          r, r ? object_getClassName(r) : "(nil)", n);
+    if (r != nil && [r isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)r) {
+            pblog("  initialPoster item cls=%s desc=%s", object_getClassName(item), objstr(item));
+        }
+    }
+    return r;
+}
+
+static BOOL (*orig_finalize)(id, SEL, id, id *, NSError **);
+static BOOL hook_finalize(id self, SEL _cmd, id handler, id *outEvents, NSError **errp)
+{
+    id role = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("role"));
+    NSError *e = nil;
+    NSError **p = errp ? errp : &e;
+    BOOL r = orig_finalize ? orig_finalize(self, _cmd, handler, outEvents, p) : NO;
+    pblog("PBFPosterRoleCoordinator finalize role=%s -> %d events=%p err=%s",
+          objstr(role), r, outEvents ? (void *)(*outEvents) : NULL, errstr(*p));
+    return r;
+}
+
 __attribute__((constructor))
 static void pbfix_init(void)
 {
     @autoreleasepool {
-        pblog("ctor pbfix v1 pid=%d", (int)getpid());
+        pblog("ctor pbfix v1/v2 pid=%d", (int)getpid());
         Class nsurl = objc_getClass("NSURL");
         swizzle(nsurl, "pbf_URLIsReachableAndConformToResourceValues:error:", (IMP)hook_resconform, (IMP *)&orig_resconform);
         swizzle(nsurl, "pbf_URLIsReachableAndConformsToAttributeValues:error:", (IMP)hook_attrconform, (IMP *)&orig_attrconform);
@@ -228,6 +320,15 @@ static void pbfix_init(void)
         Class db = objc_getClass("PBFPosterExtensionDataStoreSQLiteDatabase");
         swizzle(db, "initWithURL:options:error:", (IMP)hook_sqlinit, (IMP *)&orig_sqlinit);
         swizzle(db, "validateDatabaseWithError:", (IMP)hook_dbvalidate, (IMP *)&orig_dbvalidate);
+        Class wk = objc_getClass("PBFWallpaperKitBridge");
+        swizzle(wk, "defaultWallpaperIdentifier", (IMP)hook_defaultWallpaperId, (IMP *)&orig_defaultWallpaperId);
+        swizzle(wk, "shouldInstallHeroPosterAsDefaultLockScreenWallpaper", (IMP)hook_shouldInstallHero, (IMP *)&orig_shouldInstallHero);
+        Class wcm = objc_getClass("PBUIWallpaperConfigurationManager");
+        swizzle(wcm, "lockScreenWallpaperConfigurationIncludingValuesForTypes:", (IMP)hook_lockcfg, (IMP *)&orig_lockcfg);
+        Class iph = objc_getClass("PBFInitialPosterHelper");
+        swizzle_class(iph, "initialPosterConfigurationsWithModelCoordinatorProvider:role:", (IMP)hook_initposters, (IMP *)&orig_initposters);
+        Class rc = objc_getClass("PBFPosterRoleCoordinator");
+        swizzle(rc, "finalizeChangesWithChangeHandler:outEvents:error:", (IMP)hook_finalize, (IMP *)&orig_finalize);
         pblog("ctor done");
     }
 }
