@@ -1610,16 +1610,89 @@ fix375_bilin_uv(const uint8_t *plane, size_t rb, int w, int h, int64_t xq, int64
 	*outv = v0 + (((v1 - v0) * (int)fy) >> 16);
 }
 
-/* Returns 1 if the frame was rewritten. */
-static int
-fix375_render_upright(CVPixelBufferRef image)
+struct fix375_yjob {
+	uint8_t *ybase;
+	size_t rb;
+	int mode;
+	int y0, y1;
+};
+
+static void
+fix375_y_rows(const struct fix375_yjob *job)
 {
+	const int64_t row_step = job->mode == 0 ? -3445136434LL : 3445136434LL;
+	const int64_t by0 = (int64_t)((job->mode == 0 ? 1202.7 : 300.3) * (double)FIX375_Q32);
+	int y, xo;
+
+	for (y = job->y0; y < job->y1; y++) {
+		uint8_t *out = job->ybase + (size_t)y * job->rb;
+		int64_t bx = (int64_t)(((y + 0.5) * 0.4504 - 0.5) * (double)FIX375_Q32);
+		int64_t yacc = by0;
+
+		for (xo = 0; xo < FIX375_OW; xo++) {
+			out[xo] = (uint8_t)fix375_bilin(fix375_band_y, FIX375_BW, FIX375_BW, FIX375_BH, bx, yacc);
+			yacc += row_step;
+		}
+	}
+}
+
+static void *
+fix375_y_worker(void *arg)
+{
+	fix375_y_rows((const struct fix375_yjob *)arg);
+	return NULL;
+}
+
+static void
+fix375_dump_fixed(CVPixelBufferRef image, int mode, const uint8_t *ybase, size_t rb)
+{
+	static bool done[2];
+	char path[96];
+	int fd;
+	size_t y;
+
+	if (done[mode]) {
+		return;
+	}
+	done[mode] = true;
+	snprintf(path, sizeof(path), "/private/var/tmp/hakios_preview_fixed_%s_y.raw", mode == 0 ? "back" : "front");
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		return;
+	}
+	for (y = 0; y < FIX375_OH; y++) {
+		size_t off = 0;
+
+		while (off < FIX375_OW) {
+			ssize_t n = write(fd, ybase + y * rb + off, FIX375_OW - off);
+
+			if (n <= 0) {
+				close(fd);
+				return;
+			}
+			off += (size_t)n;
+		}
+	}
+	close(fd);
+	say("hakios: mediaserverd: fix_375: dumpFixed %s\n", path);
+	(void)image;
+}
+
+/* mode 0: back camera (rot 90, no flip): output(xo,yo) reads band row 1202.7 - xo*0.8021333.
+ * mode 1: front camera (rot 270, vertical flip): reads band row 300.3 + xo*0.8021333.
+ * Both read band column (yo+0.5)*1126/2500 - 0.5 for luma (UV half size).  The band rows are
+ * indices into the scratch copy (band row 0 = canvas row 336).  Returns 1 if rewritten. */
+static int
+fix375_render_upright(CVPixelBufferRef image, int mode)
+{
+	struct fix375_yjob jobs[3];
+	pthread_t th[3];
+	bool started[3] = { false, false, false };
 	size_t rb0, rb1, y;
 	uint8_t *ybase, *uvbase;
-	const int64_t col_step = 1934453270LL;   /* (1126/2500)<<32 */
-	const int64_t row_step = -3445136434LL;  /* -(1504/2500)*(1504/1128)<<32 */
-	int64_t bx, by0, yacc;
-	int xo, cy, cx;
+	const int64_t uv_step = mode == 0 ? -3445136434LL : 3445136434LL;
+	const int64_t uv_y0 = (int64_t)((mode == 0 ? 600.8994666666666 : 150.10053333333335) * (double)FIX375_Q32);
+	int k, cy, cx;
 
 	if (CVPixelBufferLockBaseAddress(image, 0) != kCVReturnSuccess) {
 		say("hakios: mediaserverd: fix_375: cannot lock the stitcher frame for writing\n");
@@ -1648,36 +1721,41 @@ fix375_render_upright(CVPixelBufferRef image)
 		memcpy(fix375_band_uv + y * FIX375_UW * 2, uvbase + (FIX375_BUVY0 + y) * rb1, FIX375_UW * 2);
 	}
 
-	/* Luma.  Output row yo reads band column (yo+0.5)*1126/2500 - 0.5; output column xo reads the
-	 * band row (scratch origin already at row 336) 1202.7 - xo*0.8021333. */
-	by0 = 866.7 * (double)FIX375_Q32; /* scratch coordinates, row 336 removed */
-	for (y = 0; y < FIX375_OH; y++) {
-		uint8_t *out = ybase + y * rb0;
-
-		bx = (int64_t)(((y + 0.5) * 0.4504 - 0.5) * (double)FIX375_Q32);
-		yacc = by0;
-		for (xo = 0; xo < FIX375_OW; xo++) {
-			out[xo] = (uint8_t)fix375_bilin(fix375_band_y, FIX375_BW, FIX375_BW, FIX375_BH, bx, yacc);
-			yacc += row_step;
+	/* Luma in three pthreads (the main thread does UV meanwhile). */
+	for (k = 0; k < 3; k++) {
+		jobs[k].ybase = ybase;
+		jobs[k].rb = rb0;
+		jobs[k].mode = mode;
+		jobs[k].y0 = k * FIX375_OH / 3;
+		jobs[k].y1 = (k + 1) * FIX375_OH / 3;
+		if (pthread_create(&th[k], NULL, fix375_y_worker, &jobs[k]) == 0) {
+			started[k] = true;
+		} else {
+			fix375_y_rows(&jobs[k]);
 		}
-		bx += col_step;
 	}
 
 	/* Interleaved UV, half size. */
 	for (cy = 0; cy < FIX375_UH; cy++) {
 		uint8_t *out = uvbase + (size_t)cy * rb1;
+		int64_t bx = (int64_t)(((2 * cy + 1) * 0.2252 - 0.5) * (double)FIX375_Q32);
+		int64_t yacc = uv_y0;
 
-		bx = (int64_t)(((2 * cy + 1) * 0.2252 - 0.5) * (double)FIX375_Q32);
-		yacc = (int64_t)(600.8994666666666 * (double)FIX375_Q32);
 		for (cx = 0; cx < FIX375_UW; cx++) {
 			int u, v;
 
 			fix375_bilin_uv(fix375_band_uv, FIX375_UW * 2, FIX375_UW, FIX375_BUVH, bx, yacc, &u, &v);
 			out[cx * 2] = (uint8_t)u;
 			out[cx * 2 + 1] = (uint8_t)v;
-			yacc += row_step;
+			yacc += uv_step;
 		}
 	}
+	for (k = 0; k < 3; k++) {
+		if (started[k]) {
+			pthread_join(th[k], NULL);
+		}
+	}
+	fix375_dump_fixed(image, mode, ybase, rb0);
 	CVPixelBufferUnlockBaseAddress(image, 0);
 	return 1;
 }
@@ -1686,15 +1764,15 @@ static void
 fix375_stitcher_fixup(id output, CMSampleBufferRef sample_buffer)
 {
 	static struct { int rot, fh, fv; unsigned n; } seen[8];
-	static unsigned nseen, nfixed;
-	static uint64_t t_first;
+	static unsigned nseen, nfixed[2];
+	static uint64_t t_first[2];
 	CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
 	id node;
 	const char *cname;
 	size_t w, h, planes, i;
 	uint32_t pf;
 	unsigned char *p;
-	int rot, fh, fv;
+	int rot, fh, fv, mode = -1;
 	double *tr;
 
 	if (image == NULL) {
@@ -1741,26 +1819,33 @@ fix375_stitcher_fixup(id output, CMSampleBufferRef sample_buffer)
 		seen[i].n++;
 	}
 	if (rot == 90 && fh == 0 && fv == 0) {
+		mode = 0;
+	} else if (rot == 270 && fh == 0 && fv == 1) {
+		mode = 1;
+	}
+	if (mode >= 0) {
 		uint64_t now = mach_absolute_time();
 
-		if (fix375_render_upright(image)) {
-			nfixed++;
-			if (nfixed == 1) {
+		if (fix375_render_upright(image, mode)) {
+			nfixed[mode]++;
+			if (nfixed[mode] == 1) {
 				char stats[144];
 
 				fix373_sb_map(image, stats, sizeof(stats));
-				say("hakios: mediaserverd: fix_375: first upright frame out, map=%s\n", stats);
-				t_first = now;
+				say("hakios: mediaserverd: fix_375: first upright %s frame out, map=%s\n",
+				    mode == 0 ? "back" : "front", stats);
+				t_first[mode] = now;
 			}
-			if (nfixed % 30 == 0) {
+			if (nfixed[mode] % 30 == 0) {
 				mach_timebase_info_data_t tb;
 
 				mach_timebase_info(&tb);
-				if (t_first != 0) {
-					double ms = (double)(now - t_first) * (double)tb.numer / (double)tb.denom / 1e6;
+				if (t_first[mode] != 0) {
+					double ms = (double)(now - t_first[mode]) * (double)tb.numer / (double)tb.denom / 1e6;
 
-					say("hakios: mediaserverd: fix_375: %u frames upright, avg %.1f ms/frame (%.1f fps)\n",
-					    nfixed, ms / (double)nfixed, ms > 0 ? 1000.0 * (double)nfixed / ms : 0.0);
+					say("hakios: mediaserverd: fix_375: %s %u frames upright, avg %.1f ms/frame (%.1f fps)\n",
+					    mode == 0 ? "back" : "front", nfixed[mode], ms / (double)nfixed[mode],
+					    ms > 0 ? 1000.0 * (double)nfixed[mode] / ms : 0.0);
 				}
 			}
 		}
