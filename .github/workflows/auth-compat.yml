@@ -1,0 +1,101 @@
+name: auth-compat
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master, 'ci/*']
+    paths:
+      - ".github/workflows/auth-compat.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auth-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26 and tools
+        run: |
+          ls -d /Applications/Xcode*.app
+          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+          fi
+          [ -n "$XC" ] || XC=/Applications/Xcode.app
+          sudo xcode-select -s "$XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          command -v cmake || brew install cmake
+          command -v ninja || brew install ninja
+
+      - name: Fetch UniXNU AppleAuthStore (pinned)
+        run: |
+          git init -q reference-repos/AppleAuthStore
+          git -C reference-repos/AppleAuthStore fetch --depth 1 https://github.com/UniXNU/AppleAuthStore.git 6721554e9f47249c95f2895f1f7b8e636168aee5
+          git -C reference-repos/AppleAuthStore checkout -q FETCH_HEAD
+          git -C reference-repos/AppleAuthStore log -1 --oneline
+
+      - name: Build compat dylib (arm64e, 16K pages)
+        run: |
+          python3 reference-repos/AppleAuthStore/scripts/build-compat.py \
+            --output phone/auth/out/authstore \
+            --target arm64e-apple-ios26.0 \
+            --pagesize 16384
+
+      - name: Build unixnu-anisetted (arm64e, 16K pages, signed)
+        run: |
+          python3 reference-repos/AppleAuthStore/scripts/build-anisetted.py \
+            --cache-dir phone/auth/out/anisetted-cache \
+            --output phone/auth/out/unixnu-anisetted \
+            --target arm64e-apple-ios26.0 \
+            --pagesize 16384 \
+            --sign
+
+      - name: Stage and verify
+        run: |
+          cp phone/auth/out/authstore/lib/libunixnu_apple_auth_store.dylib phone/auth/out/
+          cp reference-repos/AppleAuthStore/anisetted/org.unixnu.anisetted.plist phone/auth/out/
+          cp phone/auth/out/authstore/report.json phone/auth/out/compat-report.json
+          cd phone/auth/out
+          lipo -archs libunixnu_apple_auth_store.dylib
+          lipo -archs unixnu-anisetted
+          codesign --verify --strict libunixnu_apple_auth_store.dylib
+          codesign --verify --strict unixnu-anisetted
+          codesign -dv --entitlements :- unixnu-anisetted 2>&1 | head -40
+          shasum -a 256 libunixnu_apple_auth_store.dylib unixnu-anisetted org.unixnu.anisetted.plist > SHA256SUMS
+          ls -lh
+          tar czf ../auth-compat.tar.gz libunixnu_apple_auth_store.dylib unixnu-anisetted org.unixnu.anisetted.plist compat-report.json SHA256SUMS
+
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "auth-compat-${GITHUB_RUN_NUMBER}" \
+            phone/auth/out/libunixnu_apple_auth_store.dylib \
+            phone/auth/out/unixnu-anisetted \
+            phone/auth/out/org.unixnu.anisetted.plist \
+            phone/auth/out/compat-report.json \
+            phone/auth/out/SHA256SUMS \
+            phone/auth/auth-compat.tar.gz \
+            --title "auth-compat-${GITHUB_RUN_NUMBER}" \
+            --notes "raphael auth compat: UniXNU AppleAuthStore @6721554, arm64e/16K, libunixnu_apple_auth_store.dylib + unixnu-anisetted (127.0.0.1:6969)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: auth-compat
+          path: |
+            phone/auth/out/libunixnu_apple_auth_store.dylib
+            phone/auth/out/unixnu-anisetted
+            phone/auth/out/org.unixnu.anisetted.plist
+            phone/auth/out/compat-report.json
+            phone/auth/out/SHA256SUMS
+            phone/auth/auth-compat.tar.gz
