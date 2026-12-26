@@ -260,7 +260,10 @@ static id hook_lockcfg(id self, SEL _cmd, NSUInteger types)
     id r = orig_lockcfg ? orig_lockcfg(self, _cmd, types) : nil;
     NSInteger wt = -1;
     if (r != nil) {
-        wt = ((NSInteger (*)(id, SEL))objc_msgSend)(r, sel_registerName("wallpaperType"));
+        SEL wsel = sel_registerName("wallpaperType");
+        if ([r respondsToSelector:wsel]) {
+            wt = ((NSInteger (*)(id, SEL))objc_msgSend)(r, wsel);
+        }
     }
     pblog("PBUIWallpaperConfigurationManager lockScreenConfig types=%lu -> obj=%p cls=%s wallpaperType=%ld desc=%s",
           (unsigned long)types, r, r ? object_getClassName(r) : "(nil)", (long)wt, objstr(r));
@@ -292,7 +295,11 @@ static id hook_initposters(id self, SEL _cmd, id provider, id role)
 static BOOL (*orig_finalize)(id, SEL, id, id *, NSError **);
 static BOOL hook_finalize(id self, SEL _cmd, id handler, id *outEvents, NSError **errp)
 {
-    id role = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("role"));
+    id role = nil;
+    SEL rsel = sel_registerName("role");
+    if ([self respondsToSelector:rsel]) {
+        role = ((id (*)(id, SEL))objc_msgSend)(self, rsel);
+    }
     NSError *e = nil;
     NSError **p = errp ? errp : &e;
     BOOL r = orig_finalize ? orig_finalize(self, _cmd, handler, outEvents, p) : NO;
