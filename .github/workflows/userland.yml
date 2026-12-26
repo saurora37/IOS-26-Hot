@@ -10,9 +10,6 @@ on:
       - "tools/build-m2v-bridge.sh"
       - ".github/workflows/userland.yml"
 
-concurrency:
-  group: userland-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   build:
