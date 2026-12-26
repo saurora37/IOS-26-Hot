@@ -2183,9 +2183,9 @@ static void install_ipa_worker(NSString *ipaPath, BOOL deleteAfter, NSString *hi
 				[fm removeItemAtPath:stageDir error:nil];
 				if (deleteAfter) [fm removeItemAtPath:ipaPath error:nil];
 				set_job(@"done", 1.0, [NSString stringWithFormat:@"Installed %@ (%@)", dispName, version], dispName, bundleId, @"");
+				NSString *modernPathForLog = [modernMeta[@"appPath"] isKindOfClass:[NSString class]] ? (NSString *)modernMeta[@"appPath"] : @"?";
 				fprintf(stderr, "hotstored: installed native %s (%s) -> container %s\n",
-				    dispName.UTF8String, bundleId.UTF8String,
-				    ([modernMeta[@"appPath"] isKindOfClass:[NSString class]] ? modernMeta[@"appPath"] : @"?").UTF8String);
+				    dispName.UTF8String, bundleId.UTF8String, modernPathForLog.UTF8String);
 				pthread_mutex_lock(&g_job_lock); g_busy = NO; pthread_mutex_unlock(&g_job_lock);
 				return;
 			}
@@ -2347,9 +2347,10 @@ static void create_webapp_worker(NSString *dispName, NSString *startURL, NSStrin
 			if (hot_install_staged_bundle_modern(stagedApp, destDirName, bundleId, baseMeta, &modernMeta, &modernErr)) {
 				[fm removeItemAtPath:stageDir error:nil];
 				set_job(@"done", 1.0, [NSString stringWithFormat:@"Installed %@ Web App", dispName], dispName, bundleId, @"");
+				NSString *modernPathForLog = [modernMeta[@"appPath"] isKindOfClass:[NSString class]] ? (NSString *)modernMeta[@"appPath"] : @"?";
 				fprintf(stderr, "hotstored: installed webapp %s (%s -> %s) in container %s\n",
 				    dispName.UTF8String, bundleId.UTF8String, startURL.UTF8String,
-				    ([modernMeta[@"appPath"] isKindOfClass:[NSString class]] ? modernMeta[@"appPath"] : @"?").UTF8String);
+				    modernPathForLog.UTF8String);
 				pthread_mutex_lock(&g_job_lock); g_busy = NO; pthread_mutex_unlock(&g_job_lock);
 				return;
 			}
