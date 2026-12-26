@@ -208,6 +208,8 @@ grep -q 'sb_disable_global_idle' sbopen_v49.m || { echo 'sbopen v48 idle missing
 grep -q 'LOCKCAM t15' sbopen_v49.m || { echo 'sbopen v48 lockcam missing'; exit 1; }
 grep -q 'sbopen v49 state-probe+fbs' sbopen_v49.m || { echo 'sbopen v49 marker missing'; exit 1; }
 grep -q 'SBIDLE acquire' sbopen_v49.m || { echo 'sbopen v49 probe missing'; exit 1; }
+grep -q 'pbfix v1' pbfix.m || { echo 'pbfix marker missing'; exit 1; }
+grep -q 'resconform FAIL' pbfix.m || { echo 'pbfix conformance probe missing'; exit 1; }
 grep -q 'skipping PrimaryScaler' src/camera_device.c || { echo 'fix_354 fps skip missing'; exit 1; }
 grep -q 'will retry on later image load' src/inject_media.c || { echo 'shim-347 retry missing'; exit 1; }
 grep -q 'probe connect out=' src/inject_media.c || { echo 'shim-348 connect probe missing'; exit 1; }
@@ -237,6 +239,9 @@ codesign -f -s - out/open_camera
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework UIKit -framework AudioToolbox -dynamiclib -install_name /usr/local/lib/libsbopen.dylib -o out/libsbopen.dylib sbopen_v49.m
 strip -x out/libsbopen.dylib
 codesign -f -s - out/libsbopen.dylib
+"$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -dynamiclib -install_name /usr/local/lib/libpbfix.dylib -o out/libpbfix.dylib pbfix.m
+strip -x out/libpbfix.dylib
+codesign -f -s - out/libpbfix.dylib
 "$CC" -O2 -Wall -fobjc-arc -Isrc -framework Foundation -framework ImageIO -framework CoreGraphics -o out/heic_probe src/camera_heictest.m
 strip -x out/heic_probe
 codesign -f -s - out/heic_probe
