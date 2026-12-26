@@ -1289,6 +1289,190 @@ fix373_sb_map(CVPixelBufferRef image, char *out, size_t cap)
 	snprintf(out, cap, "p=%zu rb=%zu/%zu mean=%.0f nz=%d/108 map=%s", planes, rb0, rb1, sum / 108.0, nz, map);
 }
 
+/*
+ * fix_374: why does the preview look turned or shifted?
+ * Log every preview-sized image leaving the graph (input to and output of the preview scaler): geometry,
+ * a luma sketch, the scaler's live rotation/crop state and pointers to its VideoToolbox sessions; keep
+ * the first Y plane of each size so the actual picture can be looked at off-line.
+ */
+static void
+fix374_node_props(const char *tag, id node)
+{
+	unsigned char *p;
+
+	if (node == NULL) {
+		return;
+	}
+	p = (unsigned char *)node;
+	say("hakios: mediaserverd: fix_374: %s %s@%p rot=%d liveRot=%d out=%llux%llu pf=%c%c%c%c crop=%d liveCrop=%d pass=%d livePass=%d flip=%d/%d liveFlip=%d/%d\n",
+	    tag, object_getClassName(node), node,
+	    *(int *)(p + 0xd0), *(int *)(p + 0xd4),
+	    (unsigned long long)*(uint64_t *)(p + 0xf0), (unsigned long long)*(uint64_t *)(p + 0xf8),
+	    p[0x103], p[0x102], p[0x101], p[0x100],
+	    *(int *)(p + 0x80), *(int *)(p + 0x84), p[0xc9], p[0xca],
+	    p[0xd8], p[0xda], p[0xd9], p[0xdb]);
+	say("hakios: mediaserverd: fix_374: %s %s@%p rotS=%p rsRot=%d rsFlip=%d/%d trS=%p intPool=%p exif=%d\n",
+	    tag, object_getClassName(node), node,
+	    *(void **)(p + 0x130), *(int *)(p + 0x138), p[0x13c], p[0x13d],
+	    *(void **)(p + 0x150), *(void **)(p + 0x158), *(int *)(p + 0x148));
+}
+
+static void
+fix374_attachments(CVPixelBufferRef image)
+{
+	static bool said;
+	CFDictionaryRef attachments;
+	CFStringRef desc;
+	char text[220];
+
+	if (said) {
+		return;
+	}
+	said = true;
+	attachments = CVBufferCopyAttachments(image, kCVAttachmentMode_ShouldPropagate);
+	if (attachments == NULL) {
+		say("hakios: mediaserverd: fix_374: attachments none\n");
+		return;
+	}
+	desc = CFCopyDescription(attachments);
+	text[0] = 0;
+	if (desc != NULL) {
+		CFStringGetCString(desc, text, sizeof(text), kCFStringEncodingUTF8);
+		CFRelease(desc);
+	}
+	CFRelease(attachments);
+	say("hakios: mediaserverd: fix_374: attachments %s\n", text);
+}
+
+static void
+fix374_dump_y(CVPixelBufferRef image)
+{
+	static struct { size_t w, h; } dumped[4];
+	static unsigned ndump;
+	size_t w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image);
+	size_t rb, y;
+	uint32_t pf = CVPixelBufferGetPixelFormatType(image);
+	const uint8_t *base;
+	char path[96];
+	int fd;
+	unsigned i;
+
+	if (CVPixelBufferGetPlaneCount(image) < 1 || (pf != 0x34323066u && pf != 0x34323076u)) {
+		return;
+	}
+	for (i = 0; i < ndump; i++) {
+		if (dumped[i].w == w && dumped[i].h == h) {
+			return;
+		}
+	}
+	if (ndump >= sizeof(dumped) / sizeof(dumped[0])) {
+		return;
+	}
+	if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return;
+	}
+	rb = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
+	base = CVPixelBufferGetBaseAddressOfPlane(image, 0);
+	if (base == NULL) {
+		CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+		return;
+	}
+	snprintf(path, sizeof(path), "/private/var/tmp/hakios_preview_%ux%u_y.raw", (unsigned)w, (unsigned)h);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd >= 0) {
+		bool ok = true;
+
+		for (y = 0; y < h && ok; y++) {
+			size_t off = 0;
+
+			while (off < rb) {
+				ssize_t n = write(fd, base + y * rb + off, rb - off);
+
+				if (n <= 0) {
+					ok = false;
+					break;
+				}
+				off += (size_t)n;
+			}
+		}
+		close(fd);
+		if (ok) {
+			dumped[ndump].w = w;
+			dumped[ndump].h = h;
+			ndump++;
+			say("hakios: mediaserverd: fix_374: dumpY %s w=%zu h=%zu rb=%zu\n", path, w, h, rb);
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+}
+
+static void
+fix374_emit_probe(id self, CMSampleBufferRef sample_buffer)
+{
+	static struct { Class cls; size_t w, h; unsigned n; } seen[16];
+	static unsigned seen_count;
+	static id prop_nodes[8];
+	static unsigned prop_node_count;
+	CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
+	size_t w, h, i;
+	uint32_t pf;
+	id node, conn, inp, dst;
+	const char *cname;
+	char stats[144];
+
+	if (image == NULL) {
+		return;
+	}
+	w = CVPixelBufferGetWidth(image);
+	h = CVPixelBufferGetHeight(image);
+	if (w == 0 || h == 0 || w * h < 1300000 || (w >= 2000 && h >= 2000)) {
+		return;
+	}
+	node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
+	cname = node != NULL ? object_getClassName(node) : "(nil)";
+	for (i = 0; i < seen_count; i++) {
+		if (seen[i].cls == (node != NULL ? object_getClass(node) : Nil) && seen[i].w == w && seen[i].h == h) {
+			if (seen[i].n >= 2) {
+				return;
+			}
+			seen[i].n++;
+			break;
+		}
+	}
+	if (i == seen_count) {
+		if (seen_count >= sizeof(seen) / sizeof(seen[0])) {
+			return;
+		}
+		seen[seen_count].cls = node != NULL ? object_getClass(node) : Nil;
+		seen[seen_count].w = w;
+		seen[seen_count].h = h;
+		seen[seen_count].n = 1;
+		seen_count++;
+	}
+	conn = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("connection"));
+	inp = conn != NULL ? ((id (*)(id, SEL))objc_msgSend)(conn, sel_registerName("input")) : nil;
+	dst = inp != NULL ? ((id (*)(id, SEL))objc_msgSend)(inp, sel_registerName("node")) : nil;
+	pf = CVPixelBufferGetPixelFormatType(image);
+	say("hakios: mediaserverd: fix_374: emit #%u %s@%p (%zux%zu) pf=%c%c%c%c out=%p dst=%s\n",
+	    seen_count, cname, node, w, h, pf >> 24, pf >> 16 & 255, pf >> 8 & 255, pf & 255,
+	    self, dst != NULL ? object_getClassName(dst) : "(none)");
+	fix373_sb_map(image, stats, sizeof(stats));
+	say("hakios: mediaserverd: fix_374: map %s out %s\n", cname, stats);
+	if (node != NULL && strcmp(cname, "BWPixelTransferNode") == 0) {
+		for (i = 0; i < prop_node_count; i++) {
+			if (prop_nodes[i] == node) {
+				break;
+			}
+		}
+		if (i == prop_node_count && prop_node_count < sizeof(prop_nodes) / sizeof(prop_nodes[0])) {
+			prop_nodes[prop_node_count++] = node;
+			fix374_node_props("emitNode", node);
+		}
+	}
+	fix374_attachments(image);
+	fix374_dump_y(image);
+}
+
 static IMP original_emit_sample_buffer;
 
 static void
@@ -1303,6 +1487,7 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 		}
 		return;
 	}
+	fix374_emit_probe(self, sample_buffer);
 	{
 		static unsigned big_said;
 		CVImageBufferRef image = CMSampleBufferGetImageBuffer(sample_buffer);
@@ -1965,7 +2150,7 @@ hook_preview_init(id self, SEL selector, id config, id source_preview_output, id
         ((id (*)(id, SEL, id, id, id, id, id, id, id, id, id, id))original_preview_init)(self, selector, config,
         source_preview_output, image_queue_sink_node, graph, name, inference_scheduler, capture_device,
         preview_tap_delegate, zoom_pip_overlay_delegate, source_still_image_outputs_by_port_type) : nil;
-    if (preview_init_said < 4) {
+    if (preview_init_said < 8) {
         preview_init_said++;
         say("hakios: mediaserverd: probe previewInit self=%p srcPreviewOut=%s imageQ=%p name=%s -> %p class=%s\n",
             self, preview_probe_desc(source_preview_output, b1, sizeof(b1)), image_queue_sink_node,
@@ -1974,10 +2159,19 @@ hook_preview_init(id self, SEL selector, id config, id source_preview_output, id
             config, config ? object_getClassName(config) : "nil", image_queue_sink_node, graph, name,
             inference_scheduler, capture_device, preview_tap_delegate, zoom_pip_overlay_delegate,
             source_still_image_outputs_by_port_type);
-        if (preview_init_said == 1) {
+        if (preview_init_said <= 4) {
             dump_preview_config(config);
         }
         if (result != NULL) {
+            id scaler = *(id *)((char *)result + 0x30);
+            const int *tr = (const int *)((char *)result + 0xd0);
+
+            say("hakios: mediaserverd: fix_374: previewInit#%u self=%p result=%p transform=%d,%d,%d,%d rotIvar=%d srcDev=%d scaler=%p imageQ=%p\n",
+                preview_init_said, self, result, tr[0], tr[1], tr[2], tr[3],
+                *(int *)((char *)result + 0x130), *(int *)((char *)result + 0xf8), scaler, image_queue_sink_node);
+            if (scaler != NULL && strcmp(object_getClassName(scaler), "BWPixelTransferNode") == 0) {
+                fix374_node_props("postInitScaler", scaler);
+            }
             dump_preview_state(result);
             dump_preview_raw(result);
             if (preview_init_said == 1) {
