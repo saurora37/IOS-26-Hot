@@ -1,0 +1,358 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c12fb90..b9620d6 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1846,8 +1846,12 @@ sweet_dsi_panel_init(void)
+ 		{ 0x39, 3,  { 0xF0, 0xA5, 0xA5 } },
+ 		{ 0x39, 3,  { 0xFC, 0xA5, 0xA5 } },
+ 		{ 0x39, 2,  { 0x53, 0x20 } },
+-		/* vendor sends 0x51 00 00 (brightness 0); we want light. */
+-		{ 0x39, 3,  { 0x51, 0x0F, 0xFF } },
++		/* EA8076 DBV is 11-bit: bl-max-level is 0x7FF, so 0x0FFF
++		 * overflows the panel's brightness register. Start at full
++		 * normal brightness; runtime DBV/HBM is managed by
++		 * AppleARMBacklight.
++		 */
++		{ 0x39, 3,  { 0x51, 0x07, 0xFF } },
+ 		{ 0x39, 2,  { 0x55, 0x00 } },
+ 		{ 0x05, 1,  { 0x29 } },
+ 	};
+@@ -9806,6 +9810,186 @@ sweet_isqrt32(uint32_t n)
+ 	return res;
+ }
+ 
++/*
++ * 0364: EA8076 backlight / HBM path.
++ * The vendor panel node is bl-min-level=2, bl-max-level=0x7FF, normal
++ * brightness 430 nits, and exposes HBM via DCS {0x53,0xE8} / {0x53,0x28}.
++ * Keep software dimming only as a fallback; once the panel is up, drive the
++ * panel DBV directly so the iOS linear-nits requests match real luminance.
++ * sweetfb_hwbl=0 disables the runtime DCS path and keeps the 430-nit
++ * software fallback.
++ */
++#define SWEET_BL_DBV_MIN	2u
++#define SWEET_BL_DBV_MAX	2047u
++#define SWEET_BL_NORMAL_MAX	430u
++#define SWEET_BL_HBM_MAX	600u
++#define SWEET_BL_HBM_ON_NITS	434u
++#define SWEET_BL_HBM_OFF_NITS	424u
++/* Coarse hardware DBV steps (8 over 0..2047, ~54 nits each) keep runtime
++ * DCS traffic rare while software alpha trims to the exact requested nits.
++ */
++#define SWEET_BL_DBV_BUCKET	256u
++
++static IOLock *gSweetBlDsiLock;
++static int gSweetBlHwMode = -1;
++static uint32_t gSweetBlHwDbv;
++static bool gSweetBlHwHbm;
++static bool gSweetBlHwValid;
++static bool gSweetBlHwLogged;
++
++static bool
++sweet_bl_hw_enabled(void)
++{
++	if (gSweetBlHwMode < 0) {
++		int v = 1;
++		if (!PE_parse_boot_argn("sweetfb_hwbl", &v, sizeof(v))) {
++			v = 1;
++		}
++		gSweetBlHwMode = v ? 1 : 0;
++	}
++	return gSweetBlHwMode != 0;
++}
++
++static uint32_t
++sweet_bl_dbv_to_nits(uint32_t dbv)
++{
++	if (dbv < SWEET_BL_DBV_MIN) {
++		dbv = SWEET_BL_DBV_MIN;
++	}
++	if (dbv > SWEET_BL_DBV_MAX) {
++		dbv = SWEET_BL_DBV_MAX;
++	}
++	return SWEET_BL_DBV_MIN +
++	    ((dbv - SWEET_BL_DBV_MIN) * (SWEET_BL_NORMAL_MAX - SWEET_BL_DBV_MIN) +
++	    (SWEET_BL_DBV_MAX - SWEET_BL_DBV_MIN) / 2) /
++	    (SWEET_BL_DBV_MAX - SWEET_BL_DBV_MIN);
++}
++
++static uint32_t
++sweet_bl_nits_to_dbv_ceil(uint32_t nits)
++{
++	if (nits <= SWEET_BL_DBV_MIN) {
++		return SWEET_BL_DBV_MIN;
++	}
++	if (nits >= SWEET_BL_NORMAL_MAX) {
++		return SWEET_BL_DBV_MAX;
++	}
++	uint32_t numer = (nits - SWEET_BL_DBV_MIN) *
++	    (SWEET_BL_DBV_MAX - SWEET_BL_DBV_MIN);
++	uint32_t denom = SWEET_BL_NORMAL_MAX - SWEET_BL_DBV_MIN;
++	uint32_t dbv = SWEET_BL_DBV_MIN + (numer + denom - 1) / denom;
++	if (dbv > SWEET_BL_DBV_MAX) {
++		dbv = SWEET_BL_DBV_MAX;
++	}
++	return dbv;
++}
++
++static bool
++sweet_bl_dsi_long(const uint8_t *buf, int n)
++{
++	int prevbulk = sweet_dsi_bulk;
++	int lvl;
++
++	sweet_dsi_bulk = 1;	/* suppress per-packet TXCHK IOLog */
++	lvl = sweet_dsi_send_hs_retry(0x39, buf, n, 2);
++	sweet_dsi_bulk = prevbulk;
++	return lvl >= 0;
++}
++
++/*
++ * ABL owns the live DSI controller in the normal sweetfb_pinit=0 boot.
++ * Save its configuration before a brightness DCS burst and put every
++ * register back afterwards so the MDP/INTF1 autorefresh path is untouched
++ * (ctrl_init switches DSI_TRIG_CTRL to SW trigger while we talk to the panel).
++ */
++static const uint16_t kSweetBlDsRegs[] = {
++	0x004, 0x03C, 0x040, 0x044, 0x04C, 0x050, 0x054, 0x084, 0x090,
++	0x0AC, 0x0B8, 0x0BC, 0x0C4, 0x0C8, 0x0CC, 0x10C, 0x110, 0x11C,
++	0x15C, 0x1B8, 0x1EC
++};
++
++static void
++sweet_bl_dsi_save(uint32_t *v)
++{
++	for (size_t i = 0; i < sizeof(kSweetBlDsRegs) / sizeof(kSweetBlDsRegs[0]); i++) {
++		v[i] = sweet_dsi_mr(SWEET_DSI0, kSweetBlDsRegs[i]);
++	}
++}
++
++static void
++sweet_bl_dsi_restore(const uint32_t *v)
++{
++	for (size_t i = 0; i < sizeof(kSweetBlDsRegs) / sizeof(kSweetBlDsRegs[0]); i++) {
++		if (kSweetBlDsRegs[i] != 0x004) {
++			sweet_dsi_mw(SWEET_DSI0, kSweetBlDsRegs[i], v[i]);
++		}
++	}
++	sweet_dsi_mw(SWEET_DSI0, 0x004, v[0]);
++	sweet_dsi_delay(200);
++}
++
++static bool
++sweet_panel_bl_update(uint32_t dbv, bool hbm)
++{
++	uint8_t bl[3];
++	uint8_t hbmcmd[2];
++	bool ok = true;
++	uint32_t saved[sizeof(kSweetBlDsRegs) / sizeof(kSweetBlDsRegs[0])];
++
++	if (!gSweetPanelUp || !sweet_bl_hw_enabled() ||
++	    gSweetBlDsiLock == NULL) {
++		return false;
++	}
++	if (dbv < SWEET_BL_DBV_MIN) {
++		dbv = SWEET_BL_DBV_MIN;
++	}
++	if (dbv > SWEET_BL_DBV_MAX) {
++		dbv = SWEET_BL_DBV_MAX;
++	}
++	if (gSweetBlHwValid && dbv == gSweetBlHwDbv &&
++	    hbm == gSweetBlHwHbm) {
++		return true;
++	}
++	IOLockLock(gSweetBlDsiLock);
++	sweet_bl_dsi_save(saved);
++	if (gSweetBlHwValid && gSweetBlHwHbm && !hbm) {
++		hbmcmd[0] = 0x53;
++		hbmcmd[1] = 0x28;
++		if (!sweet_bl_dsi_long(hbmcmd, 2)) {
++			ok = false;
++		}
++	}
++	if (!gSweetBlHwValid || dbv != gSweetBlHwDbv ||
++	    hbm != gSweetBlHwHbm) {
++		bl[0] = 0x51;
++		bl[1] = (uint8_t)(dbv >> 8);
++		bl[2] = (uint8_t)(dbv & 0xFFu);
++		if (!sweet_bl_dsi_long(bl, 3)) {
++			ok = false;
++		}
++	}
++	if (hbm && (!gSweetBlHwValid || !gSweetBlHwHbm)) {
++		hbmcmd[0] = 0x53;
++		hbmcmd[1] = 0xE8;
++		if (!sweet_bl_dsi_long(hbmcmd, 2)) {
++			ok = false;
++		}
++	}
++	sweet_bl_dsi_restore(saved);
++	IOLockUnlock(gSweetBlDsiLock);
++	if (ok) {
++		gSweetBlHwDbv = dbv;
++		gSweetBlHwHbm = hbm;
++		gSweetBlHwValid = true;
++		if (!gSweetBlHwLogged) {
++			gSweetBlHwLogged = true;
++			IOLog("SWEET BL: hardware DBV control active (dbv=%u hbm=%d)\n",
++			    dbv, hbm ? 1 : 0);
++		}
++	}
++	return ok;
++}
++
+ OSDictionary *
+ AppleARMBacklight::makeRange(uint32_t mn, uint32_t mx, uint32_t val)
+ {
+@@ -9838,7 +10022,7 @@ AppleARMBacklight::publishDisplayParams(void)
+ 	if (params == NULL) {
+ 		return;
+ 	}
+-	OSDictionary *dBri = makeRange(6, 2047, fRawLevel);
++	OSDictionary *dBri = makeRange(SWEET_BL_DBV_MIN, SWEET_BL_DBV_MAX, fRawLevel);
+ 	OSDictionary *dNits = makeRange(2000, 625000, fMillinits);
+ 	OSDictionary *dAmps = makeRange(0, 100000, 25000);
+ 	if (dBri != NULL) {
+@@ -9860,30 +10044,92 @@ AppleARMBacklight::publishDisplayParams(void)
+ void
+ AppleARMBacklight::applyNitsQ16(uint32_t rawQ16)
+ {
+-	const uint64_t maxQ16 = 625ULL * 65536ULL;
+-	uint64_t clamped = rawQ16 > maxQ16 ? maxQ16 : (uint64_t)rawQ16;
+-	uint32_t ratioQ16 = (uint32_t)((clamped * 65536ULL) / maxQ16);
+-	uint32_t scale256 = sweet_isqrt32(ratioQ16);	/* 0..256 perceptual sRGB scale */
+-	if (rawQ16 > 0 && scale256 < 20) {
+-		scale256 = 20;				/* ~8% minimum readable floor */
+-	}
+-	uint32_t alpha;
++	const uint64_t reqMaxQ16 = 625ULL * 65536ULL;
++	uint64_t clamped = rawQ16 > reqMaxQ16 ? reqMaxQ16 : (uint64_t)rawQ16;
++	uint32_t want = (uint32_t)((clamped + 32768ULL) >> 16);
++	uint32_t scale256 = 0;
++	uint32_t alpha = 0;
++	uint32_t achieved = 0;
++
+ 	if (rawQ16 == 0) {
+ 		alpha = 255;	/* True AMOLED 0-nit black (0xff000000) on lock/sleep */
+ 		fMillinits = 0;
+ 		fRawLevel = 0;
+ 	} else {
+-		alpha = scale256 >= 256 ? 0 : (256u - scale256);
+-		if (alpha > 236) {
+-			alpha = 236;
++		bool done = false;
++
++		if (want < SWEET_BL_DBV_MIN) {
++			want = SWEET_BL_DBV_MIN;
++		}
++		if (want > 625u) {
++			want = 625u;
++		}
++		/* 0364: prefer panel DBV + HBM; software alpha only trims the
++		 * HBM top range or acts as the fallback before panel-up. */
++		if (gSweetPanelUp && sweet_bl_hw_enabled() &&
++		    gSweetBlDsiLock != NULL) {
++			bool hbm = gSweetBlHwHbm ?
++			    (want >= SWEET_BL_HBM_OFF_NITS) :
++			    (want >= SWEET_BL_HBM_ON_NITS);
++			uint32_t dbv;
++			uint32_t hwNits;
++
++			if (hbm) {
++				dbv = SWEET_BL_DBV_MAX;
++				hwNits = SWEET_BL_HBM_MAX;
++			} else {
++				dbv = sweet_bl_nits_to_dbv_ceil(want);
++				if (dbv < SWEET_BL_DBV_MAX) {
++					dbv = ((dbv + SWEET_BL_DBV_BUCKET - 1) /
++					    SWEET_BL_DBV_BUCKET) * SWEET_BL_DBV_BUCKET;
++					if (dbv > SWEET_BL_DBV_MAX) {
++						dbv = SWEET_BL_DBV_MAX;
++					}
++				}
++				hwNits = sweet_bl_dbv_to_nits(dbv);
++			}
++			if (sweet_panel_bl_update(dbv, hbm)) {
++				fRawLevel = dbv;
++				achieved = want > hwNits ? hwNits : want;
++				if (want < hwNits) {
++					uint32_t ratioQ16 = (uint32_t)
++					    (((uint64_t)want * 65536ULL) / hwNits);
++					scale256 = sweet_isqrt32(ratioQ16);
++					if (scale256 > 256) {
++						scale256 = 256;
++					}
++					alpha = scale256 >= 256 ? 0 : (256u - scale256);
++					if (alpha > 236u) {
++						alpha = 236u;
++					}
++				} else {
++					scale256 = 256;
++					alpha = 0;
++				}
++				done = true;
++			}
+ 		}
+-		fMillinits = (uint32_t)((clamped * 1000ULL) >> 16);
+-		if (fMillinits < 2000) {
+-			fMillinits = 2000;
++		if (!done) {
++			/* Fallback: panel fixed at 0x7FF == 430 nits manual max. */
++			uint32_t eff = want > SWEET_BL_NORMAL_MAX ?
++			    SWEET_BL_NORMAL_MAX : want;
++			uint64_t maxQ16 = (uint64_t)SWEET_BL_NORMAL_MAX * 65536ULL;
++			uint64_t c = clamped > maxQ16 ? maxQ16 : clamped;
++			uint32_t ratioQ16 = (uint32_t)((c * 65536ULL) / maxQ16);
++			scale256 = sweet_isqrt32(ratioQ16);
++			if (scale256 < 20) {
++				scale256 = 20;	/* ~8% minimum readable floor */
++			}
++			alpha = scale256 >= 256 ? 0 : (256u - scale256);
++			if (alpha > 236u) {
++				alpha = 236u;
++			}
++			fRawLevel = sweet_bl_nits_to_dbv_ceil(eff);
++			achieved = eff;
+ 		}
+-		fRawLevel = (uint32_t)(6u + ((uint64_t)scale256 * 2041ULL) / 256ULL);
+-		if (fRawLevel > 2047) {
+-			fRawLevel = 2047;
++		fMillinits = achieved * 1000u;
++		if (fMillinits < 2000u) {
++			fMillinits = 2000u;
+ 		}
+ 	}
+ 	uint32_t prev = sweet_backlight_alpha;
+@@ -9892,8 +10138,8 @@ AppleARMBacklight::applyNitsQ16(uint32_t rawQ16)
+ 	publishDisplayParams();
+ 	if (fLogCount < 8) {
+ 		fLogCount++;
+-		IOLog("SWEET BL: nits_q16=%u (%u mNits) -> sRGB %u/256 dim_alpha=%u\n",
+-		    rawQ16, fMillinits, scale256, alpha);
++		IOLog("SWEET BL: nits_q16=%u (%u mNits) -> dbv=%u alpha=%u\n",
++		    rawQ16, fMillinits, fRawLevel, alpha);
+ 	}
+ 	if (alpha != prev && gMainFB != NULL) {
+ 		gMainFB->refreshBrightness();
+@@ -9910,8 +10156,11 @@ AppleARMBacklight::start(IOService *provider)
+ 	if (fLock == NULL) {
+ 		return false;
+ 	}
++	if (gSweetBlDsiLock == NULL) {
++		gSweetBlDsiLock = IOLockAlloc();
++	}
+ 	fMillinits = 625000;
+-	fRawLevel = 2047;
++	fRawLevel = SWEET_BL_DBV_MAX;
+ 	fLogCount = 0;
+ 	sweet_backlight_alpha = 0;
+ 	setProperty("backlight-control", kOSBooleanTrue);
+@@ -9981,7 +10230,7 @@ AppleARMBacklight::start(IOService *provider)
+ 	publishDisplayParams();
+ 	gMainBacklight = this;
+ 	registerService();
+-	IOLog("SWEET BL: AppleARMBacklight registered on /backlight (max 625 nits)\n");
++	IOLog("SWEET BL: AppleARMBacklight registered on /backlight (user max 625 nits, panel 430/HBM 600)\n");
+ 	return true;
+ }
+ 
